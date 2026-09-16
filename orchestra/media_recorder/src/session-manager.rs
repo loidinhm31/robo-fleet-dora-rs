@@ -601,6 +601,17 @@ fn run_worker(
     }
     if let Some(mut process) = ffmpeg {
         timeline.counters.dropped_video = inputs.dropped_video();
+        let audio_evictions = process.audio_queue_stats().evicted_entries;
+        if audio_evictions > 0 {
+            timeline.counters.audio_gaps =
+                timeline.counters.audio_gaps.saturating_add(audio_evictions);
+            tracing::warn!(
+                recording_id = %status.recording_id,
+                audio_evictions,
+                evicted_bytes = process.audio_queue_stats().evicted_bytes,
+                "audio pipe queue saturated; evicted oldest audio chunks"
+            );
+        }
         let silence_bytes = timeline.finish_silence(
             last_video_pts.saturating_add(1000 / u64::from(config.video_fps)),
             audio_format
@@ -853,6 +864,146 @@ mod tests {
         assert_eq!(
             recording_timestamp_expression(1_720_000_000_123),
             "%{pts:gmtime:1720000000.123:%Y-%m-%d %H\\:%M\\:%S UTC}"
+        );
+    }
+
+    #[test]
+    fn sustained_60s_recording_under_audio_overload_completes_with_zero_dropped_video() {
+        let root = tempfile::tempdir().unwrap();
+        let config = super::RecorderConfig {
+            recording_root: root.path().to_path_buf(),
+            ffmpeg_path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
+            ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
+            max_concurrent: 1,
+            max_duration_ms: 70_000,
+            max_output_bytes: 64 * 1024 * 1024,
+            startup_timeout_ms: 5_000,
+            finalization_timeout_ms: 15_000,
+            min_free_bytes: 0,
+            queue_capacity: 8,
+            audio_sample_rate: 16_000,
+            audio_channels: 1,
+            video_fps: 30,
+        };
+        let mut manager = super::SessionManager::new(config).unwrap();
+        let session = manager
+            .start(super::StartRequest {
+                request_id: Uuid::new_v4().to_string(),
+                entity_id: "rover-test".into(),
+                relative_directory: "captures".into(),
+            })
+            .unwrap();
+
+        let jpeg_output = std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v", "error",
+                "-f", "lavfi",
+                "-i", "color=c=blue:s=640x480:d=1",
+                "-vframes", "1",
+                "-f", "image2",
+                "-vcodec", "mjpeg",
+                "-",
+            ])
+            .output()
+            .expect("generate jpeg fixture");
+        assert!(jpeg_output.status.success());
+        let jpeg = jpeg_output.stdout;
+
+        let capture_start = std::time::Instant::now();
+        let mut video_frame_id = 0u64;
+        let mut audio_frame_id = 0u64;
+        let mut next_video_ms = 0u64;
+        let mut next_audio_ms = 0u64;
+        let mut video_drops = 0;
+
+        while capture_start.elapsed() < std::time::Duration::from_millis(60_500) {
+            let elapsed_ms = capture_start.elapsed().as_millis() as u64;
+            while next_video_ms <= elapsed_ms {
+                if !manager.push_video(
+                    "rover-test",
+                    VideoFrame {
+                        metadata: VideoFrameMetadata {
+                            frame_id: video_frame_id,
+                            capture_timestamp_ms: 1_000 + next_video_ms,
+                            width: 640,
+                            height: 480,
+                        },
+                        payload: jpeg.clone(),
+                    },
+                ) {
+                    video_drops += 1;
+                }
+                video_frame_id += 1;
+                next_video_ms += 66;
+            }
+            while next_audio_ms <= elapsed_ms {
+                let burst_count = if audio_frame_id % 20 == 0 { 10 } else { 1 };
+                for _ in 0..burst_count {
+                    let _ = manager.push_audio(
+                        "rover-test",
+                        AudioFrame {
+                            metadata: AudioFrameMetadata {
+                                stream_id: Uuid::nil(),
+                                frame_id: audio_frame_id,
+                                capture_timestamp_ms: 1_000 + next_audio_ms,
+                                sample_rate: 16_000,
+                                channels: 1,
+                                sample_count: 800,
+                                format: PcmSampleFormat::S16Le,
+                            },
+                            payload: vec![0u8; 1_600],
+                        },
+                    );
+                    audio_frame_id += 1;
+                }
+                next_audio_ms += 50;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        manager.stop(&session.recording_id).unwrap();
+
+        let mut completed = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            completed.extend(manager.reap());
+            if !completed.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        assert_eq!(completed.len(), 1, "session must complete: {completed:?}");
+        assert_eq!(
+            completed[0].state,
+            RecordingSessionState::Completed,
+            "session state must be Completed: {completed:?}"
+        );
+        assert_eq!(video_drops, 0, "must have zero video drops during ingress");
+
+        let clips = manager.catalog().list(Some("rover-test"), Some("captures")).unwrap();
+        assert_eq!(clips.len(), 1);
+        let clip = &clips[0];
+
+        let mp4_path = root.path().join("captures").join(format!("{}.mp4", clip.recording_id));
+        assert!(mp4_path.exists(), "MP4 file must exist");
+
+        crate::ffmpeg_session::validate_mp4(std::path::Path::new("/usr/bin/ffprobe"), &mp4_path).unwrap();
+
+        let manifest_path = root.path().join("captures").join(format!("{}.manifest.json", clip.recording_id));
+        let manifest: crate::clip_catalog::RecordingManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+
+        assert_eq!(manifest.dropped_video, 0, "dropped_video in manifest must be 0");
+        assert!(
+            clip.duration_ms >= 58_000,
+            "duration must be >= 58,000 ms (was {} ms)",
+            clip.duration_ms
+        );
+        assert!(
+            manifest.audio_gaps > 0,
+            "expected audio_gaps > 0 from forced bursts, got {}",
+            manifest.audio_gaps
         );
     }
 }
