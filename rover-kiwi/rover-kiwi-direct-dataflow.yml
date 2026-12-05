@@ -247,7 +247,7 @@ nodes:
       SOCKET_IO_PORT: "3030"
       MODE: "standalone"
       MONGODB_URI: "${MONGODB_URI:-mongodb://localhost:27017}"
-      MONGODB_DATABASE: "${MONGODB_DATABASE:-gleanOak}"
+      MONGODB_DATABASE: "${MONGODB_DATABASE:-gleanHub}"
       JWT_SECRET: "${JWT_SECRET:-}"
       SESSION_TTL_SECONDS: "3600"
       ALLOW_DEFAULT_CREDENTIALS: "${ALLOW_DEFAULT_CREDENTIALS:-false}"

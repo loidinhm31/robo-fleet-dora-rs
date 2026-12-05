@@ -67,7 +67,7 @@ help:
 	@echo ""
 	@echo "Environment Variables:"
 	@echo "  MONGODB_URI          - MongoDB connection string (default: mongodb://127.0.0.1:27017)"
-	@echo "  MONGODB_DATABASE     - MongoDB database name (default: gleanOak)"
+	@echo "  MONGODB_DATABASE     - MongoDB database name (default: gleanHub)"
 	@echo "  MONGODB_PORT         - Loopback host port for the local MongoDB container (default: 27017)"
 	@echo "  JWT_SECRET           - JWT signing secret (auto-generated if unset, warn-only)"
 	@echo "  ALLOW_DEFAULT_CREDENTIALS - Bootstrap mode: allow default admin/password (default: false)"
@@ -132,7 +132,7 @@ up-orchestra: validate-recording-path
 	$(COMPOSE) --profile orchestra up -d
 	@echo ""
 	@echo "Orchestra started! Access web UI at: http://localhost:3030"
-	@echo "Auth: MongoDB at $${MONGODB_URI:-mongodb://127.0.0.1:27017} (db: $${MONGODB_DATABASE:-gleanOak})"
+	@echo "Auth: MongoDB at $${MONGODB_URI:-mongodb://127.0.0.1:27017} (db: $${MONGODB_DATABASE:-gleanHub})"
 	@echo ""
 	@echo "View logs with: make logs-orchestra"
 
