@@ -60,7 +60,7 @@ targets, but they are not the verified target.
 ## Directory Structure
 
 ```
-robo-rover-dora/
+robo-fleet-dora-rs/
 ├── common/                         # Multi-target nodes (orchestra + rover)
 │   └── web_bridge/                 # Socket.IO server (runs on orchestra OR rover)
 │
@@ -247,7 +247,7 @@ central STT -> web bridge -> global stt_status(profile,state,error)
 **On both machines**:
 ```bash
 # Install Dora
-cargo install dora-cli --locked
+cargo install dora-cli --version 1.2.0 --locked
 ```
 
 **On Orchestra**:
@@ -269,27 +269,27 @@ cargo install dora-cli --locked
 #### 1. Orchestra (Workstation)
 
 ```bash
-cd /home/loidinh/ws/robo-rover-dora
+cd robo-fleet-dora-rs  # repo root
 
 # Build all orchestra nodes
-./deployments/orchestra/deploy.sh
+cargo build --release
 
-# Start orchestra dataflow
-dora up
-dora start deployments/orchestra/orchestra-dataflow.yml --name orchestra --attach
+# Start orchestra dataflow (multicast off keeps dora nodes off the bridge's :7447)
+DORA_ZENOH_MULTICAST=off dora up
+dora start orchestra/orchestra-dataflow.yml --name orchestra --attach
 ```
 
 #### 2. Rover-Kiwi (Raspberry Pi)
 
 ```bash
-cd /home/loidinh/ws/robo-rover-dora
+cd robo-fleet-dora-rs  # repo root
 
 # Build all rover nodes
-./deployments/rover-kiwi/deploy.sh
+cargo build --release
 
 # Start rover dataflow
-dora up
-dora start deployments/rover-kiwi/rover-kiwi-dataflow.yml --name rover-kiwi --attach
+DORA_ZENOH_MULTICAST=off dora up
+dora start rover-kiwi/rover-kiwi-dataflow.yml --name rover-kiwi --attach
 ```
 
 #### 3. Access Web UI

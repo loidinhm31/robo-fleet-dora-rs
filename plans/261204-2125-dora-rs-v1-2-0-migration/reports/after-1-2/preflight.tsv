@@ -1,0 +1,8 @@
+PASS	camera	/dev/video0
+FAIL	v4l2_ctl	command or camera unavailable
+PASS	yolo_model	/home/loidinh/WS/robo-fleet-dora-rs/models/.cache/yolo/yolo12n.onnx
+PASS	reid_model	/home/loidinh/WS/robo-fleet-dora-rs/models/.cache/reid/osnet_x0_25.onnx
+PASS	onnxruntime	/home/loidinh/WS/robo-fleet-dora-rs/models/.runtime/onnxruntime-linux-x64-1.16.3/lib/libonnxruntime.so
+PASS	dora	dora-cli 1.2.0
+PASS	docker_info	runtime responsive
+PASS	docker_smoke	hello-world completed

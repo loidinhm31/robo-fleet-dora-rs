@@ -1,7 +1,7 @@
 ---
 title: "Migrate robo-fleet to dora-rs v1.2.0"
 description: "Move all Rust nodes, toolchain, Docker images, CLI usage and docs from dora 0.5.0 to dora 1.2.0 per upstream migration-from-0.x guide; lockstep cutover on both machines."
-status: in-progress
+status: completed
 priority: P2
 effort: 12h
 branch: feat/dora-1-2-0-migration
@@ -40,10 +40,10 @@ Upstream guide: https://github.com/dora-rs/dora/blob/main/docs/migration-from-0.
 | 01 | [Toolchain and manifests](phase-01-toolchain-and-manifests.md) | done (2026-12-05) | – |
 | 02 | [Port Rust node sources](phase-02-port-rust-node-sources.md) | DONE (2026-12-05 15:58 +07) | 01 |
 | 03 | [Docker, CI and Python packaging](phase-03-docker-ci-and-python-packaging.md) | DONE (2026-12-05 23:05 +07) | 02 |
-| 04 | [Runtime cutover, validation and docs](phase-04-runtime-cutover-validation-and-docs.md) | pending | 03 |
+| 04 | [Runtime cutover, validation and docs](phase-04-runtime-cutover-validation-and-docs.md) | DONE (2026-12-06 04:16 +07) | 03 |
 
 <!-- evcrate-progress:start -->
-Tasks: 7/10 completed; remaining: 3.
+Tasks: 10/10 completed; remaining: 0.
 <!-- evcrate-progress:end -->
 
 ## Preconditions / related plans
@@ -90,3 +90,14 @@ Tasks: 7/10 completed; remaining: 3.
 - The workstation overlay is Podman-only (`userns_mode: keep-id`, `group_add: keep-groups`); Docker Engine needs a compatible overlay before Phase 04 runs on Docker.
 - The ARM64 rover image is blocked until an aarch64 ONNX Runtime bundle is staged.
 - CI fmt on Rust 1.100.1 still reports 17 pre-existing rustfmt hunks.
+
+## Phase 04 accepted deviations
+Approved at final review gate ("Approve with noted issues", 3 review cycles: 7 → 8 → 9/10, 0 critical).
+- Servo output after Orchestra stop unobserved (cutover row 6: `gst-camera` capture/vision continued, `visual-servo-controller` emitted 0 telemetry/command log lines).
+- No fresh tracked benchmark TSV (`v4l2-ctl` unavailable); vision worker p50 99.2 ms vs <5 ms tracking budget (tracked in `BACKLOGS.md` as DORA-010).
+- `web_bridge` `0.0.0.0:3030` bind + default credentials tracked as DORA-009 (P1), not fixed in this migration.
+- No real two-machine rig or ARM64 run (workstation amd64 only).
+- Rover zenoh endpoint `100.91.26.60:7447` intent unconfirmed (single-host localhost override used).
+- Scope exceptions approved: workstation compose overlay Docker-Engine fix (`docker/docker-compose.workstation.yml`) and `BACKLOGS.md` append (DORA-009..011).
+- `DORA_ZENOH_MULTICAST=off` lever applied (plan step 5b; pre-approved at validation).
+- Evidence: [runtime-cutover-report.md](reports/runtime-cutover-report.md), [evc-tester-261206-0350-phase-04-reverification-2.md](reports/evc-tester-261206-0350-phase-04-reverification-2.md), [evc-code-reviewer-261206-0405-phase-04-review-cycle-3.md](reports/evc-code-reviewer-261206-0405-phase-04-review-cycle-3.md), [merge-risk-261206-dora-rs-v1-2-0-migration-phase-04-3.md](../reports/merge-risk-261206-dora-rs-v1-2-0-migration-phase-04-3.md).

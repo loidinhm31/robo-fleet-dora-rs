@@ -49,7 +49,7 @@ help:
 	@echo "  make logs-mongodb    - View MongoDB logs (follow mode)"
 	@echo "  make logs-orchestra  - View orchestra logs (follow mode)"
 	@echo "  make logs-rover      - View rover logs (follow mode)"
-	@echo "  make status          - Check Dora node status in containers"
+	@echo "  make status          - Show orchestra/rover container status (docker ps -a)"
 	@echo "  make validate-edge-voice-x86 - Run the native x86 edge-voice benchmark"
 	@echo ""
 	@echo "Shell Access:"
@@ -202,14 +202,14 @@ shell-rover:
 # =============================================================================
 status:
 	@echo "╔════════════════════════════════════════════════════════════════════════╗"
-	@echo "║                     Dora Node Status                                   ║"
+	@echo "║                     Container Status                                   ║"
 	@echo "╚════════════════════════════════════════════════════════════════════════╝"
 	@echo ""
-	@echo "Orchestra Nodes:"
-	@docker exec robo-orchestra dora list 2>/dev/null || echo "  Orchestra container not running"
+	@echo "Orchestra Container:"
+	@docker ps -a --filter name=robo-orchestra --format '{{.Names}}\t{{.Status}}'
 	@echo ""
-	@echo "Rover-Kiwi Nodes:"
-	@docker exec robo-rover-kiwi dora list 2>/dev/null || echo "  Rover container not running"
+	@echo "Rover-Kiwi Container:"
+	@docker ps -a --filter name=robo-rover-kiwi --format '{{.Names}}\t{{.Status}}'
 	@echo ""
 
 # =============================================================================

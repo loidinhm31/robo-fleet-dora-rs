@@ -1,4 +1,5 @@
 # Phase 04: Runtime cutover, validation and docs
+**Status:** DONE (2026-12-06 04:16 +07)
 
 ## Context
 - Overview: [plan.md](plan.md). Evidence: [reports/research-dora-1-2-0-migration-evidence.md](reports/research-dora-1-2-0-migration-evidence.md).
@@ -130,11 +131,16 @@ Ordered steps (per machine; on the workstation-only setup both run on one host):
 ]
 ```
 
-- [ ] <!-- evcrate-task:runtime-cutover-validation --> Runtime cutover and validation
-- [ ] <!-- evcrate-task:update-dora-docs --> Update dora docs
+- [x] <!-- evcrate-task:runtime-cutover-validation --> Runtime cutover and validation
+- [x] <!-- evcrate-task:update-dora-docs --> Update dora docs
 
 ## Success criteria
 - Both machines run dora 1.2.0 end-to-end with no output drops; benchmark numbers are recorded. Docker works, and the docs match.
+
+## Completion
+Approved with noted issues after 3 review cycles (7 → 8 → 9/10, 0 critical). Accepted deviations and scope exceptions are recorded in [plan.md](plan.md#phase-04-accepted-deviations).
+
+Evidence: [runtime cutover](reports/runtime-cutover-report.md), [re-verification 2](reports/evc-tester-261206-0350-phase-04-reverification-2.md), [review cycle 3](reports/evc-code-reviewer-261206-0405-phase-04-review-cycle-3.md), [merge-risk assessment](../reports/merge-risk-261206-dora-rs-v1-2-0-migration-phase-04-3.md).
 
 ## Risks
 - **Zenoh 1.6 → 1.10 behaviour change** in discovery or QoS. Covered by steps 5b and 6. No pin lever exists: dora 1.2 requires `zenoh ~1.10`. If it fails, escalate. Rollback is lockstep on both machines.
