@@ -1,6 +1,6 @@
 # Codebase Summary
 
-Snapshot date: 2026-07-17
+Snapshot date: 2026-12-05
 
 ## Scope
 
@@ -9,6 +9,13 @@ Snapshot date: 2026-07-17
 - Rover side for capture, ML inference, control, and rover-side JPEG view output.
 - Shared Rust types in `robo_rover_lib`.
 - Web UI in `robo-control-app`.
+
+
+## Dora 1.2.0 Migration Status
+
+- Phase 01 updates the workspace toolchain to Rust 1.100.1 and the direct Dora dependency to `dora-node-api` 1.2.0 with `arrow-v59`; the lockfile resolves Arrow 59.3.3 and Zenoh 1.10.2. `dora-core` is no longer a direct workspace dependency.
+- The source port is in progress (Phase 02). The workspace does not compile on this branch yet.
+- CLI, Docker, and runtime integration remain 0.5-era; their migration is pending Phases 03–04. The workspace manifest versions do not mean the overall migration is complete.
 
 ## Current Architecture
 

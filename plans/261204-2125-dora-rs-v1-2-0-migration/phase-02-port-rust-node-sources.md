@@ -4,6 +4,12 @@
 - Overview: [plan.md](plan.md). Exact error inventory from a 3-pass compile spike: [reports/research-dora-1-2-0-migration-evidence.md](reports/research-dora-1-2-0-migration-evidence.md).
 - Depends on Phase 01 manifests.
 
+## Inputs from Phase 01
+
+- Compile checks require `ORT_STRATEGY=system ORT_LIB_LOCATION=$PWD/models/.runtime/onnxruntime-linux-x64-1.16.3`; without these, the `ort` build script fails first.
+- `dora-node-api` 1.2 has no bare `arrow` re-export; use `arrow_v59`. In `command_parser`, add `use dora_node_api::arrow_v59 as arrow;`.
+- Regression target: baseline **392 passed / 0 failed / 3 ignored** across **42 test binaries**.
+
 ## Key insights
 - Every break is mechanical. There are no behavior changes. Four rewrite rules cover ~95% of the sites (75 sites in 25 files):
   1. **R1 import path**

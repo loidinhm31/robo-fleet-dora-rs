@@ -1,7 +1,7 @@
 ---
 title: "Migrate robo-fleet to dora-rs v1.2.0"
 description: "Move all Rust nodes, toolchain, Docker images, CLI usage and docs from dora 0.5.0 to dora 1.2.0 per upstream migration-from-0.x guide; lockstep cutover on both machines."
-status: pending
+status: in-progress
 priority: P2
 effort: 12h
 branch: feat/dora-1-2-0-migration
@@ -37,13 +37,13 @@ Upstream guide: https://github.com/dora-rs/dora/blob/main/docs/migration-from-0.
 ## Phases
 | Phase | Name | Status | Depends |
 |---|---|---|---|
-| 01 | [Toolchain and manifests](phase-01-toolchain-and-manifests.md) | pending | – |
+| 01 | [Toolchain and manifests](phase-01-toolchain-and-manifests.md) | done (2026-12-05) | – |
 | 02 | [Port Rust node sources](phase-02-port-rust-node-sources.md) | pending | 01 |
 | 03 | [Docker, CI and Python packaging](phase-03-docker-ci-and-python-packaging.md) | pending | 02 |
 | 04 | [Runtime cutover, validation and docs](phase-04-runtime-cutover-validation-and-docs.md) | pending | 03 |
 
 <!-- evcrate-progress:start -->
-Tasks: 0/10 completed; remaining: 10.
+Tasks: 2/10 completed; remaining: 8.
 <!-- evcrate-progress:end -->
 
 ## Preconditions / related plans

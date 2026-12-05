@@ -138,6 +138,7 @@ Ordered steps (per machine; on the workstation-only setup both run on one host):
 
 ## Risks
 - **Zenoh 1.6 → 1.10 behaviour change** in discovery or QoS. Covered by steps 5b and 6. No pin lever exists: dora 1.2 requires `zenoh ~1.10`. If it fails, escalate. Rollback is lockstep on both machines.
+- **W1: `lz4_flex` advisory.** `zenoh-transport` 1.10.2 pins `lz4_flex` 0.10.0 (RUSTSEC-2026-0041). Verify zenoh transport compression stays OFF in both bridge `zenoh_config.json5` files and the dora daemon/node zenoh config. Add `cargo audit`/`cargo deny` in CI backlog.
 - **IPC latency change.** It is not gated, but it is recorded in step 8. If the numbers look notably worse (for example, tracking ≥5 ms p50), add a follow-up backlog item. Do not tune node code in this plan.
 - **In-container `dora run` state:** 1.2 writes `out/` next to the descriptor in `/tmp`, which is writable. Any failure goes back to `update-docker-images-and-ci`.
 - **Coordinator redb store** from earlier experiments. Use `--recreate-store` only on an explicit error.

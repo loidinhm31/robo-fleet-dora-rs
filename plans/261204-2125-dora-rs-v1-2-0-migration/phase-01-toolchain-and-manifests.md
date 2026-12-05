@@ -48,7 +48,7 @@ Non-goals: no source edits, no Docker edits, no `cargo update` of unrelated crat
       "No video benchmark here (validation 2026-12-05: performance is recorded on 1.2 only, not gated)."
     ],
     "acceptance": [
-      "reports/baseline-0-5/README.txt records HEAD sha and dora CLI version 0.5.0.",
+      "reports/baseline-0-5/README.txt records the HEAD SHA and dora CLI status; user waiver dated 2026-12-05 covers the absent 0.5.0 CLI.",
       "reports/baseline-0-5/tests.txt holds the per-crate `test result` lines for the full workspace, video_encoder included (nasm installed)."
     ],
     "verification": [
@@ -93,8 +93,17 @@ Non-goals: no source edits, no Docker edits, no `cargo update` of unrelated crat
 ]
 ```
 
-- [ ] <!-- evcrate-task:capture-0-5-baseline --> Capture 0.5.0 test baseline
-- [ ] <!-- evcrate-task:bump-toolchain-and-workspace-manifests --> Bump toolchain and manifests
+- [x] <!-- evcrate-task:capture-0-5-baseline --> Capture 0.5.0 test baseline
+- [x] <!-- evcrate-task:bump-toolchain-and-workspace-manifests --> Bump toolchain and manifests
+
+## Completion (2026-12-05)
+
+Completed at 13:50 (Asia/Saigon).
+
+- Baseline: `cargo test --workspace --no-fail-fast` passed (exit 0; 392 passed, 0 failed, 3 ignored across 42 test binaries) after installing ffmpeg. The first fail-fast run failed because ffmpeg was missing.
+- W2 waiver: the dora 0.5.0 CLI was absent and recorded as such; the user approved this waiver on 2026-12-05, replacing the acceptance item requiring CLI version `0.5.0`.
+- Dependency update: `zenoh` 1.6.2 → 1.10.2. The `lz4_flex` 0.10.0 advisory (RUSTSEC-2026-0041), pinned by `zenoh-transport` 1.10.2, is recorded for Phase 04 mitigation.
+- Review: 8.5/10, 0 critical findings; user approved.
 
 ## Success criteria
 - Lock resolves to 1.2.0 and Arrow 59, and the toolchain is 1.100.1. The test baseline exists.

@@ -7,7 +7,6 @@ description = "Web bridge node via SocketIO with video streaming"
 [dependencies]
 # Workspace dependencies
 dora-node-api = { workspace = true }
-dora-core = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
