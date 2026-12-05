@@ -1,4 +1,5 @@
 # Phase 03: Docker, CI and Python packaging
+**Status:** DONE (2026-12-05 23:05 +07)
 
 ## Context
 - Overview: [plan.md](plan.md). Evidence: [reports/research-dora-1-2-0-migration-evidence.md](reports/research-dora-1-2-0-migration-evidence.md) (Infra refs). Review: [reports/red-team-review.md](reports/red-team-review.md), items C1, C2, H2, M3 and L2.
@@ -86,13 +87,18 @@ Verify:
 ]
 ```
 
-- [ ] <!-- evcrate-task:update-docker-images-and-ci --> Update Docker images, entrypoints, CI and Python packaging
+- [x] <!-- evcrate-task:update-docker-images-and-ci --> Update Docker images, entrypoints, CI and Python packaging
 
 ## Success criteria
-- Both images build with Rust 1.100.1 and ship dora 1.2.0.
-- They start healthy without build attempts or port clashes.
-- `video_encoder` is compiled.
-- The dependency set matches the host.
+- [x] Both images build with Rust 1.100.1 and ship dora 1.2.0.
+- [x] They start healthy without build attempts or port clashes.
+- [x] `video_encoder` is compiled.
+- [x] The dependency set matches the host.
+
+## Completion
+Evidence: [Docker re-verification](reports/evc-tester-261205-1915-phase-03-docker-reverification.md), [review-fix retest](reports/evc-tester-261205-2030-phase-03-review-fix-retest.md), [review cycle 2](reports/evc-code-reviewer-261205-2255-phase-03-review-cycle-2.md), and [merge-risk assessment](../reports/merge-risk-261205-dora-rs-v1-2-0-migration-phase-03-2.md).
+
+ORT now comes from the local `models/.runtime` bundle; the rover image is amd64-only with a fail-fast guard. Runtime checks used a test-only Docker override because the workstation overlay is Podman-only.
 
 ## Risks
 - **`cargo install dora-cli 1.2.0 --locked` fails on a yanked transitive crate.** Retry without `--locked` only with user approval, and record the versions.

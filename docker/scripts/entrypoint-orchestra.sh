@@ -100,6 +100,8 @@ cp /app/dataflow/orchestra-dataflow.yml /tmp/orchestra-dataflow.yml
 
 # Update binary paths from ../target/release/ to /app/bin/
 sed -i 's|path: ../target/release/|path: /app/bin/|g' /tmp/orchestra-dataflow.yml
+# dora 1.2 'dora run' builds first; binaries are prebuilt in the image
+sed -i '/^[[:space:]]*build:/d' /tmp/orchestra-dataflow.yml
 
 echo "✓ Dataflow YAML updated"
 

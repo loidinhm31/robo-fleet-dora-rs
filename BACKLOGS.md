@@ -311,19 +311,18 @@ if let Some(idx) = web_cmd.detection_index {
 **Component:** Orchestra dataflow config
 
 **Description:**
-A developer's local absolute path is committed to the repository. This breaks deployment on any other machine and reveals filesystem structure in version control.
-
+A developer's local absolute path remains in `LD_LIBRARY_PATH`; the previous Zenoh config path is superseded because bridges now use `BRIDGE_ZENOH_CONFIG` and compose no longer sets container-wide `ZENOH_CONFIG`.
 **Affected files:**
-- `orchestra/orchestra-dataflow.yml:77` — `ZENOH_CONFIG: "/home/loidinh/ws/robo-fleet-dora-rs/..."`
-- `rover-kiwi/rover-kiwi-dataflow.yml:209` — `ZENOH_CONFIG: "${HOME}/ws/robo-fleet-dora-rs/..."`
+- `orchestra/orchestra-dataflow.yml:77` — bridge config uses `BRIDGE_ZENOH_CONFIG`.
+- `rover-kiwi/rover-kiwi-dataflow.yml:209` — bridge config uses `BRIDGE_ZENOH_CONFIG`.
 - `rover-kiwi/rover-kiwi-dataflow.yml:29` — `LD_LIBRARY_PATH: "${HOME}/ws/..."`
 
 **Remediation:**
-Use environment variable substitution with a documented default:
+Keep bridge config on its bridge-specific environment variable:
 ```yaml
-ZENOH_CONFIG: ${ZENOH_CONFIG:-/app/config/zenoh_config.json5}
+BRIDGE_ZENOH_CONFIG: ${BRIDGE_ZENOH_CONFIG:-/app/config/zenoh_config.json5}
 ```
-Document required env vars in a `.env.example` file.
+Do not restore compose-wide `ZENOH_CONFIG`, which affects zenoh/Dora sessions. Document remaining required env vars in a `.env.example` file.
 
 **Effort:** Trivial (< 2 hours)
 
@@ -961,4 +960,82 @@ socketioxide's client supports these options natively.
 
 ---
 
-*End of backlog. Total items: 30 (4 Critical Security, 4 High Security, 7 Medium Security, 4 Critical Performance, 5 High Performance, 6 Medium Performance, 5 Infrastructure/Frontend)*
+## Dora 1.2 migration follow-ups
+
+### DORA-001 · Enable ARM64 rover images
+
+**Priority:** P2
+Stage an aarch64 ONNX Runtime 1.16.3 bundle, replace the amd64 guard in `docker/Dockerfile.rover-kiwi`, and relabel `Makefile:35-36,114,118` as blocked until the bundle is available.
+
+**Effort:** Medium (1–2 days)
+
+---
+
+### DORA-002 · Add a Docker Engine workstation overlay
+
+**Priority:** P2
+Provide a Docker-compatible overlay. A tested override resets `userns_mode` and sets `group_add` to the host's audio, video, and render GIDs (tested as `29`, `44`, and `992`).
+
+```yaml
+userns_mode: !reset null
+group_add: !override ["29", "44", "992"] # audio, video, render GIDs
+```
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-003 · Review orchestra Zenoh SHM sizing
+
+**Priority:** P2
+Investigate the Zenoh SHM provider's OS error 12 heap fallback and measure its latency impact. Review orchestra `shm_size`/`ipc` settings; rover already has `ipc: host`.
+
+**Effort:** Small (1 day, including measurement)
+
+---
+
+### DORA-004 · Add a root Docker ignore file
+
+**Priority:** P2
+Add a root `.dockerignore` excluding `models/.cache/`, `target/`, and `.git/`, but not `models/.runtime/`; `docker/.dockerignore` does not apply with build context `..`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-005 · Set the rover bridge config default
+
+**Priority:** P2
+Set `ROVER_ZENOH_CONFIG=/app/config/zenoh_config.json5` by default in `docker/scripts/entrypoint-rover.sh`, mirroring orchestra.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-006 · Remove ort download-binaries features
+
+**Priority:** P2
+Drop the `download-binaries` feature from `kornia_capture`, `object_detector`, and `reid_extractor` so `ORT_STRATEGY` is unnecessary; host builds also hit the upstream 404.
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-007 · Remove unused ZENOH_MODE
+
+**Priority:** P3
+Remove the unused `ZENOH_MODE: peer` setting from `docker/docker-compose.yml`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-008 · Enforce Python 3.11 in quickstart
+
+**Priority:** P3
+Add a Python `>=3.11` check to `orchestra/pybullet_sim/quickstart.sh`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+*End of backlog. Total items: 45 (4 Critical Security, 4 High Security, 7 Medium Security, 4 Critical Performance, 5 High Performance, 6 Medium Performance, 5 Infrastructure, 2 Frontend, 8 Dora 1.2 migration follow-ups)*

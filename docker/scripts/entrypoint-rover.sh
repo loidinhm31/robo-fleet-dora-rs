@@ -244,6 +244,8 @@ cp "$DATAFLOW_SRC" "$DATAFLOW_TMP"
 # Update binary paths from ../target/release/ to /app/bin/
 sed -i 's|path: ../target/release/|path: /app/bin/|g' "$DATAFLOW_TMP"
 sed -i 's|path: target/release/|path: /app/bin/|g' "$DATAFLOW_TMP"
+# dora 1.2 'dora run' builds first; binaries are prebuilt in the image
+sed -i '/^[[:space:]]*build:/d' "$DATAFLOW_TMP"
 
 # Update model paths from repo-local defaults to the mounted container paths.
 sed -i 's|MODEL_PATH: "${ROVER_YOLO_MODEL_PATH:-models/.cache/yolo/yolo12n.onnx}"|MODEL_PATH: "/models/yolo/yolo12n.onnx"|g' "$DATAFLOW_TMP"
