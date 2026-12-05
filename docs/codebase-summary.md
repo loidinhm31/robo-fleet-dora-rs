@@ -14,8 +14,10 @@ Snapshot date: 2026-12-05
 ## Dora 1.2.0 Migration Status
 
 - Phase 01 updates the workspace toolchain to Rust 1.100.1 and the direct Dora dependency to `dora-node-api` 1.2.0 with `arrow-v59`; the lockfile resolves Arrow 59.3.3 and Zenoh 1.10.2. `dora-core` is no longer a direct workspace dependency.
-- The source port is in progress (Phase 02). The workspace does not compile on this branch yet.
-- CLI, Docker, and runtime integration remain 0.5-era; their migration is pending Phases 03–04. The workspace manifest versions do not mean the overall migration is complete.
+- Phase 02 ports Rust node sources to the 1.2.0 API. Import Arrow from `dora_node_api::arrow_v59` (often aliased as `arrow`); `Event::Input` data is a `DoraArray` and should be read through `data.as_array()` as a borrowed `&ArrayRef` without copying. Convert Dora node errors with `.map_err(eyre::Report::from)`.
+- Both Zenoh bridges read only `BRIDGE_ZENOH_CONFIG`; the orchestra and rover dataflows set that key. `docker/docker-compose.yml` still sets `ZENOH_CONFIG`; that integration update is pending Phase 03.
+- Dora CLI, container, and runtime integration remain on 0.5-era tooling, pending Phases 03–04. This describes integration tooling, not the migrated Rust node API; workspace manifest versions alone do not mean the overall migration is complete.
+
 
 ## Current Architecture
 

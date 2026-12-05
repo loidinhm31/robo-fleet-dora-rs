@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dora_node_api::{arrow::array::BinaryArray, MetadataParameters, Parameter};
+use dora_node_api::{arrow_v59::array::BinaryArray, MetadataParameters, Parameter};
 use eyre::{eyre, Result};
 use robo_rover_lib::{
     sanitize_external_detail, PlaybackSource, PlaybackState, PlaybackStateKind, TtsCommand,

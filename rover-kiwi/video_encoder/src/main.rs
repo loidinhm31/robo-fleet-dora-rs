@@ -4,7 +4,7 @@ mod frame_metadata;
 
 use config::EncoderConfig;
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, UInt8Array},
+    arrow_v59::array::{Array, BinaryArray, UInt8Array},
     DoraNode, Event, Parameter,
 };
 use encoder::JpegEncoder;
@@ -57,7 +57,7 @@ fn main() -> Result<()> {
                 });
                 encode_age_metrics.record(Duration::from_millis(frame_age_ms), 0);
 
-                let Some(rgb_array) = data.as_any().downcast_ref::<UInt8Array>() else {
+                let Some(rgb_array) = data.as_array().as_any().downcast_ref::<UInt8Array>() else {
                     error!("Invalid video frame data type (expected UInt8Array)");
                     encoding_errors += 1;
                     encode_metrics.record_error();

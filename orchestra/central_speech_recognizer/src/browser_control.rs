@@ -1,6 +1,6 @@
 use crate::audio_input::SourceIdentity;
 use crate::session::{FrameOutcome, SessionManager};
-use dora_node_api::arrow::array::{Array, BinaryArray};
+use dora_node_api::arrow_v59::array::{Array, BinaryArray};
 use eyre::{eyre, Result};
 use robo_rover_lib::SttSourceKind;
 use serde::Deserialize;

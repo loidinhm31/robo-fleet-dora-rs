@@ -1,5 +1,5 @@
 use super::*;
-use dora_node_api::arrow::array::{BinaryArray, Float32Array};
+use dora_node_api::arrow_v59::array::{BinaryArray, Float32Array};
 use std::collections::BTreeMap;
 
 fn metadata(format: &str, count: i64) -> MetadataParameters {

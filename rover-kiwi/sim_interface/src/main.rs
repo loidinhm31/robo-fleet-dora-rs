@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, AsArray, BinaryArray},
+    arrow_v59::array::{Array, AsArray, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -261,7 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "arm_command" => {
                             tracing::debug!("Received arm command");
 
-                            if let Some(binary_array) = data.as_binary_opt::<i32>() {
+                            if let Some(binary_array) = data.as_array().as_binary_opt::<i32>() {
                                 if binary_array.len() > 0 {
                                     let bytes = binary_array.value(0);
 
@@ -354,7 +354,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "rover_command" => {
                             tracing::debug!("Received rover command");
 
-                            if let Some(binary_array) = data.as_binary_opt::<i32>() {
+                            if let Some(binary_array) = data.as_array().as_binary_opt::<i32>() {
                                 if binary_array.len() > 0 {
                                     let bytes = binary_array.value(0);
 

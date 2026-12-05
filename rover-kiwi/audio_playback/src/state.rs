@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dora_node_api::{
-    arrow::array::BinaryArray, dora_core::config::DataId, DoraNode, MetadataParameters,
+    arrow_v59::array::BinaryArray, dora_core::config::DataId, DoraNode, MetadataParameters,
 };
 use eyre::{eyre, Result};
 use robo_rover_lib::{PlaybackSource, PlaybackState, PlaybackStateKind, VoiceReasonCode};

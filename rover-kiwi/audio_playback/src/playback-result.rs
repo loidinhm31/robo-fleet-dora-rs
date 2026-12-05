@@ -1,4 +1,4 @@
-use dora_node_api::{arrow::array::BinaryArray, DoraNode, MetadataParameters};
+use dora_node_api::{arrow_v59::array::BinaryArray, DoraNode, MetadataParameters};
 use eyre::Result;
 use robo_rover_lib::{TtsCommandResult, TtsResultState, VoiceReasonCode};
 

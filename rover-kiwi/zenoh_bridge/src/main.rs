@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
     let (mut node, mut events) = DoraNode::init_from_env()?;
 
     // Initialize Zenoh session with config file
-    let config_path = std::env::var("ZENOH_CONFIG")
+    let config_path = std::env::var("BRIDGE_ZENOH_CONFIG")
         .unwrap_or_else(|_| "rover-kiwi/zenoh_bridge/zenoh_config.json5".to_string());
 
     // Log current working directory for debugging
@@ -312,7 +312,7 @@ async fn main() -> Result<()> {
                         match id.as_str() {
                             "video_frame" => {
                                 // Video frames are rover-side encoded JPEG BinaryArray payloads.
-                                if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                                if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
                                     if binary_array.len() > 0 {
                                         let started = Instant::now();
                                         let bytes = binary_array.value(0);
@@ -370,7 +370,7 @@ async fn main() -> Result<()> {
                             "audio_frame" => {
                                 let started = Instant::now();
                                 let result = (|| -> Result<_, String> {
-                                    let binary = data.as_any().downcast_ref::<BinaryArray>()
+                                    let binary = data.as_array().as_any().downcast_ref::<BinaryArray>()
                                         .ok_or_else(|| "audio frame must be BinaryArray".to_string())?;
                                     if binary.len() != 1 {
                                         return Err("audio frame must contain exactly one payload".into());
@@ -435,7 +435,7 @@ async fn main() -> Result<()> {
                             "playback_audio" => {
                                 let started = Instant::now();
                                 let result = (|| -> Result<_, String> {
-                                    let binary = data.as_any().downcast_ref::<BinaryArray>()
+                                    let binary = data.as_array().as_any().downcast_ref::<BinaryArray>()
                                         .ok_or_else(|| "playback audio frame must be BinaryArray".to_string())?;
                                     if binary.len() != 1 {
                                         return Err("playback audio frame must contain exactly one payload".into());
@@ -493,7 +493,7 @@ async fn main() -> Result<()> {
                             }
                             _ => {
                                 // Other data types are BinaryArray (JSON serialized)
-                                if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                                if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
                                     if binary_array.len() > 0 {
                                         let bytes = binary_array.value(0);
 

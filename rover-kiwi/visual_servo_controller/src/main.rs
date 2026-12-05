@@ -1,5 +1,7 @@
-use dora_node_api::arrow::array::Array;
-use dora_node_api::{self, arrow::array::BinaryArray, dora_core::config::DataId, DoraNode, Event};
+use dora_node_api::arrow_v59::array::Array;
+use dora_node_api::{
+    self, arrow_v59::array::BinaryArray, dora_core::config::DataId, DoraNode, Event,
+};
 use eyre::Result;
 use robo_rover_lib::{
     init_tracing, BoundingBox, CommandMetadata, CommandPriority, ControlMode, ControlOutput,
@@ -342,7 +344,8 @@ fn main() -> Result<()> {
                 match id.as_str() {
                     "tracking_telemetry" => {
                         // Parse tracking telemetry
-                        if let Some(array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(array) = data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if array.is_empty() {
                                 continue;
                             }

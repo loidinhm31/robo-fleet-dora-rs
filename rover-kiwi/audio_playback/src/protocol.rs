@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use dora_node_api::{
-    arrow::array::{Array, Float32Array},
+    arrow_v59::array::{Array, Float32Array},
     MetadataParameters, Parameter,
 };
 use eyre::{eyre, Result};

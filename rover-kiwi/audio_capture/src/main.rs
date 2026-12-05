@@ -5,7 +5,7 @@ mod signal_metrics;
 use capture_gate::CaptureGate;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
-use dora_node_api::arrow::array::{Array, BinaryArray, Float32Array};
+use dora_node_api::arrow_v59::array::{Array, BinaryArray, Float32Array};
 use dora_node_api::dora_core::config::DataId;
 use dora_node_api::{DoraNode, Event, MetadataParameters, Parameter};
 use eyre::Result;
@@ -217,7 +217,9 @@ fn main() -> Result<()> {
                     }
                 }
                 "audio_control" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             let control_bytes = binary_array.value(0);
                             if let Ok(audio_control) =
@@ -282,7 +284,7 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                "playback_state" => match parse_playback_state(&*data) {
+                "playback_state" => match parse_playback_state(data.as_array().as_ref()) {
                     Ok(state) => {
                         capture_gate.observe_playback(&state, Instant::now());
                         let flushed = clear_capture_buffers(&consumer, &mut audio_buffer);

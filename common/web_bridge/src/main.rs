@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -2882,7 +2882,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "rover_microphone"
                         };
                         let started = Instant::now();
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() != 1 {
                                 record_audio_error(
                                     &mut audio_emit_metrics,
@@ -3129,7 +3131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             });
 
                         // Get pre-encoded JPEG data from video-encoder (sent as BinaryArray)
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let emit_started = Instant::now();
                                 let jpeg_data = binary_array.value(0).to_vec();
@@ -3268,7 +3272,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "detections" => {
                         // Handle detection frames from object_detector
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let detection_data = binary_array.value(0);
 
@@ -3308,7 +3314,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "tracked_detections" => {
                         // Handle tracked detection frames from object_tracker
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let detection_data = binary_array.value(0);
 
@@ -3350,7 +3358,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "tracking_telemetry" => {
                         // Handle tracking telemetry from object_tracker
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let telemetry_data = binary_array.value(0);
 
@@ -3393,7 +3403,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "servo_telemetry" => {
                         // Handle servo telemetry from visual-servo-controller
                         // This includes distance estimation and control mode (auto/manual)
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let telemetry_data = binary_array.value(0);
 
@@ -3419,7 +3431,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "transcription" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let transcription_data = binary_array.value(0);
                                 match serde_json::from_slice::<SpeechTranscription>(
@@ -3503,7 +3517,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "stt_status" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 match serde_json::from_slice::<SttStatus>(binary_array.value(0)) {
                                     Ok(status) => {
@@ -3528,7 +3544,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "voice_status" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 match serde_json::from_slice::<VoiceStatus>(binary_array.value(0)) {
                                     Ok(status) => {
@@ -3584,7 +3602,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "tts_command_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 match serde_json::from_slice::<TtsCommandResult>(
                                     binary_array.value(0),
@@ -3614,7 +3634,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_session_command_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let result = match serde_json::from_slice::<
                                     RecordingSessionCommandResult,
@@ -3661,7 +3683,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_session_status" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let status = match serde_json::from_slice::<RecordingSessionStatus>(
                                     binary_array.value(0),
@@ -3730,7 +3754,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "scheduled_recording_intent" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 match serde_json::from_slice::<ScheduledRecordingIntent>(
                                     binary_array.value(0),
@@ -3751,7 +3777,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_schedule_command_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(result) =
                                     serde_json::from_slice::<RecordingScheduleCommandResult>(
@@ -3782,7 +3810,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_schedule_snapshot" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(snapshot) =
                                     serde_json::from_slice::<RecordingScheduleSnapshot>(
@@ -3813,7 +3843,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_occurrence_status" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(occurrence) = serde_json::from_slice::<RecordingOccurrence>(
                                     binary_array.value(0),
@@ -3837,7 +3869,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_scheduler_status" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(status) = serde_json::from_slice::<RecordingSchedulerStatus>(
                                     binary_array.value(0),
@@ -3870,7 +3904,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_reconciliation_request" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(request) =
                                     serde_json::from_slice::<RecordingReconciliationRequest>(
@@ -3894,7 +3930,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_reconciliation_snapshot" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(snapshot) =
                                     serde_json::from_slice::<RecordingReconciliationSnapshot>(
@@ -3926,7 +3964,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_scheduler_manual_suppression_ack" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() == 1 {
                                 let Ok(feedback) =
                                     serde_json::from_slice::<RecordingCoordinatorFeedback>(
@@ -3947,7 +3987,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_clip_list_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let result = match serde_json::from_slice::<RecordingClipQueryResult>(
                                     binary_array.value(0),
@@ -3981,7 +4023,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_playback_clip_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let result = match serde_json::from_slice::<RecordingClipQueryResult>(
                                     binary_array.value(0),
@@ -4040,7 +4084,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "recording_delete_result" => {
-                        if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if binary_array.len() > 0 {
                                 let result = match serde_json::from_slice::<RecordingDeleteResult>(
                                     binary_array.value(0),
@@ -4087,7 +4133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap();
 
                         if monitoring_enabled {
-                            if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>()
+                            if let Some(binary_array) =
+                                data.as_array().as_any().downcast_ref::<BinaryArray>()
                             {
                                 if binary_array.len() > 0 {
                                     let metrics_data = binary_array.value(0);

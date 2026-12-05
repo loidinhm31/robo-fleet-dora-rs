@@ -1,6 +1,6 @@
 use crate::config::VAD_SAMPLE_RATE;
 use crate::session::DecodeJob;
-use dora_node_api::{arrow::array::BinaryArray, dora_core::config::DataId, DoraNode};
+use dora_node_api::{arrow_v59::array::BinaryArray, dora_core::config::DataId, DoraNode};
 use robo_rover_lib::{SpeechTranscription, SttProfile};
 use sherpa_onnx::OfflineRecognizer;
 use std::sync::{
@@ -148,6 +148,7 @@ fn send_transcription(node: &SharedNode, transcription: SpeechTranscription) {
                     Default::default(),
                     array,
                 )
+                .map_err(eyre::Report::from)
         });
     if let Err(error) = result {
         tracing::error!(%error, "failed to emit speech transcription");

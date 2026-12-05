@@ -1,5 +1,6 @@
 use aho_corasick::AhoCorasick;
 use arrow::array::{Array, BinaryArray, StringArray};
+use dora_node_api::arrow_v59 as arrow;
 use dora_node_api::{dora_core::config::DataId, DoraNode, Event};
 use eyre::Result;
 use once_cell::sync::Lazy;
@@ -635,8 +636,10 @@ fn main() -> Result<()> {
             Event::Input { id, data, .. } => match id.as_str() {
                 "text" => {
                     // Extract SpeechTranscription from Arrow BinaryArray
-                    let transcription: SpeechTranscription = if let Some(array) =
-                        data.0.as_any().downcast_ref::<arrow::array::BinaryArray>()
+                    let transcription: SpeechTranscription = if let Some(array) = data
+                        .as_array()
+                        .as_any()
+                        .downcast_ref::<arrow::array::BinaryArray>()
                     {
                         if array.len() > 0 {
                             let bytes = array.value(0);

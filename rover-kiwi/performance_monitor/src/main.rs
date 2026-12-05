@@ -1,4 +1,4 @@
-use dora_node_api::{arrow::array::BinaryArray, dora_core::config::DataId, DoraNode, Event};
+use dora_node_api::{arrow_v59::array::BinaryArray, dora_core::config::DataId, DoraNode, Event};
 use eyre::Result;
 use robo_rover_lib::init_tracing;
 use robo_rover_lib::types::{NodeMetrics, SystemMetrics};

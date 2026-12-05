@@ -5,7 +5,7 @@ mod vision_worker;
 
 use dora_node_api::{
     self,
-    arrow::array::{Array as ArrowArray, BinaryArray},
+    arrow_v59::array::{Array as ArrowArray, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event, Parameter,
 };
@@ -302,7 +302,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "web"
                     };
 
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<CameraControl>(binary_array.value(0)) {
                                 Ok(ctrl) => {
@@ -333,7 +335,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "tracking_command" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<TrackingCommand>(binary_array.value(0)) {
                                 Ok(cmd) => {
@@ -370,7 +374,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "stream_control" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<StreamControl>(binary_array.value(0)) {
                                 Ok(ctrl) => {

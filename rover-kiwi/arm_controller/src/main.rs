@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{types::GenericBinaryType, Array, AsArray, BinaryArray},
+    arrow_v59::array::{types::GenericBinaryType, Array, AsArray, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -262,7 +262,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 match id_str {
                     "arm_command" | "arm_command_zenoh" => {
-                        if let Some(array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(array) = data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if array.len() > 0 {
                                 let bytes = array.value(0);
 
@@ -320,7 +321,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     "arm_telemetry" => {
-                        if let Some(bytes_array) = data.as_bytes_opt::<GenericBinaryType<i32>>() {
+                        if let Some(bytes_array) =
+                            data.as_array().as_bytes_opt::<GenericBinaryType<i32>>()
+                        {
                             if bytes_array.len() > 0 {
                                 let bytes = bytes_array.value(0);
 

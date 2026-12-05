@@ -38,12 +38,12 @@ Upstream guide: https://github.com/dora-rs/dora/blob/main/docs/migration-from-0.
 | Phase | Name | Status | Depends |
 |---|---|---|---|
 | 01 | [Toolchain and manifests](phase-01-toolchain-and-manifests.md) | done (2026-12-05) | – |
-| 02 | [Port Rust node sources](phase-02-port-rust-node-sources.md) | pending | 01 |
+| 02 | [Port Rust node sources](phase-02-port-rust-node-sources.md) | DONE (2026-12-05 15:58 +07) | 01 |
 | 03 | [Docker, CI and Python packaging](phase-03-docker-ci-and-python-packaging.md) | pending | 02 |
 | 04 | [Runtime cutover, validation and docs](phase-04-runtime-cutover-validation-and-docs.md) | pending | 03 |
 
 <!-- evcrate-progress:start -->
-Tasks: 2/10 completed; remaining: 8.
+Tasks: 7/10 completed; remaining: 3.
 <!-- evcrate-progress:end -->
 
 ## Preconditions / related plans
@@ -77,3 +77,10 @@ Tasks: 2/10 completed; remaining: 8.
 - Overlapping plans: migrate first, rebase them after.
 - dora daemon multicast: default; turned off only if the Phase 04 check shows it linked to a bridge (pre-approved).
 - Reviewer `chmod a-x` on 353 files: not intended. The user restores +x using [reports/reviewer-chmod-353-files.txt](reports/reviewer-chmod-353-files.txt).
+
+## Phase 02 carried-over risks
+- `docker/docker-compose.yml:47,141` still sets container-wide `ZENOH_CONFIG`; remove it in Phase 03 before using the Docker flow on this branch.
+- dora 1.2 runtime and Arrow receive-latency verification remain in Phase 04.
+- `eyre {:#}` cause-chain logging and the superseded `BACKLOGS.md:324` remediation note are deferred to backlog.
+- Mongo integration tests were not exercised because `SCHEDULER_TEST_MONGODB_URI` was unset.
+- The `media_recorder` paced A/V test flaked once under load; it passed in both subsequent workspace gate runs.

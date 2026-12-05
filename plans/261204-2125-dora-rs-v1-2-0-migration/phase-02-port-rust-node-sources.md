@@ -1,4 +1,5 @@
 # Phase 02: Port Rust node sources
+**Status:** DONE — 2026-12-05 15:58 (+07)
 
 ## Context
 - Overview: [plan.md](plan.md). Exact error inventory from a 3-pass compile spike: [reports/research-dora-1-2-0-migration-evidence.md](reports/research-dora-1-2-0-migration-evidence.md).
@@ -215,14 +216,18 @@ Any fix needed here goes back to the owning port task; this task writes nothing.
 ]
 ```
 
-- [ ] <!-- evcrate-task:port-common-web-bridge --> Port common/web_bridge
-- [ ] <!-- evcrate-task:port-orchestra-nodes --> Port orchestra nodes
-- [ ] <!-- evcrate-task:port-rover-control-nodes --> Port rover control nodes
-- [ ] <!-- evcrate-task:port-rover-media-nodes --> Port rover media nodes
-- [ ] <!-- evcrate-task:workspace-compile-gate --> Workspace compile gate
+- [x] <!-- evcrate-task:port-common-web-bridge --> Port common/web_bridge
+- [x] <!-- evcrate-task:port-orchestra-nodes --> Port orchestra nodes
+- [x] <!-- evcrate-task:port-rover-control-nodes --> Port rover control nodes
+- [x] <!-- evcrate-task:port-rover-media-nodes --> Port rover media nodes
+- [x] <!-- evcrate-task:workspace-compile-gate --> Workspace compile gate
 
 ## Success criteria
-- Full workspace compiles and passes its tests on 1.100.1 against dora 1.2.0, and the leftover grep is clean.
+- [x] Full workspace compiles and passes its tests on 1.100.1 against dora 1.2.0, and the leftover grep is clean.
+
+## Completion
+Full workspace compile, tests, clippy, and residual scans passed; test counts match baseline. Rustfmt still reports 17 pre-existing hunks outside changed lines. Review cycle 2 scored 9.5/10 with 0 critical findings and 0 warnings.
+Evidence: [workspace compile gate](reports/evc-tester-261205-1510-phase-02-workspace-compile-gate.md), [fmt-fix re-verification](reports/evc-tester-261205-1535-phase-02-fmt-fix-reverification.md), [review cycle 1](reports/evc-code-reviewer-261205-1515-phase-02-review.md), [review cycle 2](reports/evc-code-reviewer-261205-1555-phase-02-review-cycle-2.md), [merge-risk assessment](../reports/merge-risk-261205-dora-rs-v1-2-0-migration-phase-02-2.md).
 
 ## Risks
 - **A blind sed hits a non-dora `data` variable.**
