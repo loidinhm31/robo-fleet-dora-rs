@@ -1,22 +1,28 @@
 //! Centralized tracing initialization for all Dora nodes.
 //!
-//! This module provides a standardized way to initialize tracing for all nodes
-//! in the robotic rover system. It uses thread-local subscribers to avoid conflicts
-//! with Dora's own tracing infrastructure.
+//! Installs ONE process-wide (global) subscriber, the same approach dora's own
+//! `dora-tracing` crate uses (`set_global_default`). A thread-local subscriber
+//! (`set_default`) would silently drop every log emitted from tokio worker
+//! threads and spawned tasks, e.g. the web_bridge Socket.IO server task.
 
-use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-/// Initialize tracing with thread-local subscriber.
+/// Marker returned by [`init_tracing`]; keeps call sites (`let _guard = ...`)
+/// unchanged. The global subscriber lives for the whole process, so dropping
+/// this value has no effect.
+#[must_use = "bind to `_guard` at the top of main() for readability"]
+pub struct TracingGuard;
+
+/// Initialize tracing with a global subscriber.
 ///
-/// This function sets up tracing with a thread-local subscriber that:
-/// - Respects RUST_LOG environment variable (defaults to "info")
-/// - Outputs clean, compact logs without extra metadata
-/// - Avoids conflicts with Dora's global subscriber
-///
-/// # Returns
-/// A `DefaultGuard` that keeps the subscriber active. The guard must be kept
-/// in scope for the duration of the program.
+/// - Respects `RUST_LOG` (defaults to `info`).
+/// - Bridges `log` crate records into tracing (via `tracing-log`), so
+///   dependencies that use `log::` macros are not lost.
+/// - Idempotent: if a global subscriber is already installed (e.g. a second
+///   call, or a host that set its own) the existing one is kept.
+/// - Output is plain text on stdout; `dora logs` captures it as node stdout.
 ///
 /// # Example
 /// ```no_run
@@ -27,9 +33,7 @@ use tracing_subscriber::EnvFilter;
 ///     // Your node code here
 /// }
 /// ```
-pub fn init_tracing() -> DefaultGuard {
-    use tracing_subscriber::layer::SubscriberExt;
-
+pub fn init_tracing() -> TracingGuard {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -37,11 +41,11 @@ pub fn init_tracing() -> DefaultGuard {
         .with_file(false)
         .with_line_number(false);
 
-    let subscriber = tracing_subscriber::Registry::default()
+    // `try_init` = set_global_default + LogTracer; Err only if already set.
+    let _ = tracing_subscriber::registry()
         .with(env_filter)
-        .with(fmt_layer);
-
-    let guard = tracing::subscriber::set_default(subscriber);
+        .with(fmt_layer)
+        .try_init();
 
     // Automatically configure XDG_RUNTIME_DIR on Unix if not set
     #[cfg(unix)]
@@ -61,5 +65,5 @@ pub fn init_tracing() -> DefaultGuard {
         }
     }
 
-    guard
+    TracingGuard
 }
