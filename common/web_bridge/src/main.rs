@@ -24,7 +24,7 @@ use robo_rover_lib::{
     RECORDING_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid;
@@ -120,6 +120,7 @@ pub struct WebRoverCommand {
 #[derive(Clone)]
 struct ClientState {
     socket_id: String,
+    media_entity_id: String,
     video_enabled: bool,
     audio_enabled: bool,
     target_fps: u8,
@@ -133,9 +134,10 @@ struct ClientState {
 }
 
 impl ClientState {
-    fn new(socket_id: String) -> Self {
+    fn new(socket_id: String, media_entity_id: String) -> Self {
         Self {
             socket_id,
+            media_entity_id,
             video_enabled: false,
             audio_enabled: false,
             target_fps: 15,
@@ -149,11 +151,11 @@ impl ClientState {
         }
     }
 
-    fn should_send_video(&self) -> bool {
-        if !self.video_enabled {
-            return false;
-        }
+    fn views_video_from(&self, entity_id: &str) -> bool {
+        self.video_enabled && self.media_entity_id == entity_id
+    }
 
+    fn video_frame_due(&self) -> bool {
         let last_sent = self.last_video_sent.lock().unwrap();
         let elapsed = last_sent.elapsed().unwrap_or(Duration::from_secs(1));
         let min_interval = Duration::from_millis((1000 / self.target_fps as u64).max(1));
@@ -166,12 +168,8 @@ impl ClientState {
         *self.video_frames_sent.lock().unwrap() += 1;
     }
 
-    fn should_send_audio(&self) -> bool {
-        if !self.audio_enabled {
-            return false;
-        }
-        // Audio is less frequent, so we send every frame
-        true
+    fn should_send_audio(&self, entity_id: &str) -> bool {
+        self.audio_enabled && self.media_entity_id == entity_id
     }
 
     fn mark_audio_sent(&self) {
@@ -253,20 +251,17 @@ fn enqueue_media_transitions(
     );
 }
 
-fn selected_browser_target(shared_state: &SharedState) -> Option<String> {
-    let selected = shared_state
-        .fleet_status
-        .lock()
-        .ok()?
-        .selected_entity
-        .clone();
+fn selected_browser_target<'a>(
+    shared_state: &SharedState,
+    client: &'a ClientState,
+) -> Option<&'a str> {
     shared_state
         .active_rovers_status
         .lock()
         .ok()?
         .active_rovers
-        .contains(&selected)
-        .then_some(selected)
+        .contains(&client.media_entity_id)
+        .then_some(client.media_entity_id.as_str())
 }
 
 fn active_rover_status_includes(status: &ActiveRoversStatus, entity_id: &str) -> bool {
@@ -294,22 +289,6 @@ impl EntityMediaState {
             stream_enabled: false,
             audio_enabled: false,
             updated_at_ms,
-        }
-    }
-}
-
-fn set_client_video_enabled(shared_state: &SharedState, socket_id: &str, enabled: bool) {
-    if let Ok(mut clients) = shared_state.video_clients.lock() {
-        if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
-            client.video_enabled = enabled;
-        }
-    }
-}
-
-fn set_client_audio_enabled(shared_state: &SharedState, socket_id: &str, enabled: bool) {
-    if let Ok(mut clients) = shared_state.video_clients.lock() {
-        if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
-            client.audio_enabled = enabled;
         }
     }
 }
@@ -449,10 +428,19 @@ fn apply_camera_control(
     let Some(action) = convert_web_command_to_camera_command(web_cmd) else {
         return Vec::new();
     };
+    let Ok(mut clients) = shared_state.video_clients.lock() else {
+        return Vec::new();
+    };
+    let Some(client) = clients
+        .iter_mut()
+        .find(|client| client.socket_id == socket_id)
+    else {
+        return Vec::new();
+    };
     let mut controls = Vec::new();
     let states = match action {
         CameraAction::Start => {
-            let Some(entity_id) = selected_browser_target(shared_state) else {
+            let Some(entity_id) = selected_browser_target(shared_state, client) else {
                 tracing::warn!(
                     socket_id,
                     "rejected browser media demand without an active selected rover"
@@ -467,17 +455,17 @@ fn apply_camera_control(
                     acquire_and_collect_starts(
                         &mut registry,
                         socket_id,
-                        &entity_id,
+                        entity_id,
                         &[("camera", MediaResource::Camera)],
                         &mut controls,
                     );
-                    snapshot_entity_media_states(&registry, [entity_id])
+                    snapshot_entity_media_states(&registry, [entity_id.to_owned()])
                 })
                 .unwrap_or_default()
         }
         CameraAction::Stop => {
-            set_client_video_enabled(shared_state, socket_id, false);
-            let selected = selected_browser_target(shared_state);
+            client.video_enabled = false;
+            let selected = selected_browser_target(shared_state, client);
             shared_state
                 .media_demand_registry
                 .lock()
@@ -486,7 +474,7 @@ fn apply_camera_control(
                     let entities = release_and_collect_stops(
                         &mut registry,
                         socket_id,
-                        selected.as_deref(),
+                        selected,
                         &[
                             ("camera", MediaResource::Camera),
                             ("stream", MediaResource::Camera),
@@ -515,17 +503,22 @@ fn apply_stream_control(
         _ => web_cmd.video_enabled.unwrap_or(false),
     };
 
+    let Ok(mut clients) = shared_state.video_clients.lock() else {
+        return Vec::new();
+    };
+    let Some(client) = clients
+        .iter_mut()
+        .find(|client| client.socket_id == socket_id)
+    else {
+        return Vec::new();
+    };
     if let Some(target_fps) = web_cmd.target_fps {
-        if let Ok(mut clients) = shared_state.video_clients.lock() {
-            if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
-                client.target_fps = target_fps.clamp(1, 120);
-            }
-        }
+        client.target_fps = target_fps.clamp(1, 120);
     }
 
     let mut controls = Vec::new();
     let states = if video_enabled {
-        let Some(entity_id) = selected_browser_target(shared_state) else {
+        let Some(entity_id) = selected_browser_target(shared_state, client) else {
             tracing::warn!(
                 socket_id,
                 "rejected browser media demand without an active selected rover"
@@ -548,16 +541,16 @@ fn apply_stream_control(
                 acquire_and_collect_starts(
                     &mut registry,
                     socket_id,
-                    &entity_id,
+                    entity_id,
                     &acquires,
                     &mut controls,
                 );
-                let mut entities = BTreeSet::from([entity_id.clone()]);
+                let mut entities = BTreeSet::from([entity_id.to_owned()]);
                 if web_cmd.audio_enabled == Some(false) {
                     entities.extend(release_and_collect_stops(
                         &mut registry,
                         socket_id,
-                        Some(&entity_id),
+                        Some(entity_id),
                         &[("stream", MediaResource::Microphone)],
                         &[MediaResource::Microphone],
                         &mut controls,
@@ -567,17 +560,17 @@ fn apply_stream_control(
             })
             .unwrap_or_default();
 
-        set_client_video_enabled(shared_state, socket_id, true);
+        client.video_enabled = true;
         if let Some(audio_enabled) = web_cmd.audio_enabled {
-            set_client_audio_enabled(shared_state, socket_id, audio_enabled);
+            client.audio_enabled = audio_enabled;
         }
         states
     } else {
-        set_client_video_enabled(shared_state, socket_id, false);
+        client.video_enabled = false;
         if web_cmd.audio_enabled == Some(false) {
-            set_client_audio_enabled(shared_state, socket_id, false);
+            client.audio_enabled = false;
         }
-        let selected = selected_browser_target(shared_state);
+        let selected = selected_browser_target(shared_state, client);
         let mut releases = vec![
             ("stream", MediaResource::Camera),
             ("stream", MediaResource::Jpeg),
@@ -597,13 +590,13 @@ fn apply_stream_control(
                 let mut entities = release_and_collect_stops(
                     &mut registry,
                     socket_id,
-                    selected.as_deref(),
+                    selected,
                     &releases,
                     &check_resources,
                     &mut controls,
                 );
                 if web_cmd.audio_enabled == Some(true) {
-                    if let Some(ref target) = selected {
+                    if let Some(target) = selected {
                         acquire_and_collect_starts(
                             &mut registry,
                             socket_id,
@@ -611,7 +604,7 @@ fn apply_stream_control(
                             &[("stream", MediaResource::Microphone)],
                             &mut controls,
                         );
-                        entities.insert(target.clone());
+                        entities.insert(target.to_owned());
                         acquired_audio = true;
                     } else {
                         tracing::warn!(
@@ -625,7 +618,7 @@ fn apply_stream_control(
             .unwrap_or_default();
 
         if acquired_audio {
-            set_client_audio_enabled(shared_state, socket_id, true);
+            client.audio_enabled = true;
         }
         states
     };
@@ -642,10 +635,19 @@ fn apply_audio_control(
     let Some(action) = convert_web_command_to_audio_command(web_cmd) else {
         return Vec::new();
     };
+    let Ok(mut clients) = shared_state.video_clients.lock() else {
+        return Vec::new();
+    };
+    let Some(client) = clients
+        .iter_mut()
+        .find(|client| client.socket_id == socket_id)
+    else {
+        return Vec::new();
+    };
     let mut controls = Vec::new();
     let states = match action {
         AudioAction::Start => {
-            let Some(entity_id) = selected_browser_target(shared_state) else {
+            let Some(entity_id) = selected_browser_target(shared_state, client) else {
                 tracing::warn!(
                     socket_id,
                     "rejected browser media demand without an active selected rover"
@@ -660,19 +662,19 @@ fn apply_audio_control(
                     acquire_and_collect_starts(
                         &mut registry,
                         socket_id,
-                        &entity_id,
+                        entity_id,
                         &[("audio", MediaResource::Microphone)],
                         &mut controls,
                     );
-                    snapshot_entity_media_states(&registry, [entity_id])
+                    snapshot_entity_media_states(&registry, [entity_id.to_owned()])
                 })
                 .unwrap_or_default();
-            set_client_audio_enabled(shared_state, socket_id, true);
+            client.audio_enabled = true;
             states
         }
         AudioAction::Stop => {
-            set_client_audio_enabled(shared_state, socket_id, false);
-            let selected = selected_browser_target(shared_state);
+            client.audio_enabled = false;
+            let selected = selected_browser_target(shared_state, client);
             shared_state
                 .media_demand_registry
                 .lock()
@@ -681,7 +683,7 @@ fn apply_audio_control(
                     let entities = release_and_collect_stops(
                         &mut registry,
                         socket_id,
-                        selected.as_deref(),
+                        selected,
                         &[
                             ("audio", MediaResource::Microphone),
                             ("stream", MediaResource::Microphone),
@@ -742,6 +744,11 @@ fn apply_fleet_select(
         return None;
     }
 
+    // Serialize routing changes with media control and frame delivery for this socket.
+    let mut clients = shared_state.video_clients.lock().ok()?;
+    let client = clients
+        .iter_mut()
+        .find(|client| client.socket_id == socket_id)?;
     let status_clone = {
         let mut fleet_status = shared_state.fleet_status.lock().unwrap();
         if !fleet_status.fleet_roster.contains(&select_cmd.entity_id) {
@@ -762,6 +769,7 @@ fn apply_fleet_select(
 
     // Migrate only this browser's owned demand. Recorder demand stays pinned.
     let media_states = move_browser_media_demand(shared_state, socket_id, &select_cmd.entity_id);
+    client.media_entity_id.clone_from(&select_cmd.entity_id);
     Some((status_clone, media_states))
 }
 
@@ -831,10 +839,24 @@ fn validate_browser_jpeg_payload(payload: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn media_source_entity<'a>(
+    parameters: &'a BTreeMap<String, dora_node_api::Parameter>,
+    standalone_entity_id: Option<&'a str>,
+) -> Option<&'a str> {
+    match parameters.get("entity_id") {
+        Some(dora_node_api::Parameter::String(entity_id)) if !entity_id.trim().is_empty() => {
+            Some(entity_id.as_str())
+        }
+        // Native camera, microphone and playback nodes omit the tag in standalone mode.
+        None => standalone_entity_id,
+        _ => None,
+    }
+}
+
 fn audio_frame_metadata(
-    parameters: &std::collections::BTreeMap<String, dora_node_api::Parameter>,
+    parameters: &BTreeMap<String, dora_node_api::Parameter>,
     payload_len: usize,
-) -> Result<(AudioFrameMetadata, Option<String>), String> {
+) -> Result<AudioFrameMetadata, String> {
     let integer = |key: &str| {
         parameters
             .get(key)
@@ -869,16 +891,12 @@ fn audio_frame_metadata(
         format: PcmSampleFormat::from_metadata_name(string("format")?)?,
     };
     validate_browser_pcm_payload(metadata, payload_len)?;
-    let entity_id = parameters.get("entity_id").and_then(|value| match value {
-        dora_node_api::Parameter::String(value) => Some(value.clone()),
-        _ => None,
-    });
-    Ok((metadata, entity_id))
+    Ok(metadata)
 }
 
 fn browser_audio_frame_payload(
     metadata: AudioFrameMetadata,
-    entity_id: Option<String>,
+    entity_id: &str,
     source_kind: &'static str,
 ) -> Value {
     let duration_ms = f64::from(metadata.sample_count) * 1_000.0
@@ -1252,13 +1270,11 @@ fn setup_socketio(
             }
         }
 
-        // Add client to video streaming list
-        let client_state = ClientState::new(socket_id.clone());
-        shared_state.video_clients.lock().unwrap().push(client_state);
-
-        // Send fleet status to newly connected client
+        // New sockets start at the fleet default; their media selections are independent.
         let fleet_status = shared_state.fleet_status.lock().unwrap().clone();
         let selected_entity = fleet_status.selected_entity.clone();
+        let client_state = ClientState::new(socket_id.clone(), selected_entity.clone());
+        shared_state.video_clients.lock().unwrap().push(client_state);
         socket.emit("fleet_status", fleet_status).ok();
         if !selected_entity.is_empty() {
             let media_state = current_entity_media_state(&shared_state, &selected_entity);
@@ -2467,6 +2483,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let node_handle = Arc::new(Mutex::new(node));
     let shared_state = SharedState::new(schedule_feedback_spool);
+    let standalone_media_entity = (env::var("MODE").as_deref() == Ok("standalone")).then(|| {
+        shared_state
+            .fleet_status
+            .lock()
+            .unwrap()
+            .selected_entity
+            .clone()
+    });
     let (io, layer) = setup_socketio(
         shared_state.clone(),
         node_handle.clone(),
@@ -3211,7 +3235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let io_for_video = io_handle.clone();
     let mut video_emit_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut video_age_metrics = MetricWindow::new(Duration::from_secs(5));
-    let mut video_sequence = FrameSequenceTracker::default();
+    let mut video_sequences: HashMap<String, FrameSequenceTracker> = HashMap::new();
     let mut audio_emit_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut audio_age_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut audio_sequences: HashMap<String, AudioFrameSequenceTracker> = HashMap::new();
@@ -3230,6 +3254,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             "rover_microphone"
                         };
+                        let Some(entity_id) = media_source_entity(
+                            &metadata.parameters,
+                            standalone_media_entity.as_deref(),
+                        ) else {
+                            record_audio_error(&mut audio_emit_metrics, &mut audio_errors.input);
+                            tracing::debug!("skipping audio frame without a rover identity");
+                            continue;
+                        };
                         let started = Instant::now();
                         if let Some(binary_array) =
                             data.as_array().as_any().downcast_ref::<BinaryArray>()
@@ -3244,10 +3276,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let audio_bytes = binary_array.value(0);
                             match audio_frame_metadata(&metadata.parameters, audio_bytes.len()) {
-                                Ok((origin, entity_id)) => {
-                                    let sequence_key_base =
-                                        entity_id.clone().unwrap_or_else(|| "direct".into());
-                                    let sequence_key = format!("{source_kind}:{sequence_key_base}");
+                                Ok(origin) => {
+                                    let sequence_key = format!("{source_kind}:{entity_id}");
                                     match audio_sequences
                                         .entry(sequence_key)
                                         .or_default()
@@ -3284,13 +3314,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &mut audio_errors.input,
                                         );
                                     }
-                                    let audio_frame_data =
-                                        browser_audio_frame_payload(origin, entity_id, source_kind);
+                                    let mut audio_frame_data = None;
 
                                     if let Ok(clients) = state_for_video.video_clients.lock() {
                                         for client in clients
                                             .iter()
-                                            .filter(|client| client.should_send_audio())
+                                            .filter(|client| client.should_send_audio(entity_id))
                                         {
                                             let socket_id = match client.socket_id.parse() {
                                                 Ok(socket_id) => socket_id,
@@ -3341,9 +3370,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 state_for_video.audio_counters.record_emit_drop();
                                                 continue;
                                             };
+                                            let frame_data =
+                                                audio_frame_data.get_or_insert_with(|| {
+                                                    browser_audio_frame_payload(
+                                                        origin,
+                                                        entity_id,
+                                                        source_kind,
+                                                    )
+                                                });
                                             match socket
                                                 .bin(vec![audio_bytes.to_vec()])
-                                                .emit("audio_frame", audio_frame_data.clone())
+                                                .emit("audio_frame", &*frame_data)
                                             {
                                                 Ok(()) => {
                                                     client.mark_audio_sent();
@@ -3431,6 +3468,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "video_frame" => {
+                        let Some(entity_id) = media_source_entity(
+                            &metadata.parameters,
+                            standalone_media_entity.as_deref(),
+                        ) else {
+                            video_emit_metrics.record_error();
+                            tracing::debug!("skipping video frame without a rover identity");
+                            continue;
+                        };
                         // Extract metadata (added by video-encoder)
                         let width = metadata
                             .parameters
@@ -3485,7 +3530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             if binary_array.len() > 0 {
                                 let emit_started = Instant::now();
-                                let jpeg_data = binary_array.value(0).to_vec();
+                                let jpeg_data = binary_array.value(0);
 
                                 let (Some(capture_frame_id), Some(capture_timestamp_ms)) =
                                     (capture_frame_id, capture_timestamp_ms)
@@ -3494,7 +3539,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tracing::error!("video frame missing capture identity");
                                     continue;
                                 };
-                                match video_sequence.observe(capture_frame_id) {
+                                let observation =
+                                    if let Some(sequence) = video_sequences.get_mut(entity_id) {
+                                        sequence.observe(capture_frame_id)
+                                    } else {
+                                        video_sequences
+                                            .entry(entity_id.to_owned())
+                                            .or_default()
+                                            .observe(capture_frame_id)
+                                    };
+                                match observation {
                                     Ok(missing) => video_emit_metrics.record_drops(missing),
                                     Err(()) => video_emit_metrics.record_error(),
                                 }
@@ -3514,7 +3568,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     jpeg_data.len()
                                 );
 
-                                if let Err(reason) = validate_browser_jpeg_payload(&jpeg_data) {
+                                if let Err(reason) = validate_browser_jpeg_payload(jpeg_data) {
                                     video_emit_metrics.record_error();
                                     tracing::warn!(
                                         reason,
@@ -3527,55 +3581,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     continue;
                                 }
 
-                                let eligible_socket_ids = {
-                                    if let Ok(clients) = state_for_video.video_clients.lock() {
-                                        clients
+                                if let Ok(clients) = state_for_video.video_clients.lock() {
+                                    let namespace = io_for_video
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .and_then(|io| io.of("/"));
+                                    if let Some(namespace) = namespace {
+                                        let mut frame_data = None;
+                                        for client in clients
                                             .iter()
-                                            .filter_map(|client| {
-                                                if client.should_send_video() {
-                                                    client.mark_video_sent();
-                                                    Some(client.socket_id.clone())
-                                                } else {
-                                                    client.mark_frame_dropped();
-                                                    video_emit_metrics.record_drop();
-                                                    None
-                                                }
-                                            })
-                                            .collect::<Vec<_>>()
-                                    } else {
-                                        Vec::new()
-                                    }
-                                };
-
-                                if !eligible_socket_ids.is_empty() {
-                                    let frame_data = browser_video_frame_payload(
-                                        capture_timestamp_ms,
-                                        capture_frame_id,
-                                        width,
-                                        height,
-                                        &codec,
-                                    );
-
-                                    for socket_id in eligible_socket_ids {
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            if let Ok(parsed_socket_id) = socket_id.parse() {
-                                                if let Some(socket) =
-                                                    io.of("/").unwrap().get_socket(parsed_socket_id)
+                                            .filter(|client| client.views_video_from(entity_id))
+                                        {
+                                            if !client.video_frame_due() {
+                                                client.mark_frame_dropped();
+                                                video_emit_metrics.record_drop();
+                                                continue;
+                                            }
+                                            client.mark_video_sent();
+                                            if let Some(socket) =
+                                                client.socket_id.parse().ok().and_then(
+                                                    |socket_id| namespace.get_socket(socket_id),
+                                                )
+                                            {
+                                                let data = frame_data.get_or_insert_with(|| {
+                                                    browser_video_frame_payload(
+                                                        capture_timestamp_ms,
+                                                        capture_frame_id,
+                                                        width,
+                                                        height,
+                                                        &codec,
+                                                    )
+                                                });
+                                                match socket
+                                                    .bin(vec![jpeg_data.to_vec()])
+                                                    .emit("video_frame", &*data)
                                                 {
-                                                    match socket
-                                                        .bin(vec![jpeg_data.clone()])
-                                                        .emit("video_frame", frame_data.clone())
-                                                    {
-                                                        Ok(_) => {
-                                                            video_emit_metrics.record(
-                                                                emit_started.elapsed(),
-                                                                jpeg_data.len(),
-                                                            );
-                                                        }
-                                                        Err(error) => {
-                                                            video_emit_metrics.record_error();
-                                                            tracing::warn!(%error, "video frame emit failed");
-                                                        }
+                                                    Ok(()) => video_emit_metrics.record(
+                                                        emit_started.elapsed(),
+                                                        jpeg_data.len(),
+                                                    ),
+                                                    Err(error) => {
+                                                        video_emit_metrics.record_error();
+                                                        tracing::warn!(%error, "video frame emit failed");
                                                     }
                                                 }
                                             }
@@ -4789,8 +4837,7 @@ mod tests {
             sample_count: 800,
             format: PcmSampleFormat::S16Le,
         };
-        let payload =
-            browser_audio_frame_payload(origin, Some("rover-a".into()), "rover_microphone");
+        let payload = browser_audio_frame_payload(origin, "rover-a", "rover_microphone");
         let pcm = vec![0u8; 1_600];
         let packet = Packet::bin_event("/", "audio_frame", payload, vec![pcm.clone()]);
 
@@ -4857,7 +4904,7 @@ mod tests {
 
     #[test]
     fn audio_drop_accounting_is_separate_from_video_drops() {
-        let client = ClientState::new("client-a".to_owned());
+        let client = ClientState::new("client-a".to_owned(), "rover-a".to_owned());
 
         client.mark_audio_dropped();
 
@@ -4930,21 +4977,91 @@ mod tests {
     }
 
     fn register_test_client(state: &SharedState, socket_id: &str) {
+        let entity_id = state.fleet_status.lock().unwrap().selected_entity.clone();
         state
             .video_clients
             .lock()
             .unwrap()
-            .push(ClientState::new(socket_id.to_owned()));
+            .push(ClientState::new(socket_id.to_owned(), entity_id));
     }
 
     #[test]
     fn client_state_defaults_disable_auto_streaming() {
-        let client = ClientState::new("socket-default".to_owned());
+        let client = ClientState::new("socket-default".to_owned(), "rover-a".to_owned());
 
         assert!(!client.video_enabled);
         assert!(!client.audio_enabled);
-        assert!(!client.should_send_video());
-        assert!(!client.should_send_audio());
+        assert!(!client.views_video_from("rover-a"));
+        assert!(!client.should_send_audio("rover-a"));
+    }
+
+    #[test]
+    fn untagged_media_is_attributed_only_to_the_standalone_rover() {
+        let mut parameters = BTreeMap::new();
+        assert_eq!(media_source_entity(&parameters, None), None);
+        assert_eq!(
+            media_source_entity(&parameters, Some("rover-a")),
+            Some("rover-a")
+        );
+
+        parameters.insert(
+            "entity_id".into(),
+            dora_node_api::Parameter::String("rover-b".into()),
+        );
+        assert_eq!(
+            media_source_entity(&parameters, Some("rover-a")),
+            Some("rover-b")
+        );
+        parameters.insert(
+            "entity_id".into(),
+            dora_node_api::Parameter::String(" ".into()),
+        );
+        assert_eq!(media_source_entity(&parameters, Some("rover-a")), None);
+    }
+
+    #[tokio::test]
+    async fn browser_media_routes_only_to_each_sockets_selected_rover() {
+        let state = test_shared_state("rover-a", &["rover-a", "rover-b"]);
+        register_test_client(&state, "viewer-a");
+        register_test_client(&state, "viewer-b");
+
+        let start = WebStreamControlCommand {
+            command: "start".into(),
+            video_enabled: Some(true),
+            audio_enabled: Some(true),
+            target_fps: None,
+        };
+        apply_stream_control(&state, "viewer-b", &start);
+        apply_fleet_select(
+            &state,
+            "viewer-b",
+            &FleetSelectCommand {
+                entity_id: "rover-b".into(),
+                timestamp: 1,
+            },
+        )
+        .unwrap();
+        // Starting the other browser after the global default changed must not
+        // switch its media target or let it receive the other browser's frames.
+        let states = apply_stream_control(&state, "viewer-a", &start);
+        assert_eq!(states[0].entity_id, "rover-a");
+        assert!(states[0].stream_enabled && states[0].audio_enabled);
+
+        let clients = state.video_clients.lock().unwrap();
+        for (entity_id, socket_id) in [("rover-a", "viewer-a"), ("rover-b", "viewer-b")] {
+            let video: Vec<_> = clients
+                .iter()
+                .filter(|client| client.views_video_from(entity_id))
+                .map(|client| client.socket_id.as_str())
+                .collect();
+            let audio: Vec<_> = clients
+                .iter()
+                .filter(|client| client.should_send_audio(entity_id))
+                .map(|client| client.socket_id.as_str())
+                .collect();
+            assert_eq!(video, [socket_id]);
+            assert_eq!(audio, [socket_id]);
+        }
     }
 
     #[tokio::test]

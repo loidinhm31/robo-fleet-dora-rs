@@ -134,15 +134,19 @@ The system uses **two separate zenoh_bridge implementations** for clean separati
 **Runs on**: Workstation
 
 **Behavior**:
-- **Subscribes FROM Zenoh**: Encoded video, audio, telemetry, and processed detections from selected rover
-  - `rover/{selected_entity}/video/jpeg/v1` - versioned JPEG for web streaming
-  - `rover/{selected_entity}/audio/raw` - Float32 for STT
-  - `rover/{selected_entity}/video/detections` - Tracked detections from rover
-  - `rover/{selected_entity}/telemetry/*` - All telemetry (including tracking)
-  - `rover/{selected_entity}/metrics` - Performance data
+- **Subscribes FROM Zenoh**: Encoded video, audio, telemetry, and processed detections from active rovers
+  - `rover/{entity_id}/video/jpeg/v1` - versioned JPEG for web streaming
+  - `rover/{entity_id}/audio/raw` - rover microphone audio
+  - `rover/{entity_id}/video/detections` - Tracked detections from rover
+  - `rover/{entity_id}/telemetry/*` - All telemetry (including tracking)
+  - `rover/{entity_id}/metrics` - Performance data
 
 - **Publishes TO Zenoh**: Commands to rover
   - `rover/{selected_entity}/cmd/*` - All command types (movement, arm, camera, tracking, stream control, etc.)
+
+The web bridge sends JPEG, microphone, and speaker-monitor audio only to enabled
+viewers who selected that rover. One viewer changing rovers does not retarget
+another viewer's media.
 
 ### Environment Variables
 
