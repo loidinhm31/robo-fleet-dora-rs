@@ -14,24 +14,23 @@ use robo_rover_lib::types::{
 };
 use robo_rover_lib::{
     capture_age_ms, init_tracing, record_capture_age, ArmCommand, ArmCommandWithMetadata,
-    AudioAction, AudioControl, AudioFrameMetadata, AudioFrameSequenceTracker, CameraAction,
-    CameraControl, CommandMetadata, CommandPriority, FrameSequenceTracker, InputSource,
-    MetricWindow, PcmSampleFormat, RecordingClipQueryResult, RecordingCoordinatorFeedback,
-    RecordingReasonCode, RecordingReconciliationRequest, RecordingReconciliationSnapshot,
-    RecordingSessionCommandResult, RecordingSessionStatus, RoverCommand, RoverCommandWithMetadata,
-    ScheduledRecordingIntent, StreamControl, TargetedMediaControl, TtsAckState, TtsCommand,
-    TtsCommandAck, TtsCommandResult, TtsConfigState, TtsConfigUpdate, TtsLanguage,
-    TtsRuntimeConfig, VoiceReasonCode, VoiceStatus,
+    AudioAction, AudioFrameMetadata, AudioFrameSequenceTracker, CameraAction, CommandMetadata,
+    CommandPriority, FrameSequenceTracker, InputSource, MetricWindow, PcmSampleFormat,
+    RecordingClipQueryResult, RecordingCoordinatorFeedback, RecordingReasonCode,
+    RecordingReconciliationRequest, RecordingReconciliationSnapshot, RecordingSessionCommandResult,
+    RecordingSessionStatus, RoverCommand, RoverCommandWithMetadata, ScheduledRecordingIntent,
+    TargetedMediaControl, TtsAckState, TtsCommand, TtsCommandAck, TtsCommandResult, TtsConfigState,
+    TtsConfigUpdate, TtsLanguage, TtsRuntimeConfig, VoiceReasonCode, VoiceStatus,
+    RECORDING_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid;
 
 use axum::http::{HeaderValue, Method};
 use axum::{body::Body, middleware, response::Response};
-use log::info;
 use mongodb::Collection;
 use serde_json::Value;
 use socketioxide::{
@@ -140,7 +139,7 @@ impl ClientState {
         Self {
             socket_id,
             video_enabled: false,
-            audio_enabled: true,
+            audio_enabled: false,
             target_fps: 15,
             last_video_sent: Arc::new(Mutex::new(SystemTime::now())),
             last_audio_sent: Arc::new(Mutex::new(SystemTime::now())),
@@ -231,17 +230,29 @@ fn browser_consumer_id(socket_id: &str, intent: &str) -> String {
     format!("{}{}", browser_consumer_prefix(socket_id), intent)
 }
 
+fn enqueue_media_controls(
+    queue: &Mutex<Vec<TargetedMediaControl>>,
+    controls: impl IntoIterator<Item = TargetedMediaControl>,
+) {
+    let mut controls = controls.into_iter().peekable();
+    if controls.peek().is_none() {
+        return;
+    }
+    if let Ok(mut queue) = queue.lock() {
+        queue.extend(controls);
+    }
+}
+
 fn enqueue_media_transitions(
     queue: &Mutex<Vec<TargetedMediaControl>>,
     transitions: impl IntoIterator<Item = MediaDemandTransition>,
 ) {
-    if let Ok(mut queue) = queue.lock() {
-        queue.extend(
-            transitions
-                .into_iter()
-                .map(|transition| transition.targeted_control()),
-        );
-    }
+    enqueue_media_controls(
+        queue,
+        transitions
+            .into_iter()
+            .map(|transition| transition.targeted_control()),
+    );
 }
 
 fn selected_browser_target(shared_state: &SharedState) -> Option<String> {
@@ -267,60 +278,526 @@ fn active_rover_status_includes(status: &ActiveRoversStatus, entity_id: &str) ->
         .any(|active| active == entity_id)
 }
 
-fn set_browser_media_demand(
-    shared_state: &SharedState,
-    socket_id: &str,
-    intent: &str,
-    resource: MediaResource,
-    enabled: bool,
-) {
-    let consumer_id = browser_consumer_id(socket_id, intent);
-    let transitions = shared_state
-        .media_demand_registry
-        .lock()
-        .ok()
-        .and_then(|mut registry| {
-            let transition = if enabled {
-                let Some(entity_id) = selected_browser_target(shared_state) else {
-                    tracing::warn!(
-                        socket_id,
-                        "rejected browser media demand without an active selected rover"
-                    );
-                    return None;
-                };
-                registry.acquire(entity_id, consumer_id, resource)
-            } else {
-                registry.release_consumer_resource(&consumer_id, resource)
-            };
-            transition.map(|transition| vec![transition])
-        })
-        .unwrap_or_default();
-    enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+/// Authoritative per-entity browser media control state synced via `media_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityMediaState {
+    pub entity_id: String,
+    pub camera_enabled: bool,
+    pub stream_enabled: bool,
+    pub audio_enabled: bool,
+    pub updated_at_ms: u64,
 }
 
-fn move_browser_media_demand(shared_state: &SharedState, socket_id: &str, entity_id: &str) {
-    let transitions = shared_state
+impl EntityMediaState {
+    fn new(entity_id: impl Into<String>, updated_at_ms: u64) -> Self {
+        Self {
+            entity_id: entity_id.into(),
+            camera_enabled: false,
+            stream_enabled: false,
+            audio_enabled: false,
+            updated_at_ms,
+        }
+    }
+}
+
+fn set_client_video_enabled(shared_state: &SharedState, socket_id: &str, enabled: bool) {
+    if let Ok(mut clients) = shared_state.video_clients.lock() {
+        if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
+            client.video_enabled = enabled;
+        }
+    }
+}
+
+fn set_client_audio_enabled(shared_state: &SharedState, socket_id: &str, enabled: bool) {
+    if let Ok(mut clients) = shared_state.video_clients.lock() {
+        if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
+            client.audio_enabled = enabled;
+        }
+    }
+}
+
+fn entity_media_state_from_registry(
+    registry: &MediaDemandRegistry,
+    entity_id: &str,
+) -> EntityMediaState {
+    EntityMediaState {
+        entity_id: entity_id.to_owned(),
+        camera_enabled: registry.has_demand(entity_id, MediaResource::Camera),
+        stream_enabled: registry.has_demand(entity_id, MediaResource::Jpeg),
+        audio_enabled: registry.has_demand(entity_id, MediaResource::Microphone),
+        updated_at_ms: current_timestamp_ms(),
+    }
+}
+
+fn current_entity_media_state(shared_state: &SharedState, entity_id: &str) -> EntityMediaState {
+    if let Ok(registry) = shared_state.media_demand_registry.lock() {
+        return entity_media_state_from_registry(&registry, entity_id);
+    }
+    EntityMediaState::new(entity_id, current_timestamp_ms())
+}
+
+fn snapshot_entity_media_states(
+    registry: &MediaDemandRegistry,
+    entities: impl IntoIterator<Item = String>,
+) -> Vec<EntityMediaState> {
+    entities
+        .into_iter()
+        .filter(|entity_id| !entity_id.is_empty())
+        .map(|entity_id| entity_media_state_from_registry(registry, &entity_id))
+        .collect()
+}
+
+fn emit_media_state(socket: &SocketRef, state: &EntityMediaState) {
+    match serde_json::to_value(state) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("media_state", payload) {
+                tracing::warn!(%error, "failed to emit media_state");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize media_state");
+        }
+    }
+}
+
+fn broadcast_media_state(
+    io: &SocketIo,
+    session_registry: &SessionRegistry,
+    state: &EntityMediaState,
+) {
+    if let Some(namespace) = io.of("/") {
+        emit_authenticated(
+            namespace,
+            session_registry,
+            "media_state",
+            serde_json::to_value(state).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn acquire_and_collect_starts(
+    registry: &mut MediaDemandRegistry,
+    socket_id: &str,
+    entity_id: &str,
+    acquires: &[(&str, MediaResource)],
+    controls: &mut Vec<TargetedMediaControl>,
+) {
+    for (intent, resource) in acquires {
+        if let Some(transition) = registry.acquire(
+            entity_id.to_owned(),
+            browser_consumer_id(socket_id, intent),
+            *resource,
+        ) {
+            controls.push(transition.targeted_control());
+        }
+    }
+}
+
+/// Release browser demand claims across one or more intents and append
+/// `TargetedMediaControl` stop commands for any checked resource that now has
+/// zero remaining demand in `MediaDemandRegistry` — even if this socket held no
+/// prior demand (e.g. rover booted ON before the client connected).
+fn release_and_collect_stops(
+    registry: &mut MediaDemandRegistry,
+    socket_id: &str,
+    selected: Option<&str>,
+    releases: &[(&str, MediaResource)],
+    check_resources: &[MediaResource],
+    controls: &mut Vec<TargetedMediaControl>,
+) -> BTreeSet<String> {
+    let mut entities = BTreeSet::new();
+    if let Some(entity_id) = selected.filter(|entity_id| !entity_id.is_empty()) {
+        entities.insert(entity_id.to_owned());
+    }
+
+    for (intent, resource) in releases {
+        if let Some(entity_id) =
+            registry.release_consumer_resource_entity(&browser_consumer_id(socket_id, intent), *resource)
+        {
+            entities.insert(entity_id);
+        }
+    }
+
+    for entity_id in &entities {
+        let stop_if_unclaimed = |resource: MediaResource| {
+            check_resources
+                .contains(&resource)
+                .then(|| !registry.has_demand(entity_id, resource))
+                .filter(|stop| *stop)
+                .map(|_| false)
+        };
+        let camera_enabled = stop_if_unclaimed(MediaResource::Camera);
+        let jpeg_enabled = stop_if_unclaimed(MediaResource::Jpeg);
+        let microphone_enabled = stop_if_unclaimed(MediaResource::Microphone);
+        if camera_enabled.is_some() || jpeg_enabled.is_some() || microphone_enabled.is_some() {
+            controls.push(TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: entity_id.clone(),
+                camera_enabled,
+                jpeg_enabled,
+                microphone_enabled,
+            });
+        }
+    }
+
+    entities
+}
+
+fn apply_camera_control(
+    shared_state: &SharedState,
+    socket_id: &str,
+    web_cmd: &WebCameraCommand,
+) -> Vec<EntityMediaState> {
+    let Some(action) = convert_web_command_to_camera_command(web_cmd) else {
+        return Vec::new();
+    };
+    let mut controls = Vec::new();
+    let states = match action {
+        CameraAction::Start => {
+            let Some(entity_id) = selected_browser_target(shared_state) else {
+                tracing::warn!(
+                    socket_id,
+                    "rejected browser media demand without an active selected rover"
+                );
+                return Vec::new();
+            };
+            shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .map(|mut registry| {
+                    acquire_and_collect_starts(
+                        &mut registry,
+                        socket_id,
+                        &entity_id,
+                        &[("camera", MediaResource::Camera)],
+                        &mut controls,
+                    );
+                    snapshot_entity_media_states(&registry, [entity_id])
+                })
+                .unwrap_or_default()
+        }
+        CameraAction::Stop => {
+            set_client_video_enabled(shared_state, socket_id, false);
+            let selected = selected_browser_target(shared_state);
+            shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .map(|mut registry| {
+                    let entities = release_and_collect_stops(
+                        &mut registry,
+                        socket_id,
+                        selected.as_deref(),
+                        &[
+                            ("camera", MediaResource::Camera),
+                            ("stream", MediaResource::Camera),
+                            ("stream", MediaResource::Jpeg),
+                        ],
+                        &[MediaResource::Camera, MediaResource::Jpeg],
+                        &mut controls,
+                    );
+                    snapshot_entity_media_states(&registry, entities)
+                })
+                .unwrap_or_default()
+        }
+    };
+    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    states
+}
+
+fn apply_stream_control(
+    shared_state: &SharedState,
+    socket_id: &str,
+    web_cmd: &WebStreamControlCommand,
+) -> Vec<EntityMediaState> {
+    let video_enabled = match web_cmd.command.as_str() {
+        "start" | "resume" => web_cmd.video_enabled != Some(false),
+        "stop" | "pause" => false,
+        _ => web_cmd.video_enabled.unwrap_or(false),
+    };
+
+    if let Some(target_fps) = web_cmd.target_fps {
+        if let Ok(mut clients) = shared_state.video_clients.lock() {
+            if let Some(client) = clients.iter_mut().find(|c| c.socket_id == socket_id) {
+                client.target_fps = target_fps.clamp(1, 120);
+            }
+        }
+    }
+
+    let mut controls = Vec::new();
+    let states = if video_enabled {
+        let Some(entity_id) = selected_browser_target(shared_state) else {
+            tracing::warn!(
+                socket_id,
+                "rejected browser media demand without an active selected rover"
+            );
+            return Vec::new();
+        };
+        let mut acquires = vec![
+            ("stream", MediaResource::Camera),
+            ("stream", MediaResource::Jpeg),
+        ];
+        if web_cmd.audio_enabled == Some(true) {
+            acquires.push(("stream", MediaResource::Microphone));
+        }
+
+        let states = shared_state
+            .media_demand_registry
+            .lock()
+            .ok()
+            .map(|mut registry| {
+                acquire_and_collect_starts(
+                    &mut registry,
+                    socket_id,
+                    &entity_id,
+                    &acquires,
+                    &mut controls,
+                );
+                let mut entities = BTreeSet::from([entity_id.clone()]);
+                if web_cmd.audio_enabled == Some(false) {
+                    entities.extend(release_and_collect_stops(
+                        &mut registry,
+                        socket_id,
+                        Some(&entity_id),
+                        &[("stream", MediaResource::Microphone)],
+                        &[MediaResource::Microphone],
+                        &mut controls,
+                    ));
+                }
+                snapshot_entity_media_states(&registry, entities)
+            })
+            .unwrap_or_default();
+
+        set_client_video_enabled(shared_state, socket_id, true);
+        if let Some(audio_enabled) = web_cmd.audio_enabled {
+            set_client_audio_enabled(shared_state, socket_id, audio_enabled);
+        }
+        states
+    } else {
+        set_client_video_enabled(shared_state, socket_id, false);
+        if web_cmd.audio_enabled == Some(false) {
+            set_client_audio_enabled(shared_state, socket_id, false);
+        }
+        let selected = selected_browser_target(shared_state);
+        let mut releases = vec![
+            ("stream", MediaResource::Camera),
+            ("stream", MediaResource::Jpeg),
+        ];
+        let mut check_resources = vec![MediaResource::Camera, MediaResource::Jpeg];
+        if web_cmd.audio_enabled == Some(false) {
+            releases.push(("stream", MediaResource::Microphone));
+            check_resources.push(MediaResource::Microphone);
+        }
+
+        let mut acquired_audio = false;
+        let states = shared_state
+            .media_demand_registry
+            .lock()
+            .ok()
+            .map(|mut registry| {
+                let mut entities = release_and_collect_stops(
+                    &mut registry,
+                    socket_id,
+                    selected.as_deref(),
+                    &releases,
+                    &check_resources,
+                    &mut controls,
+                );
+                if web_cmd.audio_enabled == Some(true) {
+                    if let Some(ref target) = selected {
+                        acquire_and_collect_starts(
+                            &mut registry,
+                            socket_id,
+                            target,
+                            &[("stream", MediaResource::Microphone)],
+                            &mut controls,
+                        );
+                        entities.insert(target.clone());
+                        acquired_audio = true;
+                    } else {
+                        tracing::warn!(
+                            socket_id,
+                            "rejected browser media demand without an active selected rover"
+                        );
+                    }
+                }
+                snapshot_entity_media_states(&registry, entities)
+            })
+            .unwrap_or_default();
+
+        if acquired_audio {
+            set_client_audio_enabled(shared_state, socket_id, true);
+        }
+        states
+    };
+
+    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    states
+}
+
+fn apply_audio_control(
+    shared_state: &SharedState,
+    socket_id: &str,
+    web_cmd: &WebAudioCommand,
+) -> Vec<EntityMediaState> {
+    let Some(action) = convert_web_command_to_audio_command(web_cmd) else {
+        return Vec::new();
+    };
+    let mut controls = Vec::new();
+    let states = match action {
+        AudioAction::Start => {
+            let Some(entity_id) = selected_browser_target(shared_state) else {
+                tracing::warn!(
+                    socket_id,
+                    "rejected browser media demand without an active selected rover"
+                );
+                return Vec::new();
+            };
+            let states = shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .map(|mut registry| {
+                    acquire_and_collect_starts(
+                        &mut registry,
+                        socket_id,
+                        &entity_id,
+                        &[("audio", MediaResource::Microphone)],
+                        &mut controls,
+                    );
+                    snapshot_entity_media_states(&registry, [entity_id])
+                })
+                .unwrap_or_default();
+            set_client_audio_enabled(shared_state, socket_id, true);
+            states
+        }
+        AudioAction::Stop => {
+            set_client_audio_enabled(shared_state, socket_id, false);
+            let selected = selected_browser_target(shared_state);
+            shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .map(|mut registry| {
+                    let entities = release_and_collect_stops(
+                        &mut registry,
+                        socket_id,
+                        selected.as_deref(),
+                        &[
+                            ("audio", MediaResource::Microphone),
+                            ("stream", MediaResource::Microphone),
+                        ],
+                        &[MediaResource::Microphone],
+                        &mut controls,
+                    );
+                    snapshot_entity_media_states(&registry, entities)
+                })
+                .unwrap_or_default()
+        }
+    };
+    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    states
+}
+
+fn move_browser_media_demand(
+    shared_state: &SharedState,
+    socket_id: &str,
+    entity_id: &str,
+) -> Vec<EntityMediaState> {
+    let prefix = browser_consumer_prefix(socket_id);
+    let (transitions, states) = shared_state
         .media_demand_registry
         .lock()
         .ok()
         .map(|mut registry| {
-            registry.move_consumer_prefix(&browser_consumer_prefix(socket_id), entity_id)
+            let old_entities = registry.entities_for_consumer_prefix(&prefix);
+            let transitions = registry.move_consumer_prefix(&prefix, entity_id);
+            let mut affected: BTreeSet<String> = old_entities
+                .into_iter()
+                .filter(|old_entity| !old_entity.is_empty() && old_entity != entity_id)
+                .collect();
+            if !entity_id.is_empty() {
+                affected.insert(entity_id.to_owned());
+            }
+            let states = snapshot_entity_media_states(&registry, affected);
+            (transitions, states)
         })
         .unwrap_or_default();
     enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+    states
 }
 
-fn remove_browser_media_demand(shared_state: &SharedState, socket_id: &str) {
-    if let Ok(mut clients) = shared_state.video_clients.lock() {
-        clients.retain(|client| client.socket_id != socket_id);
-    }
-    let transitions = shared_state
-        .media_demand_registry
+fn apply_fleet_select(
+    shared_state: &SharedState,
+    socket_id: &str,
+    select_cmd: &FleetSelectCommand,
+) -> Option<(FleetStatus, Vec<EntityMediaState>)> {
+    let target_is_active = shared_state
+        .active_rovers_status
         .lock()
         .ok()
-        .map(|mut registry| registry.release_consumer_prefix(&browser_consumer_prefix(socket_id)))
+        .is_some_and(|status| active_rover_status_includes(&status, &select_cmd.entity_id));
+
+    if !target_is_active {
+        tracing::warn!("Cannot select inactive rover: {}", select_cmd.entity_id);
+        return None;
+    }
+
+    let status_clone = {
+        let mut fleet_status = shared_state.fleet_status.lock().unwrap();
+        if !fleet_status.fleet_roster.contains(&select_cmd.entity_id) {
+            tracing::warn!("Invalid entity_id selection: {}", select_cmd.entity_id);
+            return None;
+        }
+        fleet_status.selected_entity = select_cmd.entity_id.clone();
+        fleet_status.timestamp = select_cmd.timestamp;
+
+        // Queue command to send to orchestra-bridge
+        if let Ok(mut queue) = shared_state.fleet_select_command_queue.lock() {
+            queue.push(select_cmd.clone());
+        }
+
+        // Release lock before migrating media demand and broadcasting
+        fleet_status.clone()
+    };
+
+    // Migrate only this browser's owned demand. Recorder demand stays pinned.
+    let media_states = move_browser_media_demand(shared_state, socket_id, &select_cmd.entity_id);
+    Some((status_clone, media_states))
+}
+
+fn release_browser_media_demand(
+    video_clients: &Mutex<Vec<ClientState>>,
+    media_demand_registry: &Mutex<MediaDemandRegistry>,
+    targeted_media_control_queue: &Mutex<Vec<TargetedMediaControl>>,
+    socket_id: &str,
+) -> Vec<EntityMediaState> {
+    if let Ok(mut clients) = video_clients.lock() {
+        clients.retain(|client| client.socket_id != socket_id);
+    }
+    let prefix = browser_consumer_prefix(socket_id);
+    let (transitions, states) = media_demand_registry
+        .lock()
+        .ok()
+        .map(|mut registry| {
+            let affected_entities = registry.entities_for_consumer_prefix(&prefix);
+            let transitions = registry.release_consumer_prefix(&prefix);
+            let states = snapshot_entity_media_states(&registry, affected_entities);
+            (transitions, states)
+        })
         .unwrap_or_default();
-    enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+    enqueue_media_transitions(targeted_media_control_queue, transitions);
+    states
+}
+
+fn remove_browser_media_demand(shared_state: &SharedState, socket_id: &str) -> Vec<EntityMediaState> {
+    release_browser_media_demand(
+        &shared_state.video_clients,
+        &shared_state.media_demand_registry,
+        &shared_state.targeted_media_control_queue,
+        socket_id,
+    )
 }
 
 fn browser_video_frame_payload(
@@ -513,9 +990,6 @@ pub struct WebFleetSubscriptionCommand {
 struct SharedState {
     pub arm_command_queue: Arc<Mutex<Vec<WebArmCommand>>>,
     pub rover_command_queue: Arc<Mutex<Vec<WebRoverCommand>>>,
-    pub camera_command_queue: Arc<Mutex<Vec<WebCameraCommand>>>,
-    pub audio_command_queue: Arc<Mutex<Vec<WebAudioCommand>>>,
-    pub stream_command_queue: Arc<Mutex<Vec<StreamControl>>>,
     pub targeted_media_control_queue: Arc<Mutex<Vec<TargetedMediaControl>>>,
     pub tracking_command_queue: Arc<Mutex<Vec<WebTrackingCommand>>>,
     pub tts_command_queue: Arc<Mutex<Vec<TtsCommand>>>,
@@ -581,9 +1055,6 @@ impl SharedState {
         Self {
             arm_command_queue: Arc::new(Mutex::new(Vec::new())),
             rover_command_queue: Arc::new(Mutex::new(Vec::new())),
-            camera_command_queue: Arc::new(Mutex::new(Vec::new())),
-            audio_command_queue: Arc::new(Mutex::new(Vec::new())),
-            stream_command_queue: Arc::new(Mutex::new(Vec::new())),
             targeted_media_control_queue: Arc::new(Mutex::new(Vec::new())),
             tracking_command_queue: Arc::new(Mutex::new(Vec::new())),
             tts_command_queue: Arc::new(Mutex::new(Vec::new())),
@@ -707,6 +1178,7 @@ fn setup_socketio(
     let io_for_fleet = io.clone();
     let io_for_active_rovers = io.clone();
     let io_for_voice = io.clone();
+    let io_for_media = io.clone();
 
     io.ns("/", move |socket: SocketRef, TryData::<AuthCredentials>(auth)| {
         let user_collection = user_collection.clone();
@@ -785,7 +1257,12 @@ fn setup_socketio(
 
         // Send fleet status to newly connected client
         let fleet_status = shared_state.fleet_status.lock().unwrap().clone();
+        let selected_entity = fleet_status.selected_entity.clone();
         socket.emit("fleet_status", fleet_status).ok();
+        if !selected_entity.is_empty() {
+            let media_state = current_entity_media_state(&shared_state, &selected_entity);
+            emit_media_state(&socket, &media_state);
+        }
         emit_tts_config_state(&socket, &current_tts_config_state(&shared_state));
         for status in current_voice_statuses(&shared_state) {
             emit_voice_status(&socket, &status);
@@ -1219,6 +1696,7 @@ fn setup_socketio(
 
         let shared_state_clone = shared_state.clone();
         let socket_id_clone = socket_id.clone();
+        let io_for_media_clone = io_for_media.clone();
         socket.on(
             "camera_control",
             move |socket: SocketRef, Data::<Value>(data)| {
@@ -1234,13 +1712,11 @@ fn setup_socketio(
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebCameraCommand>(data) {
                     tracing::debug!("Received camera control: {:?}", web_cmd.command);
-                    if let Some(action) = convert_web_command_to_camera_command(&web_cmd) {
-                        set_browser_media_demand(
-                            &shared_state_clone,
-                            &socket_id_clone,
-                            "camera",
-                            MediaResource::Camera,
-                            matches!(action, CameraAction::Start),
+                    for state in apply_camera_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
+                        broadcast_media_state(
+                            &io_for_media_clone,
+                            &shared_state_clone.session_registry,
+                            &state,
                         );
                     }
                 }
@@ -1249,6 +1725,7 @@ fn setup_socketio(
 
         let shared_state_clone = shared_state.clone();
         let socket_id_clone = socket_id.clone();
+        let io_for_media_clone = io_for_media.clone();
         socket.on(
             "stream_control",
             move |socket: SocketRef, Data::<Value>(data)| {
@@ -1264,22 +1741,12 @@ fn setup_socketio(
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
 
                 if let Ok(web_cmd) = serde_json::from_value::<WebStreamControlCommand>(data) {
-                    let enabled = match web_cmd.command.as_str() {
-                        "start" | "resume" => true,
-                        "stop" | "pause" => false,
-                        _ => web_cmd.video_enabled.unwrap_or(false),
-                    };
-                    if let Ok(mut clients) = shared_state_clone.video_clients.lock() {
-                        if let Some(client) = clients.iter_mut().find(|client| client.socket_id == socket_id_clone) {
-                            client.video_enabled = enabled;
-                            if let Some(target_fps) = web_cmd.target_fps { client.target_fps = target_fps.clamp(1, 120); }
-                            if let Some(audio_enabled) = web_cmd.audio_enabled { client.audio_enabled = audio_enabled; }
-                        }
-                    }
-                    set_browser_media_demand(&shared_state_clone, &socket_id_clone, "stream", MediaResource::Camera, enabled);
-                    set_browser_media_demand(&shared_state_clone, &socket_id_clone, "stream", MediaResource::Jpeg, enabled);
-                    if let Some(audio_enabled) = web_cmd.audio_enabled {
-                        set_browser_media_demand(&shared_state_clone, &socket_id_clone, "stream", MediaResource::Microphone, audio_enabled);
+                    for state in apply_stream_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
+                        broadcast_media_state(
+                            &io_for_media_clone,
+                            &shared_state_clone.session_registry,
+                            &state,
+                        );
                     }
                 }
             },
@@ -1287,6 +1754,7 @@ fn setup_socketio(
 
         let shared_state_clone = shared_state.clone();
         let socket_id_clone = socket_id.clone();
+        let io_for_media_clone = io_for_media.clone();
         socket.on(
             "audio_control",
             move |socket: SocketRef, Data::<Value>(data)| {
@@ -1302,12 +1770,12 @@ fn setup_socketio(
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebAudioCommand>(data) {
                     tracing::debug!("Received audio control: {:?}", web_cmd.command);
-                    if let Some(action) = convert_web_command_to_audio_command(&web_cmd) {
-                        let enabled = matches!(action, AudioAction::Start);
-                        if let Ok(mut clients) = shared_state_clone.video_clients.lock() {
-                            if let Some(client) = clients.iter_mut().find(|client| client.socket_id == socket_id_clone) { client.audio_enabled = enabled; }
-                        }
-                        set_browser_media_demand(&shared_state_clone, &socket_id_clone, "audio", MediaResource::Microphone, enabled);
+                    for state in apply_audio_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
+                        broadcast_media_state(
+                            &io_for_media_clone,
+                            &shared_state_clone.session_registry,
+                            &state,
+                        );
                     }
                 }
             },
@@ -1702,37 +2170,18 @@ fn setup_socketio(
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 if let Ok(select_cmd) = serde_json::from_value::<FleetSelectCommand>(data) {
                     tracing::info!("Fleet select requested: {}", select_cmd.entity_id);
-
-                    let target_is_active = shared_state_clone
-                        .active_rovers_status
-                        .lock()
-                        .ok()
-                        .is_some_and(|status| active_rover_status_includes(&status, &select_cmd.entity_id));
-
-                    // Update fleet status with new selection
-                    let mut fleet_status = shared_state_clone.fleet_status.lock().unwrap();
-
-                    // A selected rover is also routing authority for browser demand.
-                    if fleet_status.fleet_roster.contains(&select_cmd.entity_id) && target_is_active {
-                        fleet_status.selected_entity = select_cmd.entity_id.clone();
-                        fleet_status.timestamp = select_cmd.timestamp;
-
-                        // Queue command to send to orchestra-bridge
-                        if let Ok(mut queue) = shared_state_clone.fleet_select_command_queue.lock() {
-                            queue.push(select_cmd.clone());
-                        }
-
-                        // Migrate only this browser's owned demand. Recorder demand stays pinned.
-                        let status_clone = fleet_status.clone();
-                        drop(fleet_status); // Release lock before async operation
-                        move_browser_media_demand(&shared_state_clone, &socket_id_clone, &select_cmd.entity_id);
-
+                    if let Some((status_clone, media_states)) =
+                        apply_fleet_select(&shared_state_clone, &socket_id_clone, &select_cmd)
+                    {
                         io_for_fleet_clone.emit("fleet_status", status_clone).ok();
+                        for media_state in media_states {
+                            broadcast_media_state(
+                                &io_for_fleet_clone,
+                                &shared_state_clone.session_registry,
+                                &media_state,
+                            );
+                        }
                         tracing::info!("Fleet selection updated and broadcast to all clients");
-                    } else if !target_is_active {
-                        tracing::warn!("Cannot select inactive rover: {}", select_cmd.entity_id);
-                    } else {
-                        tracing::warn!("Invalid entity_id selection: {}", select_cmd.entity_id);
                     }
                 }
             },
@@ -1871,11 +2320,12 @@ fn setup_socketio(
         );
 
         let shared_state_clone = shared_state.clone();
+        let io_for_disconnect = io_for_media.clone();
         socket.on_disconnect(move |socket: SocketRef| {
             let socket_id = socket.id.to_string();
             tracing::info!("Client disconnected: {}", socket_id);
 
-            remove_browser_media_demand(&shared_state_clone, &socket_id);
+            let updated_media_states = remove_browser_media_demand(&shared_state_clone, &socket_id);
             let stopped_voice_streams = shared_state_clone.stt_bridge.close_owner(&socket_id);
             if stopped_voice_streams > 0 {
                 tracing::info!(
@@ -1884,6 +2334,13 @@ fn setup_socketio(
                 );
             }
             shared_state_clone.session_registry.remove(&socket_id);
+            for media_state in updated_media_states {
+                broadcast_media_state(
+                    &io_for_disconnect,
+                    &shared_state_clone.session_registry,
+                    &media_state,
+                );
+            }
             if let Ok(mut ingress) = shared_state_clone.walkie_ingress.lock() {
                 ingress.remove_socket(&socket_id);
             }
@@ -1983,9 +2440,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (node, mut events) = DoraNode::init_from_env()?;
     let arm_command_output = DataId::from("arm_command".to_owned());
     let rover_command_output = DataId::from("rover_command".to_owned());
-    let camera_command_output = DataId::from("camera_command".to_owned());
-    let audio_command_output = DataId::from("audio_command".to_owned());
-    let stream_command_output = DataId::from("stream_command".to_owned());
     let targeted_media_control_output = DataId::from("targeted_media_control".to_owned());
     let tracking_command_output = DataId::from("tracking_command".to_owned());
     let tts_command_output = DataId::from("tts_command".to_owned());
@@ -2038,17 +2492,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let expired = sweep_registry.sweep_expired();
             for socket_id in expired {
                 tracing::debug!("Sweep: disconnecting expired session {}", socket_id);
-                if let Ok(mut clients) = sweep_clients.lock() {
-                    clients.retain(|client| client.socket_id != socket_id);
+                let updated_media_states = release_browser_media_demand(
+                    &sweep_clients,
+                    &sweep_media_registry,
+                    &sweep_media_queue,
+                    &socket_id,
+                );
+                for media_state in updated_media_states {
+                    broadcast_media_state(&sweep_io, &sweep_registry, &media_state);
                 }
-                let transitions = sweep_media_registry
-                    .lock()
-                    .ok()
-                    .map(|mut registry| {
-                        registry.release_consumer_prefix(&browser_consumer_prefix(&socket_id))
-                    })
-                    .unwrap_or_default();
-                enqueue_media_transitions(&sweep_media_queue, transitions);
                 sweep_stt.close_owner(&socket_id);
                 // Process-level cumulative: sweep-driven disconnects must
                 // count toward the lifetime client_disconnects total, and
@@ -2071,6 +2523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Background sweep: disconnect idle clients exceeding IDLE_TIMEOUT_SECONDS
     let idle_clients = shared_state.video_clients.clone();
+    let idle_session_registry = shared_state.session_registry.clone();
     let idle_media_registry = shared_state.media_demand_registry.clone();
     let idle_media_queue = shared_state.targeted_media_control_queue.clone();
     let idle_audio_counters = shared_state.audio_counters.clone();
@@ -2103,17 +2556,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             for socket_id in idle_ids {
                 tracing::info!("Idle sweep: disconnecting idle client {}", socket_id);
-                if let Ok(mut clients) = idle_clients.lock() {
-                    clients.retain(|client| client.socket_id != socket_id);
-                }
-                let transitions = idle_media_registry
-                    .lock()
-                    .ok()
-                    .map(|mut registry| {
-                        registry.release_consumer_prefix(&browser_consumer_prefix(&socket_id))
-                    })
-                    .unwrap_or_default();
-                enqueue_media_transitions(&idle_media_queue, transitions);
+                let updated_media_states = release_browser_media_demand(
+                    &idle_clients,
+                    &idle_media_registry,
+                    &idle_media_queue,
+                    &socket_id,
+                );
                 idle_stt.close_owner(&socket_id);
                 // Process-level cumulative: idle-sweep-driven disconnects
                 // must count toward the lifetime client_disconnects total.
@@ -2127,6 +2575,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             socket.disconnect().ok();
                         }
                     }
+                }
+                for media_state in updated_media_states {
+                    broadcast_media_state(&idle_io, &idle_session_registry, &media_state);
                 }
             }
         }
@@ -2238,16 +2689,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
 
-        info!("Socket.IO server listening on http://{}", addr);
+        tracing::info!("Socket.IO server listening on http://{}", addr);
         axum::serve(listener, app).await.unwrap();
     });
 
     // Process commands
     let node_clone_arm = node_handle.clone();
     let node_clone_rover = node_clone_arm.clone();
-    let node_clone_camera = node_clone_arm.clone();
-    let node_clone_audio = node_clone_arm.clone();
-    let node_clone_stream = node_clone_arm.clone();
     let node_clone_targeted_media = node_clone_arm.clone();
     let node_clone_tracking = node_clone_arm.clone();
     let node_clone_tts = node_clone_arm.clone();
@@ -2495,109 +2943,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-
-    // Process camera control commands
-    let state_clone_camera = shared_state.clone();
-    let camera_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_camera.camera_command_queue.lock() {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    if let Some(camera_cmd) = convert_web_command_to_camera_command(&web_cmd) {
-                        let timestamp = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis() as u64;
-
-                        let camera_control = CameraControl {
-                            command: camera_cmd,
-                            timestamp,
-                        };
-
-                        if let Ok(serialized) = serde_json::to_vec(&camera_control) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_clone_camera.lock() {
-                                let _ = node_guard.send_output(
-                                    camera_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-
-    // Process audio control commands
-    let state_clone_audio = shared_state.clone();
-    let _audio_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_audio.audio_command_queue.lock() {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    if let Some(audio_cmd) = convert_web_command_to_audio_command(&web_cmd) {
-                        let timestamp = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis() as u64;
-
-                        let audio_control = AudioControl {
-                            command: audio_cmd,
-                            timestamp,
-                        };
-
-                        if let Ok(serialized) = serde_json::to_vec(&audio_control) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_clone_audio.lock() {
-                                let _ = node_guard.send_output(
-                                    audio_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-
-    // Process aggregate stream demand commands.
-    let state_clone_stream = shared_state.clone();
-    let _stream_command_processor = tokio::spawn(async move {
-        loop {
-            let next = state_clone_stream
-                .stream_command_queue
-                .lock()
-                .ok()
-                .and_then(|mut queue| {
-                    if queue.is_empty() {
-                        None
-                    } else {
-                        Some(queue.remove(0))
-                    }
-                });
-
-            if let Some(stream_control) = next {
-                if let Ok(serialized) = serde_json::to_vec(&stream_control) {
-                    let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                    if let Ok(mut node_guard) = node_clone_stream.lock() {
-                        let _ = node_guard.send_output(
-                            stream_command_output.clone(),
-                            Default::default(),
-                            arrow_data,
-                        );
-                    }
-                }
-            }
-
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
@@ -4272,7 +4617,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     socketio_handle.abort();
     arm_command_processor.abort();
     rover_command_processor.abort();
-    camera_command_processor.abort();
     audio_stream_processor.abort();
     targeted_media_control_processor.abort();
     tracing::info!("Web Bridge shutdown complete");
@@ -4553,6 +4897,582 @@ mod tests {
         assert_eq!(ack.state, TtsAckState::Rejected);
         assert_eq!(ack.reason_code, Some(VoiceReasonCode::WalkieActive));
         ack.validate().unwrap();
+    }
+
+    fn test_shared_state(selected: &str, active: &[&str]) -> SharedState {
+        let client_options = mongodb::options::ClientOptions::builder()
+            .hosts(vec![mongodb::options::ServerAddress::Tcp {
+                host: "127.0.0.1".into(),
+                port: Some(27017),
+            }])
+            .build();
+        let db = mongodb::Client::with_options(client_options)
+            .unwrap()
+            .database("web_bridge_unit_test");
+        let spool = RecordingScheduleFeedbackSpool::from_database(db);
+        let state = SharedState::new(spool);
+        {
+            let mut fleet = state.fleet_status.lock().unwrap();
+            fleet.selected_entity = selected.to_owned();
+            fleet.fleet_roster = active.iter().map(|s| (*s).to_owned()).collect();
+        }
+        {
+            let mut active_rovers = state.active_rovers_status.lock().unwrap();
+            active_rovers.active_rovers = active.iter().map(|s| (*s).to_owned()).collect();
+        }
+        state
+    }
+
+    fn register_test_client(state: &SharedState, socket_id: &str) {
+        state
+            .video_clients
+            .lock()
+            .unwrap()
+            .push(ClientState::new(socket_id.to_owned()));
+    }
+
+    #[test]
+    fn client_state_defaults_disable_auto_streaming() {
+        let client = ClientState::new("socket-default".to_owned());
+
+        assert!(!client.video_enabled);
+        assert!(!client.audio_enabled);
+        assert!(!client.should_send_video());
+        assert!(!client.should_send_audio());
+    }
+
+    #[tokio::test]
+    async fn camera_stop_after_stream_start_releases_both_intents_and_emits_stop() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+
+        let started = apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: None,
+                audio_enabled: None,
+                target_fps: None,
+            },
+        );
+        assert_eq!(started.len(), 1);
+        assert!(started[0].camera_enabled);
+        assert!(started[0].stream_enabled);
+        assert!(!started[0].audio_enabled);
+        assert!(state.video_clients.lock().unwrap()[0].video_enabled);
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let stopped = apply_camera_control(
+            &state,
+            "s1",
+            &WebCameraCommand {
+                command: "stop".into(),
+            },
+        );
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].entity_id, "rover-kiwi");
+        assert!(!stopped[0].camera_enabled);
+        assert!(!stopped[0].stream_enabled);
+        assert!(!state.video_clients.lock().unwrap()[0].video_enabled);
+
+        {
+            let registry = state.media_demand_registry.lock().unwrap();
+            assert!(!registry.has_consumer(&browser_consumer_id("s1", "camera")));
+            assert!(!registry.has_consumer(&browser_consumer_id("s1", "stream")));
+        }
+
+        let controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(false),
+                jpeg_enabled: Some(false),
+                microphone_enabled: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_stop_after_stream_start_releases_both_intents_and_emits_stop() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+
+        let started = apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        assert!(started[0].audio_enabled);
+        assert!(state.video_clients.lock().unwrap()[0].audio_enabled);
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let stopped = apply_audio_control(
+            &state,
+            "s1",
+            &WebAudioCommand {
+                command: "stop".into(),
+            },
+        );
+        assert_eq!(stopped.len(), 1);
+        assert!(!stopped[0].audio_enabled);
+        assert!(!state.video_clients.lock().unwrap()[0].audio_enabled);
+
+        {
+            let registry = state.media_demand_registry.lock().unwrap();
+            assert!(!registry.has_demand("rover-kiwi", MediaResource::Microphone));
+        }
+
+        let controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: None,
+                jpeg_enabled: None,
+                microphone_enabled: Some(false),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_socket_stop_emits_stop_without_prior_acquire_and_respects_other_consumers() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s-fresh");
+
+        // Rover booted ON before any browser acquired demand: stop must still emit.
+        apply_camera_control(
+            &state,
+            "s-fresh",
+            &WebCameraCommand {
+                command: "stop".into(),
+            },
+        );
+        apply_audio_control(
+            &state,
+            "s-fresh",
+            &WebAudioCommand {
+                command: "stop".into(),
+            },
+        );
+        let controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            controls,
+            vec![
+                TargetedMediaControl {
+                    protocol_version: RECORDING_PROTOCOL_VERSION,
+                    entity_id: "rover-kiwi".into(),
+                    camera_enabled: Some(false),
+                    jpeg_enabled: Some(false),
+                    microphone_enabled: None,
+                },
+                TargetedMediaControl {
+                    protocol_version: RECORDING_PROTOCOL_VERSION,
+                    entity_id: "rover-kiwi".into(),
+                    camera_enabled: None,
+                    jpeg_enabled: None,
+                    microphone_enabled: Some(false),
+                },
+            ]
+        );
+
+        // When an active recorder holds demand, fresh socket stop must NOT stop hardware.
+        enqueue_recording_demand(&state, "rover-kiwi", "recording:rec-1", true).unwrap();
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        apply_camera_control(
+            &state,
+            "s-fresh",
+            &WebCameraCommand {
+                command: "stop".into(),
+            },
+        );
+        apply_audio_control(
+            &state,
+            "s-fresh",
+            &WebAudioCommand {
+                command: "stop".into(),
+            },
+        );
+        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+
+        // When a second browser holds demand, first browser stop preserves hardware for viewer 2.
+        release_recording_demand(&state, "rec-1");
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        register_test_client(&state, "s-viewer-2");
+        apply_stream_control(
+            &state,
+            "s-viewer-2",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: None,
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        apply_camera_control(
+            &state,
+            "s-fresh",
+            &WebCameraCommand {
+                command: "stop".into(),
+            },
+        );
+        apply_audio_control(
+            &state,
+            "s-fresh",
+            &WebAudioCommand {
+                command: "stop".into(),
+            },
+        );
+        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(state.video_clients.lock().unwrap()[1].video_enabled);
+        assert!(state.video_clients.lock().unwrap()[1].audio_enabled);
+    }
+
+    #[tokio::test]
+    async fn stream_stop_preserves_camera_intent_and_respects_video_enabled_false_on_start() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+
+        apply_camera_control(
+            &state,
+            "s1",
+            &WebCameraCommand {
+                command: "start".into(),
+            },
+        );
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: None,
+                audio_enabled: None,
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let stopped = apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: None,
+                audio_enabled: None,
+                target_fps: None,
+            },
+        );
+        assert!(stopped[0].camera_enabled);
+        assert!(!stopped[0].stream_enabled);
+        assert!(!state.video_clients.lock().unwrap()[0].video_enabled);
+
+        let controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: None,
+                jpeg_enabled: Some(false),
+                microphone_enabled: None,
+            }]
+        );
+
+        // `stream_control: start` with `video_enabled: Some(false)` must not enable video.
+        let audio_only = apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(false),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        assert!(!audio_only[0].stream_enabled);
+        assert!(audio_only[0].audio_enabled);
+        assert!(!state.video_clients.lock().unwrap()[0].video_enabled);
+        assert!(state.video_clients.lock().unwrap()[0].audio_enabled);
+    }
+
+    #[tokio::test]
+    async fn entity_media_state_resets_on_last_disconnect_and_serializes_contract_fields() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi", "rover-b"]);
+        register_test_client(&state, "s1");
+
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: Some(30),
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        // Disconnect removes socket, releases rover demand, and returns reset EntityMediaState.
+        let updated = remove_browser_media_demand(&state, "s1");
+        assert!(state.video_clients.lock().unwrap().is_empty());
+        assert!(!state
+            .media_demand_registry
+            .lock()
+            .unwrap()
+            .has_demand("rover-kiwi", MediaResource::Camera));
+        assert!(!state.targeted_media_control_queue.lock().unwrap().is_empty());
+
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].entity_id, "rover-kiwi");
+        assert!(!updated[0].camera_enabled);
+        assert!(!updated[0].stream_enabled);
+        assert!(!updated[0].audio_enabled);
+
+        let reset = current_entity_media_state(&state, "rover-kiwi");
+        assert_eq!(reset.entity_id, "rover-kiwi");
+        assert!(!reset.camera_enabled);
+        assert!(!reset.stream_enabled);
+        assert!(!reset.audio_enabled);
+
+        // Unconfigured entities default to all false and serialize the exact contract JSON.
+        let default_b = current_entity_media_state(&state, "rover-b");
+        let json = serde_json::to_value(&default_b).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 5);
+        assert_eq!(obj["entity_id"], "rover-b");
+        assert_eq!(obj["camera_enabled"], false);
+        assert_eq!(obj["stream_enabled"], false);
+        assert_eq!(obj["audio_enabled"], false);
+        assert!(obj["updated_at_ms"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn fleet_select_updates_media_state_for_both_old_and_new_entity() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi", "rover-b"]);
+        register_test_client(&state, "s1");
+
+        apply_camera_control(
+            &state,
+            "s1",
+            &WebCameraCommand {
+                command: "start".into(),
+            },
+        );
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let (fleet_status, states) = apply_fleet_select(
+            &state,
+            "s1",
+            &FleetSelectCommand {
+                entity_id: "rover-b".into(),
+                timestamp: 1234,
+            },
+        )
+        .unwrap();
+        assert_eq!(fleet_status.selected_entity, "rover-b");
+        assert_eq!(states.len(), 2);
+
+        let old_state = states.iter().find(|s| s.entity_id == "rover-kiwi").unwrap();
+        assert!(!old_state.camera_enabled);
+        assert!(!old_state.stream_enabled);
+        assert!(!old_state.audio_enabled);
+
+        let new_state = states.iter().find(|s| s.entity_id == "rover-b").unwrap();
+        assert!(new_state.camera_enabled);
+        assert!(new_state.stream_enabled);
+        assert!(new_state.audio_enabled);
+
+        // If another browser still holds demand on the old entity, old entity stays active.
+        register_test_client(&state, "s2");
+        apply_camera_control(
+            &state,
+            "s2",
+            &WebCameraCommand {
+                command: "start".into(),
+            },
+        );
+        // Move s2 back to rover-kiwi while s1 stays on rover-b.
+        let (_, back_states) = apply_fleet_select(
+            &state,
+            "s2",
+            &FleetSelectCommand {
+                entity_id: "rover-kiwi".into(),
+                timestamp: 1235,
+            },
+        )
+        .unwrap();
+        let rover_b_after = back_states.iter().find(|s| s.entity_id == "rover-b").unwrap();
+        assert!(rover_b_after.camera_enabled);
+        assert!(rover_b_after.stream_enabled);
+        assert!(rover_b_after.audio_enabled);
+        let rover_kiwi_after = back_states
+            .iter()
+            .find(|s| s.entity_id == "rover-kiwi")
+            .unwrap();
+        assert!(rover_kiwi_after.camera_enabled);
+        assert!(!rover_kiwi_after.stream_enabled);
+        assert!(!rover_kiwi_after.audio_enabled);
+    }
+
+    #[tokio::test]
+    async fn multi_consumer_stop_preserves_media_state_until_last_consumer_stops() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+        register_test_client(&state, "s2");
+
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        apply_stream_control(
+            &state,
+            "s2",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        // Browser A stops while Browser B still holds demand: media_state stays true.
+        let after_cam_stop = apply_camera_control(
+            &state,
+            "s1",
+            &WebCameraCommand {
+                command: "stop".into(),
+            },
+        );
+        assert_eq!(after_cam_stop.len(), 1);
+        assert!(after_cam_stop[0].camera_enabled);
+        assert!(after_cam_stop[0].stream_enabled);
+        assert!(after_cam_stop[0].audio_enabled);
+
+        let after_audio_stop = apply_audio_control(
+            &state,
+            "s1",
+            &WebAudioCommand {
+                command: "stop".into(),
+            },
+        );
+        assert_eq!(after_audio_stop.len(), 1);
+        assert!(after_audio_stop[0].camera_enabled);
+        assert!(after_audio_stop[0].stream_enabled);
+        assert!(after_audio_stop[0].audio_enabled);
+        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+
+        // Recorder demand also keeps media_state active when the last browser stops.
+        enqueue_recording_demand(&state, "rover-kiwi", "recording:rec-1", true).unwrap();
+        let after_s2_stop = apply_stream_control(
+            &state,
+            "s2",
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: None,
+                audio_enabled: Some(false),
+                target_fps: None,
+            },
+        );
+        assert_eq!(after_s2_stop.len(), 1);
+        assert!(after_s2_stop[0].camera_enabled);
+        assert!(after_s2_stop[0].stream_enabled);
+        assert!(after_s2_stop[0].audio_enabled);
+        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+
+        // Once the recorder also releases, all resources drop to false.
+        release_recording_demand(&state, "rec-1");
+        let final_state = current_entity_media_state(&state, "rover-kiwi");
+        assert!(!final_state.camera_enabled);
+        assert!(!final_state.stream_enabled);
+        assert!(!final_state.audio_enabled);
+    }
+
+    #[tokio::test]
+    async fn on_disconnect_of_last_consumer_resets_media_state_while_other_consumer_keeps_it() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+        register_test_client(&state, "s2");
+
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(true),
+                target_fps: None,
+            },
+        );
+        apply_camera_control(
+            &state,
+            "s2",
+            &WebCameraCommand {
+                command: "start".into(),
+            },
+        );
+
+        let after_s1_disconnect = remove_browser_media_demand(&state, "s1");
+        assert_eq!(after_s1_disconnect.len(), 1);
+        assert_eq!(after_s1_disconnect[0].entity_id, "rover-kiwi");
+        assert!(after_s1_disconnect[0].camera_enabled);
+        assert!(!after_s1_disconnect[0].stream_enabled);
+        assert!(!after_s1_disconnect[0].audio_enabled);
+
+        let after_s2_disconnect = remove_browser_media_demand(&state, "s2");
+        assert_eq!(after_s2_disconnect.len(), 1);
+        assert_eq!(after_s2_disconnect[0].entity_id, "rover-kiwi");
+        assert!(!after_s2_disconnect[0].camera_enabled);
+        assert!(!after_s2_disconnect[0].stream_enabled);
+        assert!(!after_s2_disconnect[0].audio_enabled);
     }
 }
 
