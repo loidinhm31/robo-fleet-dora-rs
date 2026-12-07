@@ -466,8 +466,9 @@ impl PipeQueue {
                 while state.entries.len() >= PIPE_QUEUE_CAPACITY {
                     if let Some(evicted) = state.entries.pop_front() {
                         state.evicted_entries = state.evicted_entries.saturating_add(1);
-                        state.evicted_bytes =
-                            state.evicted_bytes.saturating_add(evicted.payload.len() as u64);
+                        state.evicted_bytes = state
+                            .evicted_bytes
+                            .saturating_add(evicted.payload.len() as u64);
                     } else {
                         break;
                     }

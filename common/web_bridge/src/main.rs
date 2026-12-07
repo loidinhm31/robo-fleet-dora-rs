@@ -68,9 +68,7 @@ mod scheduled_recording_coordinator;
 use recording_access::RecordingAccess;
 use recording_schedule_feedback_spool::RecordingScheduleFeedbackSpool;
 use recording_schedule_queues::RecordingScheduleState;
-use recording_socket::{
-    PendingRequest, RecordingState, RequestKind, ScheduledCommandGuard,
-};
+use recording_socket::{PendingRequest, RecordingState, RequestKind, ScheduledCommandGuard};
 use scheduled_recording_coordinator::{CoordinatorEffect, ScheduledRecordingCoordinator};
 
 #[path = "media-demand-registry.rs"]
@@ -411,8 +409,8 @@ fn release_and_collect_stops(
     }
 
     for (intent, resource) in releases {
-        if let Some(entity_id) =
-            registry.release_consumer_resource_entity(&browser_consumer_id(socket_id, intent), *resource)
+        if let Some(entity_id) = registry
+            .release_consumer_resource_entity(&browser_consumer_id(socket_id, intent), *resource)
         {
             entities.insert(entity_id);
         }
@@ -791,7 +789,10 @@ fn release_browser_media_demand(
     states
 }
 
-fn remove_browser_media_demand(shared_state: &SharedState, socket_id: &str) -> Vec<EntityMediaState> {
+fn remove_browser_media_demand(
+    shared_state: &SharedState,
+    socket_id: &str,
+) -> Vec<EntityMediaState> {
     release_browser_media_demand(
         &shared_state.video_clients,
         &shared_state.media_demand_registry,
@@ -2836,10 +2837,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|value| serde_json::to_vec(&value).ok())
                         .map(|bytes| (recording_schedule_query_output.clone(), bytes, false))
                 });
-            let next = if let Some(value) = feedback.as_ref().filter(|_| prefer_feedback || request.is_none()) {
+            let next = if let Some(value) = feedback
+                .as_ref()
+                .filter(|_| prefer_feedback || request.is_none())
+            {
                 serde_json::to_vec(&value.feedback)
                     .ok()
-                .map(|bytes| (scheduler_feedback_output.clone(), bytes, true))
+                    .map(|bytes| (scheduler_feedback_output.clone(), bytes, true))
             } else {
                 if feedback.is_some() {
                     pending_feedback = feedback.take();
@@ -4200,7 +4204,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if occurrence.validate().is_err() {
                                     continue;
                                 }
-                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone()) {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
                                     if let Some(namespace) = io.of("/") {
                                         emit_authenticated(
                                             namespace,
@@ -4235,7 +4240,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     readiness = ?status.readiness,
                                     "recording scheduler status updated"
                                 );
-                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone()) {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
                                     if let Some(namespace) = io.of("/") {
                                         emit_authenticated(
                                             namespace,
@@ -5117,7 +5123,11 @@ mod tests {
                 command: "stop".into(),
             },
         );
-        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
 
         // When a second browser holds demand, first browser stop preserves hardware for viewer 2.
         release_recording_demand(&state, "rec-1");
@@ -5150,7 +5160,11 @@ mod tests {
                 command: "stop".into(),
             },
         );
-        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
         assert!(state.video_clients.lock().unwrap()[1].video_enabled);
         assert!(state.video_clients.lock().unwrap()[1].audio_enabled);
     }
@@ -5252,7 +5266,11 @@ mod tests {
             .lock()
             .unwrap()
             .has_demand("rover-kiwi", MediaResource::Camera));
-        assert!(!state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(!state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
 
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].entity_id, "rover-kiwi");
@@ -5343,7 +5361,10 @@ mod tests {
             },
         )
         .unwrap();
-        let rover_b_after = back_states.iter().find(|s| s.entity_id == "rover-b").unwrap();
+        let rover_b_after = back_states
+            .iter()
+            .find(|s| s.entity_id == "rover-b")
+            .unwrap();
         assert!(rover_b_after.camera_enabled);
         assert!(rover_b_after.stream_enabled);
         assert!(rover_b_after.audio_enabled);
@@ -5408,7 +5429,11 @@ mod tests {
         assert!(after_audio_stop[0].camera_enabled);
         assert!(after_audio_stop[0].stream_enabled);
         assert!(after_audio_stop[0].audio_enabled);
-        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
 
         // Recorder demand also keeps media_state active when the last browser stops.
         enqueue_recording_demand(&state, "rover-kiwi", "recording:rec-1", true).unwrap();
@@ -5426,7 +5451,11 @@ mod tests {
         assert!(after_s2_stop[0].camera_enabled);
         assert!(after_s2_stop[0].stream_enabled);
         assert!(after_s2_stop[0].audio_enabled);
-        assert!(state.targeted_media_control_queue.lock().unwrap().is_empty());
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
 
         // Once the recorder also releases, all resources drop to false.
         release_recording_demand(&state, "rec-1");

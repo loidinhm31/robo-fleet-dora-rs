@@ -220,9 +220,11 @@ fn run_ready_session(
                         )?;
                         // The snapshot owns definitions; occurrence updates carry scheduler-owned
                         // next-run and lifecycle state without letting the browser infer recurrence.
-                        for occurrence in scheduler.occurrences.values().filter(|value| {
-                            value.entity_id == query.entity_id
-                        }) {
+                        for occurrence in scheduler
+                            .occurrences
+                            .values()
+                            .filter(|value| value.entity_id == query.entity_id)
+                        {
                             send(&mut node, &occurrence_status, occurrence)?;
                         }
                     }
@@ -247,14 +249,18 @@ fn run_ready_session(
                             if value.manual_suppression {
                                 send(&mut node, &manual_suppression_ack, &value)?;
                             }
-                            if let Some(occurrence) = scheduler.occurrences.get(&value.occurrence_id) {
+                            if let Some(occurrence) =
+                                scheduler.occurrences.get(&value.occurrence_id)
+                            {
                                 send(&mut node, &occurrence_status, occurrence)?;
                             }
                             if value.manual_suppression && value.group_id.is_some() {
                                 let group_id = value.group_id.as_deref();
-                                for occurrence in scheduler.occurrences.values().filter(|occurrence| {
-                                    occurrence.group_id.as_deref() == group_id
-                                }) {
+                                for occurrence in scheduler
+                                    .occurrences
+                                    .values()
+                                    .filter(|occurrence| occurrence.group_id.as_deref() == group_id)
+                                {
                                     send(&mut node, &occurrence_status, occurrence)?;
                                 }
                             }
@@ -383,8 +389,22 @@ fn run_ready_session(
             send(&mut node, &reconcile, &request)?;
             next_snapshot_ms = now_ms + reconcile_interval_ms;
         }
-        emit_due(tokio, &repository, node, &intent, &occurrence_status, &mut scheduler)?;
-        emit_stops(tokio, &repository, node, &intent, &occurrence_status, &mut scheduler)?;
+        emit_due(
+            tokio,
+            &repository,
+            node,
+            &intent,
+            &occurrence_status,
+            &mut scheduler,
+        )?;
+        emit_stops(
+            tokio,
+            &repository,
+            node,
+            &intent,
+            &occurrence_status,
+            &mut scheduler,
+        )?;
     }
     log_metrics(&scheduler, "shutdown");
     Ok(())

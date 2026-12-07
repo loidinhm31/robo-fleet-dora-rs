@@ -896,12 +896,18 @@ mod tests {
 
         let jpeg_output = std::process::Command::new("/usr/bin/ffmpeg")
             .args([
-                "-v", "error",
-                "-f", "lavfi",
-                "-i", "color=c=blue:s=640x480:d=1",
-                "-vframes", "1",
-                "-f", "image2",
-                "-vcodec", "mjpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=640x480:d=1",
+                "-vframes",
+                "1",
+                "-f",
+                "image2",
+                "-vcodec",
+                "mjpeg",
                 "-",
             ])
             .output()
@@ -981,20 +987,33 @@ mod tests {
         );
         assert_eq!(video_drops, 0, "must have zero video drops during ingress");
 
-        let clips = manager.catalog().list(Some("rover-test"), Some("captures")).unwrap();
+        let clips = manager
+            .catalog()
+            .list(Some("rover-test"), Some("captures"))
+            .unwrap();
         assert_eq!(clips.len(), 1);
         let clip = &clips[0];
 
-        let mp4_path = root.path().join("captures").join(format!("{}.mp4", clip.recording_id));
+        let mp4_path = root
+            .path()
+            .join("captures")
+            .join(format!("{}.mp4", clip.recording_id));
         assert!(mp4_path.exists(), "MP4 file must exist");
 
-        crate::ffmpeg_session::validate_mp4(std::path::Path::new("/usr/bin/ffprobe"), &mp4_path).unwrap();
+        crate::ffmpeg_session::validate_mp4(std::path::Path::new("/usr/bin/ffprobe"), &mp4_path)
+            .unwrap();
 
-        let manifest_path = root.path().join("captures").join(format!("{}.manifest.json", clip.recording_id));
+        let manifest_path = root
+            .path()
+            .join("captures")
+            .join(format!("{}.manifest.json", clip.recording_id));
         let manifest: crate::clip_catalog::RecordingManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
 
-        assert_eq!(manifest.dropped_video, 0, "dropped_video in manifest must be 0");
+        assert_eq!(
+            manifest.dropped_video, 0,
+            "dropped_video in manifest must be 0"
+        );
         assert!(
             clip.duration_ms >= 58_000,
             "duration must be >= 58,000 ms (was {} ms)",
