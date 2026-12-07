@@ -2,9 +2,10 @@ services:
   orchestra:
     image: localhost/robo-orchestra:latest
     platform: linux/amd64
-    # Podman rootless keep-id preserves the host user's restrictive directory
-    # ownership while the image still runs as non-root dora (UID 1000).
-    userns_mode: keep-id
+    # Rootful Docker Engine (without userns-remap) maps container UID/GID 1000
+    # 1:1 to the host user, so non-root dora (UID 1000) keeps bind-mount access.
+    # Assumes the host user is UID/GID 1000; otherwise chown HOST_RECORDING_PATH
+    # to 1000:1000. Podman userns settings are no longer used (Docker Engine only).
     depends_on:
       mongodb:
         condition: service_healthy
@@ -32,8 +33,6 @@ services:
         - linux/amd64
     cpus: 3.0
     mem_limit: 4g
-    group_add:
-      - keep-groups
     environment:
       MONGODB_URI: "${WORKSTATION_MONGODB_URI:-mongodb://127.0.0.1:27017}"
       MONGODB_DATABASE: "${WORKSTATION_MONGODB_DATABASE:-robo_fleet_edge_voice_e2e}"

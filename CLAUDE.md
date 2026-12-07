@@ -26,11 +26,18 @@ cargo test -p <package>            # Specific package tests
 
 ```bash
 # Orchestra (Workstation)
-dora up && dora start orchestra/orchestra-dataflow.yml --name orchestra --attach
+DORA_ZENOH_MULTICAST=off dora up && dora start orchestra/orchestra-dataflow.yml --name orchestra --attach
 
 # Rover
-dora up && dora start rover-kiwi/rover-kiwi-dataflow.yml --name rover-kiwi --attach
+DORA_ZENOH_MULTICAST=off dora up && dora start rover-kiwi/rover-kiwi-dataflow.yml --name rover-kiwi --attach
 ```
+
+Native prerequisites (verified Phase 04, dora 1.2):
+- Run `dora down` first: `DORA_ZENOH_MULTICAST=off` only applies to a freshly started daemon.
+- Orchestra needs MongoDB on `localhost:27017` (`make up-mongodb`) and an existing `RECORDING_ROOT`.
+- Repo overrides are node-level `${VAR:-default}` references, expanded by the `dora start` CLI from its own shell env; export them in that shell (e.g. `RECORDING_ROOT=/home/$USER/robo-fleet-recordings dora start ...`). `dora start --env` cannot override them: node-level `env:` wins over `--env`.
+- The rover bridge dials the orchestra Tailscale endpoint from `rover-kiwi/zenoh_bridge/zenoh_config.json5`; for a single-host run point `ROVER_ZENOH_CONFIG` at a copy that connects to `tcp/127.0.0.1:7447`.
+- If the `ort` 1.16.3 binary download fails (404), build with `ORT_STRATEGY=system ORT_LIB_LOCATION=models/.runtime/onnxruntime-linux-x64-1.16.3/lib cargo build --release`.
 
 ### Docker (alternative)
 
@@ -42,7 +49,7 @@ make build-rover-cross   # Build ARM64 from x86_64
 make up-orchestra        # Start orchestra container
 make up-rover            # Start rover container
 make down                # Stop all
-make status              # Check native Dora node status outside the phase 10 container flow
+make status              # Check container status
 ```
 
 For the current workstation amd64 verification workflow, use:
@@ -95,9 +102,11 @@ Physics simulation at 240 Hz with mecanum wheel kinematics and 6-DOF arm. Env va
 ```bash
 dora list                                          # Running native/local dataflows
 dora logs <dataflow-name>                          # Dataflow logs
-dora logs <dataflow-name> <node-name>              # Specific node logs
+dora logs <dataflow-name> --node <node-name>       # Specific node logs
 dora graph rover-kiwi/rover-kiwi-dataflow.yml --open  # Visualize graph
 ```
+`DORA_ZENOH_MULTICAST=off` keeps dora node zenoh sessions off the bridges' :7447 (verified Phase 04).
+dora 1.2.0; 0.x daemons are incompatible — run `dora down` before upgrading.
 
 For the current Docker verification flow, prefer `docker ps`, container
 healthchecks, `docker top`, and `docker logs`. `dora list` is not a reliable
@@ -184,7 +193,7 @@ All node configuration is via environment variables in the dataflow YAML files. 
 - **Object Detector** (on `kornia_capture` node): `CONFIDENCE_THRESHOLD`, `NMS_THRESHOLD`, `ORT_DYLIB_PATH`
 - **ReID Extractor** (on `kornia_capture` node): `REID_MODEL_PATH`, `ORT_DYLIB_PATH`
 - **Visual Servo**: `LATERAL_PID_KP/KI/KD`, `LONGITUDINAL_PID_KP/KI/KD`, `MIN_DISTANCE`, `MAX_VELOCITY`, `MAX_ANGULAR_VELOCITY`, `DEAD_ZONE`, `TARGET_BBOX_HEIGHT`
-- **Web Bridge**: `MODE` (orchestra/standalone), `SOCKET_IO_PORT` (3030), `MONGODB_URI` (mongodb://localhost:27017), `MONGODB_DATABASE` (db), `JWT_SECRET` (auto-generated if unset), `ALLOW_DEFAULT_CREDENTIALS` (false), `SESSION_TTL_SECONDS` (3600), `FLEET_ROSTER`, `SELECTED_ENTITY_ID`, rate-limiting vars (`RATE_LIMIT_AUTH_PER_MINUTE`, `RATE_LIMIT_COMMANDS_PER_SECOND`)
+- **Web Bridge**: `MODE` (orchestra/standalone), `SOCKET_IO_PORT` (3030), `MONGODB_URI` (mongodb://localhost:27017), `MONGODB_DATABASE` (db), `JWT_SECRET` (auto-generated if unset), `ALLOW_DEFAULT_CREDENTIALS` (`true` in orchestra-dataflow.yml, `false` in docker-compose.yml; native web bridge binds `0.0.0.0:3030`, so set it `false` outside local testing), `SESSION_TTL_SECONDS` (3600), `FLEET_ROSTER`, `SELECTED_ENTITY_ID`, rate-limiting vars (`RATE_LIMIT_AUTH_PER_MINUTE`, `RATE_LIMIT_COMMANDS_PER_SECOND`)
 - **Camera** (`kornia_capture` node): `SOURCE_TYPE` (webcam/rtsp), `SOURCE_URI` (/dev/video0 or rtsp://...)
 
 ### Socket.IO Events

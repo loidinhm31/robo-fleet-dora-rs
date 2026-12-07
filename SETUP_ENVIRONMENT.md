@@ -7,7 +7,7 @@ This document describes how to set up the system dependencies, permissions, and 
 ### Debian / Ubuntu
 ```shell
 sudo apt update
-sudo apt install -y build-essential cmake pkg-config libssl-dev
+sudo apt install -y build-essential cmake pkg-config libssl-dev nasm
 sudo apt install -y libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good
 sudo apt install -y libespeak-ng-dev
 sudo apt install -y libasound2-dev libasound2-plugins alsa-utils

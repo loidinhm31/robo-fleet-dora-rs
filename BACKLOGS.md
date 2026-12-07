@@ -311,19 +311,18 @@ if let Some(idx) = web_cmd.detection_index {
 **Component:** Orchestra dataflow config
 
 **Description:**
-A developer's local absolute path is committed to the repository. This breaks deployment on any other machine and reveals filesystem structure in version control.
-
+A developer's local absolute path remains in `LD_LIBRARY_PATH`; the previous Zenoh config path is superseded because bridges now use `BRIDGE_ZENOH_CONFIG` and compose no longer sets container-wide `ZENOH_CONFIG`.
 **Affected files:**
-- `orchestra/orchestra-dataflow.yml:77` — `ZENOH_CONFIG: "/home/loidinh/ws/robo-fleet-dora-rs/..."`
-- `rover-kiwi/rover-kiwi-dataflow.yml:209` — `ZENOH_CONFIG: "${HOME}/ws/robo-fleet-dora-rs/..."`
+- `orchestra/orchestra-dataflow.yml:77` — bridge config uses `BRIDGE_ZENOH_CONFIG`.
+- `rover-kiwi/rover-kiwi-dataflow.yml:209` — bridge config uses `BRIDGE_ZENOH_CONFIG`.
 - `rover-kiwi/rover-kiwi-dataflow.yml:29` — `LD_LIBRARY_PATH: "${HOME}/ws/..."`
 
 **Remediation:**
-Use environment variable substitution with a documented default:
+Keep bridge config on its bridge-specific environment variable:
 ```yaml
-ZENOH_CONFIG: ${ZENOH_CONFIG:-/app/config/zenoh_config.json5}
+BRIDGE_ZENOH_CONFIG: ${BRIDGE_ZENOH_CONFIG:-/app/config/zenoh_config.json5}
 ```
-Document required env vars in a `.env.example` file.
+Do not restore compose-wide `ZENOH_CONFIG`, which affects zenoh/Dora sessions. Document remaining required env vars in a `.env.example` file.
 
 **Effort:** Trivial (< 2 hours)
 
@@ -961,4 +960,117 @@ socketioxide's client supports these options natively.
 
 ---
 
-*End of backlog. Total items: 30 (4 Critical Security, 4 High Security, 7 Medium Security, 4 Critical Performance, 5 High Performance, 6 Medium Performance, 5 Infrastructure/Frontend)*
+## Dora 1.2 migration follow-ups
+
+### DORA-001 · Enable ARM64 rover images
+
+**Priority:** P2
+Stage an aarch64 ONNX Runtime 1.16.3 bundle, replace the amd64 guard in `docker/Dockerfile.rover-kiwi`, and relabel `Makefile:35-36,114,118` as blocked until the bundle is available.
+
+**Effort:** Medium (1–2 days)
+
+---
+
+### DORA-002 · Add a Docker Engine workstation overlay
+
+**Priority:** P2
+Provide a Docker-compatible overlay. A tested override resets `userns_mode` and sets `group_add` to the host's audio, video, and render GIDs (tested as `29`, `44`, and `992`).
+
+```yaml
+userns_mode: !reset null
+group_add: !override ["29", "44", "992"] # audio, video, render GIDs
+```
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-003 · Review orchestra Zenoh SHM sizing
+
+**Priority:** P2
+Investigate the Zenoh SHM provider's OS error 12 heap fallback and measure its latency impact. Review orchestra `shm_size`/`ipc` settings; rover already has `ipc: host`.
+
+**Effort:** Small (1 day, including measurement)
+
+---
+
+### DORA-004 · Add a root Docker ignore file
+
+**Priority:** P2
+Add a root `.dockerignore` excluding `models/.cache/`, `target/`, and `.git/`, but not `models/.runtime/`; `docker/.dockerignore` does not apply with build context `..`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-005 · Set the rover bridge config default
+
+**Priority:** P2
+Set `ROVER_ZENOH_CONFIG=/app/config/zenoh_config.json5` by default in `docker/scripts/entrypoint-rover.sh`, mirroring orchestra.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-006 · Remove ort download-binaries features
+
+**Priority:** P2
+Drop the `download-binaries` feature from `kornia_capture`, `object_detector`, and `reid_extractor` so `ORT_STRATEGY` is unnecessary; host builds also hit the upstream 404.
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-007 · Remove unused ZENOH_MODE
+
+**Priority:** P3
+Remove the unused `ZENOH_MODE: peer` setting from `docker/docker-compose.yml`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+
+### DORA-008 · Enforce Python 3.11 in quickstart
+
+**Priority:** P3
+Add a Python `>=3.11` check to `orchestra/pybullet_sim/quickstart.sh`.
+
+**Effort:** Trivial (< 1 hour)
+
+---
+### DORA-009 · Harden web_bridge bind address and default credentials
+
+**Priority:** P1
+Native `orchestra/orchestra-dataflow.yml:350,359` hard-codes `BIND_ADDRESS: "0.0.0.0"` and defaults `ALLOW_DEFAULT_CREDENTIALS` to `true`; `docker/docker-compose.workstation.yml` also defaults `WORKSTATION_ALLOW_DEFAULT_CREDENTIALS` to `true` on host networking. Make the bind address env-overridable (default `127.0.0.1` for local runs) and default credentials to `false`. Observed exposed on `:3030` during Phase 04 verification windows.
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-010 · Reduce rover vision latency against the 5 ms tracking budget
+
+**Priority:** P2
+Phase 04 native run on amd64 CPU: `vision_worker` p50 99.2 ms / p95 132.5 ms, YOLO p50 71.9 ms, tracker ~1 µs (`plans/261204-2125-dora-rs-v1-2-0-migration/reports/runtime-cutover-report.md` row 8). YOLO inference dominates; evaluate GPU/NPU execution providers, smaller input size or model, and capture a fresh benchmark TSV with tracking enabled (needs `v4l2-ctl`).
+
+**Effort:** Medium (2–3 days)
+
+---
+
+### DORA-011 · Optional Podman workstation overlay (supersedes DORA-002)
+
+**Priority:** P3
+DORA-002 is done: since Phase 04 `docker/docker-compose.workstation.yml` targets rootful Docker Engine (no `userns_mode`; rover runs as root + privileged, no `group_add`). If Podman hosts are needed again, add a separate overlay with `userns_mode: keep-id` (orchestra) and `group_add: [keep-groups]`.
+
+**Effort:** Small (< 1 day)
+
+---
+
+### DORA-012 · Track lz4_flex advisory and keep Zenoh compression off
+
+**Priority:** P2
+`zenoh-transport` 1.10.2 pins `lz4_flex` 0.10.0 (RUSTSEC-2026-0041). Keep transport compression OFF in both bridge `zenoh_config.json5` files and Dora daemon/node config (verified off in Phase 04, W1); add a `cargo audit`/`cargo deny` gate in CI; revisit when Zenoh bumps `lz4_flex`.
+
+**Effort:** Small
+
+---
+*End of backlog. Total items: 49 (4 Critical Security, 4 High Security, 7 Medium Security, 4 Critical Performance, 5 High Performance, 6 Medium Performance, 5 Infrastructure, 2 Frontend, 12 Dora 1.2 migration follow-ups)*

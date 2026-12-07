@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{BinaryArray, Float32Array},
+    arrow_v59::array::{BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, MetadataParameters, Parameter,
 };

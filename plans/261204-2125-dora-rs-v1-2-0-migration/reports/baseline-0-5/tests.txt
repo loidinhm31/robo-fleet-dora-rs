@@ -1,0 +1,42 @@
+unittests src/main.rs (target/debug/deps/arm_controller-6d289f21fca1a960)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/audio_capture-e809309ecaa96130)	test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/audio_converter-5589fd966d62ee51)	test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/audio_playback-006c9e776595d3eb)	test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.70s
+tests/dataflow-queue-policy.rs (target/debug/deps/dataflow_queue_policy-0d488e2fe74b5f9f)	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+unittests src/lib.rs (target/debug/deps/central_speech_recognizer-6cee83098e4f5b64)	test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/central_speech_recognizer-51b10f277c37499c)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/model_loading.rs (target/debug/deps/model_loading-219c99fd41c893bc)	test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/command_parser-4e1ed7822ab18572)	test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+unittests src/main.rs (target/debug/deps/dispatcher_keyboard-a41fb7210c9b801d)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/edge_voice-6808c3629fc3a43e)	test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/edge_voice-11c88ebcfb7e4253)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/kornia_capture-dbc44b48ada32982)	test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/media_recorder-12c77233454fa7b4)	test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.79s
+unittests src/main.rs (target/debug/deps/media_recorder-b196e3a07c1eb7cb)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/recording-workflow.rs (target/debug/deps/recording_workflow-b0170cfa728a8366)	test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.58s
+unittests src/lib.rs (target/debug/deps/object_detector-2f584f8e2caae91d)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/object_tracker-19a0bf750103ef35)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/orchestra_zenoh_bridge-eeb428fd69cb11b8)	test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/performance_monitor-e91082d44f6a9955)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/recording_scheduler-e5a100d57fae148c)	test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/recording_scheduler-9c4f3761c9c4b226)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/mongo-integration.rs (target/debug/deps/mongo_integration-a7cc4fe4b361f8dd)	test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/mongo-recovery.rs (target/debug/deps/mongo_recovery-f71bdd44222487d0)	test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/recurrence.rs (target/debug/deps/recurrence-ebcc6c78f3661548)	test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tests/runtime-reconciliation.rs (target/debug/deps/runtime_reconciliation-a8b131079cc51193)	test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/reid_extractor-f301868c6561ff20)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/lib.rs (target/debug/deps/robo_rover_lib-473251e8e7d364f2)	test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/rover_controller-565ef1a6ff152adb)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/rover_zenoh_bridge-a0b1ba719fe32c0f)	test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/sim_interface-2fd72866d915578b)	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/video_encoder-0e21b2a8fda06c6f)	test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/visual_servo_controller-65bbb464cdba9b02)	test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+unittests src/main.rs (target/debug/deps/web_bridge-911bbf7e95cb5a11)	test result: ok. 109 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s
+Doc-tests central_speech_recognizer	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests edge_voice	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests media_recorder	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests object_detector	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests object_tracker	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests recording_scheduler	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests reid_extractor	test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests robo_rover_lib	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s

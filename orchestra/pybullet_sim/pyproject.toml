@@ -2,11 +2,11 @@
 name = "pybullet-sim"
 version = "0.1.0"
 description = "PyBullet simulation for LeKiwi robot"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 dependencies = [
     "pybullet>=3.2.5",
     "numpy>=1.21.0",
-    "dora-rs>=0.3.0",
+    "dora-rs>=1.2,<2",
 ]
 
 

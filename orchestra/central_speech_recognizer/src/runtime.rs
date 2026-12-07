@@ -75,13 +75,15 @@ fn run_ready(
         match event {
             Event::Input { id, metadata, data } => {
                 let result = match id.as_str() {
-                    "audio_rover" => parse_rover(&metadata.parameters, data.as_ref())
+                    "audio_rover" => parse_rover(&metadata.parameters, data.as_array().as_ref())
                         .and_then(|input| sessions.accept_rover(input))
                         .map(|outcome| record_outcome(outcome, &submitter, &mut metrics)),
-                    "audio_browser" => parse_browser(&metadata.parameters, data.as_ref())
-                        .and_then(|input| sessions.accept_browser(input))
-                        .map(|outcome| record_outcome(outcome, &submitter, &mut metrics)),
-                    "browser_control" => handle_control(data.as_ref(), &mut sessions)
+                    "audio_browser" => {
+                        parse_browser(&metadata.parameters, data.as_array().as_ref())
+                            .and_then(|input| sessions.accept_browser(input))
+                            .map(|outcome| record_outcome(outcome, &submitter, &mut metrics))
+                    }
+                    "browser_control" => handle_control(data.as_array().as_ref(), &mut sessions)
                         .map(|outcome| record_non_frame_outcome(outcome, &submitter, &mut metrics)),
                     "stt_status_request" => emit_status(&node, &status),
                     other => Err(eyre!("unexpected central STT input: {other}")),

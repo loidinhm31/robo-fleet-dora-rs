@@ -38,9 +38,9 @@ pub use video_types::*;
 #[cfg(test)]
 mod pcm_frame_packet_tests;
 #[cfg(test)]
-mod recording_types_tests;
-#[cfg(test)]
 mod recording_schedule_types_tests;
+#[cfg(test)]
+mod recording_types_tests;
 #[cfg(test)]
 mod speech_types_tests;
 

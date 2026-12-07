@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dora_node_api::{arrow::array::BinaryArray, DoraNode, Event, MetadataParameters, Parameter};
+use dora_node_api::{
+    arrow_v59::array::BinaryArray, DoraNode, Event, MetadataParameters, Parameter,
+};
 use eyre::Result;
 use robo_rover_lib::{AudioFrameMetadata, PcmSampleFormat, TtsResultState};
 use uuid::Uuid;
@@ -120,7 +122,8 @@ pub fn run() -> Result<()> {
                     } else {
                         AudioSource::Walkie
                     };
-                    match parse_source_frame(source, &metadata.parameters, data.as_ref()) {
+                    match parse_source_frame(source, &metadata.parameters, data.as_array().as_ref())
+                    {
                         Ok(frame) if available => {
                             if frame.normalized_samples > 0 {
                                 tracing::warn!(
@@ -152,7 +155,7 @@ pub fn run() -> Result<()> {
                         Err(error) => tracing::warn!(input = %id, %error, "rejected audio frame"),
                     }
                 }
-                "tts_synthesis_state" => match parse_tts_result(data.as_ref()) {
+                "tts_synthesis_state" => match parse_tts_result(data.as_array().as_ref()) {
                     Ok(result) if result.state == TtsResultState::Completed && !available => {
                         if unavailable_failed_command.as_deref() != Some(&result.command_id) {
                             report_tts_result(

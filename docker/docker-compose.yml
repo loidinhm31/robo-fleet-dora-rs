@@ -44,7 +44,6 @@ services:
     environment:
       RUST_LOG: info
       ZENOH_MODE: peer
-      ZENOH_CONFIG: /app/config/zenoh_config.json5
       ENTITY_ID: orchestra
       ACTIVE_ROVERS: rover-kiwi
       VIDEO_WIDTH: "640"
@@ -59,7 +58,7 @@ services:
       BIND_ADDRESS: "0.0.0.0"
       SOCKET_IO_PORT: "3030"
       MONGODB_URI: ${MONGODB_URI:-mongodb://127.0.0.1:27017}
-      MONGODB_DATABASE: ${MONGODB_DATABASE:-gleanOak}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-gleanHub}
       JWT_SECRET: ${JWT_SECRET:-}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
       ALLOW_DEFAULT_CREDENTIALS: ${ALLOW_DEFAULT_CREDENTIALS:-false}
@@ -138,11 +137,10 @@ services:
       ROVER_MODE: ${ROVER_MODE:-zenoh}
       ENTITY_ID: ${ENTITY_ID:-rover-kiwi}
       ZENOH_MODE: peer
-      ZENOH_CONFIG: /app/config/zenoh_config.json5
       BIND_ADDRESS: "0.0.0.0"
       SOCKET_IO_PORT: "3030"
       MONGODB_URI: ${MONGODB_URI:-mongodb://127.0.0.1:27017}
-      MONGODB_DATABASE: ${MONGODB_DATABASE:-gleanOak}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-gleanHub}
       JWT_SECRET: ${JWT_SECRET:-}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
       ALLOW_DEFAULT_CREDENTIALS: ${ALLOW_DEFAULT_CREDENTIALS:-false}

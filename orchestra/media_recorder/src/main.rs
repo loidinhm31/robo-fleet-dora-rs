@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray},
+    arrow_v59::array::{Array, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event, MetadataParameters, Parameter,
 };
@@ -45,28 +45,43 @@ fn main() -> Result<()> {
                     &result_output,
                     &status_output,
                     &mut manager,
-                    &*data,
+                    data.as_array().as_ref(),
                 )?,
-                "recording_clip_query" => {
-                    handle_clip_query(&mut node, &clip_list_output, &manager, &*data)?
-                }
-                "recording_playback_ticket" => {
-                    handle_playback_lookup(&mut node, &playback_lookup_output, &manager, &*data)?
-                }
-                "recording_delete" => handle_delete(&mut node, &delete_output, &manager, &*data)?,
+                "recording_clip_query" => handle_clip_query(
+                    &mut node,
+                    &clip_list_output,
+                    &manager,
+                    data.as_array().as_ref(),
+                )?,
+                "recording_playback_ticket" => handle_playback_lookup(
+                    &mut node,
+                    &playback_lookup_output,
+                    &manager,
+                    data.as_array().as_ref(),
+                )?,
+                "recording_delete" => handle_delete(
+                    &mut node,
+                    &delete_output,
+                    &manager,
+                    data.as_array().as_ref(),
+                )?,
                 "recording_reconciliation_request" => handle_reconciliation_request(
                     &mut node,
                     &reconciliation_output,
                     &mut manager,
-                    &*data,
+                    data.as_array().as_ref(),
                 )?,
                 "video_frame" => {
-                    if let Ok((entity, frame)) = parse_video(&metadata.parameters, &*data) {
+                    if let Ok((entity, frame)) =
+                        parse_video(&metadata.parameters, data.as_array().as_ref())
+                    {
                         let _ = manager.push_video(&entity, frame);
                     }
                 }
                 "audio_frame" => {
-                    if let Ok((entity, frame)) = parse_audio(&metadata.parameters, &*data) {
+                    if let Ok((entity, frame)) =
+                        parse_audio(&metadata.parameters, data.as_array().as_ref())
+                    {
                         let _ = manager.push_audio(&entity, frame);
                     }
                 }

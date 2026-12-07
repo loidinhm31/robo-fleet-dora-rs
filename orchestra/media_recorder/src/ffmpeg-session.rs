@@ -14,12 +14,20 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(15);
 // FFmpeg's first probe frame instead of letting the audio pump block the sole
 // session worker. The queues remain bounded and are private to each child.
 const PIPE_QUEUE_CAPACITY: usize = 8;
-const PIPE_SEND_TIMEOUT: Duration = Duration::from_millis(50);
-// A coalesced tail retains elapsed video time without retaining every JPEG.
-// Cap its logical work too: a persistently stalled encoder must fail within
-// finalization limits instead of turning an explicit stop into an unbounded
-// catch-up encode.
+// Audio queues drop oldest chunks immediately when full; video queues coalesce.
 const MAX_COALESCED_VIDEO_COPIES: u32 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePolicy {
+    VideoCoalesce,
+    AudioDropOldest,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PipeQueueStats {
+    pub evicted_entries: u64,
+    pub evicted_bytes: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct FfmpegSpec {
@@ -186,8 +194,8 @@ impl FfmpegSession {
             }
             Ok(Self {
                 child,
-                video: PipePump::spawn(video_writer, "video", true),
-                audio: PipePump::spawn(audio_writer, "audio", false),
+                video: PipePump::spawn(video_writer, "video", QueuePolicy::VideoCoalesce),
+                audio: PipePump::spawn(audio_writer, "audio", QueuePolicy::AudioDropOldest),
                 stderr,
             })
         }
@@ -234,6 +242,10 @@ impl FfmpegSession {
             remaining -= size as u64;
         }
         Ok(())
+    }
+
+    pub fn audio_queue_stats(&self) -> PipeQueueStats {
+        self.audio.stats()
     }
 
     pub fn wait(mut self, timeout: Duration) -> Result<ProcessOutcome, String> {
@@ -327,8 +339,8 @@ struct PipePump {
 }
 
 impl PipePump {
-    fn spawn(writer: os_pipe::PipeWriter, label: &'static str, coalesce: bool) -> Self {
-        let queue = Arc::new(PipeQueue::new(coalesce));
+    fn spawn(writer: os_pipe::PipeWriter, label: &'static str, policy: QueuePolicy) -> Self {
+        let queue = Arc::new(PipeQueue::new(policy));
         let cancel = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let worker_queue = Arc::clone(&queue);
@@ -348,6 +360,10 @@ impl PipePump {
     fn send(&self, payload: Vec<u8>, stop: Option<&AtomicBool>) -> Result<(), String> {
         self.check_failure()?;
         self.queue.enqueue(payload, stop)
+    }
+
+    fn stats(&self) -> PipeQueueStats {
+        self.queue.stats()
     }
 
     fn close_sender(&mut self) {
@@ -385,13 +401,15 @@ impl PipePump {
 struct PipeQueue {
     state: Mutex<PipeQueueState>,
     ready: Condvar,
-    coalesce: bool,
+    policy: QueuePolicy,
 }
 
 #[derive(Default)]
 struct PipeQueueState {
     entries: VecDeque<PipeEntry>,
     closed: bool,
+    evicted_entries: u64,
+    evicted_bytes: u64,
 }
 
 struct PipeEntry {
@@ -400,29 +418,38 @@ struct PipeEntry {
 }
 
 impl PipeQueue {
-    fn new(coalesce: bool) -> Self {
+    fn new(policy: QueuePolicy) -> Self {
         Self {
             state: Mutex::new(PipeQueueState::default()),
             ready: Condvar::new(),
-            coalesce,
+            policy,
         }
     }
 
-    fn enqueue(&self, payload: Vec<u8>, stop: Option<&AtomicBool>) -> Result<(), String> {
+    fn stats(&self) -> PipeQueueStats {
+        self.state
+            .lock()
+            .map(|state| PipeQueueStats {
+                evicted_entries: state.evicted_entries,
+                evicted_bytes: state.evicted_bytes,
+            })
+            .unwrap_or_default()
+    }
+    fn enqueue(&self, payload: Vec<u8>, _stop: Option<&AtomicBool>) -> Result<(), String> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| "FFmpeg input queue lock poisoned".to_string())?;
-        loop {
-            if state.closed {
-                return Err("FFmpeg input pipe is closed".into());
-            }
-            if state.entries.len() < PIPE_QUEUE_CAPACITY {
-                state.entries.push_back(PipeEntry { payload, copies: 1 });
-                self.ready.notify_one();
-                return Ok(());
-            }
-            if self.coalesce {
+        if state.closed {
+            return Err("FFmpeg input pipe is closed".into());
+        }
+        if state.entries.len() < PIPE_QUEUE_CAPACITY {
+            state.entries.push_back(PipeEntry { payload, copies: 1 });
+            self.ready.notify_one();
+            return Ok(());
+        }
+        match self.policy {
+            QueuePolicy::VideoCoalesce => {
                 let tail = state
                     .entries
                     .back_mut()
@@ -433,15 +460,22 @@ impl PipeQueue {
                 tail.payload = payload;
                 tail.copies += 1;
                 self.ready.notify_one();
-                return Ok(());
+                Ok(())
             }
-            let (next, _) = self
-                .ready
-                .wait_timeout(state, PIPE_SEND_TIMEOUT)
-                .map_err(|_| "FFmpeg input queue lock poisoned".to_string())?;
-            state = next;
-            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return Err("FFmpeg input write interrupted by stop".into());
+            QueuePolicy::AudioDropOldest => {
+                while state.entries.len() >= PIPE_QUEUE_CAPACITY {
+                    if let Some(evicted) = state.entries.pop_front() {
+                        state.evicted_entries = state.evicted_entries.saturating_add(1);
+                        state.evicted_bytes = state
+                            .evicted_bytes
+                            .saturating_add(evicted.payload.len() as u64);
+                    } else {
+                        break;
+                    }
+                }
+                state.entries.push_back(PipeEntry { payload, copies: 1 });
+                self.ready.notify_one();
+                Ok(())
             }
         }
     }
@@ -661,5 +695,96 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-i", "pipe:4"]));
         assert!(args.contains(&"-nostdin".into()));
         assert!(!args.iter().any(|arg| arg.contains("sh -c")));
+    }
+
+    #[test]
+    fn audio_queue_evicts_oldest_when_saturated_and_never_blocks() {
+        let queue = super::PipeQueue::new(super::QueuePolicy::AudioDropOldest);
+        for i in 1..=8 {
+            assert!(queue.enqueue(vec![i], None).is_ok());
+        }
+        let stats_before = queue.stats();
+        assert_eq!(stats_before.evicted_entries, 0);
+        assert_eq!(stats_before.evicted_bytes, 0);
+
+        // 9th entry must immediately evict 1st entry without blocking
+        assert!(queue.enqueue(vec![9], None).is_ok());
+        let stats_after = queue.stats();
+        assert_eq!(stats_after.evicted_entries, 1);
+        assert_eq!(stats_after.evicted_bytes, 1);
+
+        // 10th entry must evict 2nd entry
+        assert!(queue.enqueue(vec![10, 11], None).is_ok());
+        let stats10 = queue.stats();
+        assert_eq!(stats10.evicted_entries, 2);
+        assert_eq!(stats10.evicted_bytes, 2);
+
+        // FIFO order of remaining entries: 3, 4, 5, 6, 7, 8, 9, [10, 11]
+        for expected in 3..=9 {
+            let entry = queue.next().expect("entry present");
+            assert_eq!(entry.payload, vec![expected]);
+            assert_eq!(entry.copies, 1);
+        }
+        let last_entry = queue.next().expect("last entry present");
+        assert_eq!(last_entry.payload, vec![10, 11]);
+
+        queue.close();
+        assert!(queue.next().is_none());
+        assert!(queue.enqueue(vec![99], None).is_err());
+    }
+
+    #[test]
+    fn video_queue_coalesces_on_saturation_and_preserves_policy() {
+        let queue = super::PipeQueue::new(super::QueuePolicy::VideoCoalesce);
+        for i in 1..=8 {
+            assert!(queue.enqueue(vec![i], None).is_ok());
+        }
+        // 9th video frame must coalesce into tail entry (entry 8)
+        assert!(queue.enqueue(vec![9], None).is_ok());
+        let stats = queue.stats();
+        assert_eq!(stats.evicted_entries, 0);
+
+        // Pop entries 1..7
+        for expected in 1..=7 {
+            let entry = queue.next().expect("entry present");
+            assert_eq!(entry.payload, vec![expected]);
+            assert_eq!(entry.copies, 1);
+        }
+        // Entry 8 should have payload vec![9] and copies == 2
+        let tail = queue.next().expect("tail entry present");
+        assert_eq!(tail.payload, vec![9]);
+        assert_eq!(tail.copies, 2);
+    }
+
+    #[test]
+    fn audio_pipe_pump_never_blocks_producer_when_pipe_does_not_drain() {
+        let (_reader, writer) = os_pipe::pipe().expect("create test pipe");
+        super::set_nonblocking(&writer).expect("set nonblocking");
+        let mut pump =
+            super::PipePump::spawn(writer, "test_audio", super::QueuePolicy::AudioDropOldest);
+
+        // Send 100 chunks of 1,600 bytes = 160 KB (exceeds 64 KB Linux pipe buffer).
+        // Since reader is never consumed, pipe buffer fills and pump stalls in poll,
+        // but pump.send() must return Ok(()) immediately without blocking the producer!
+        let send_start = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(pump.send(vec![0u8; 1_600], None).is_ok());
+        }
+        let send_elapsed = send_start.elapsed();
+        assert!(
+            send_elapsed < std::time::Duration::from_millis(500),
+            "send blocked for {send_elapsed:?}"
+        );
+
+        let stats = pump.stats();
+        assert!(
+            stats.evicted_entries > 0,
+            "expected evictions when pipe was full: {stats:?}"
+        );
+        assert!(stats.evicted_bytes > 0);
+
+        pump.cancel();
+        pump.close_sender();
+        let _ = pump.join();
     }
 }

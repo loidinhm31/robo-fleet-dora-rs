@@ -1,7 +1,7 @@
 # =============================================================================
 # Stage 1: Builder - Compile all Rover-Kiwi Rust binaries
 # =============================================================================
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -15,9 +15,13 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install the Dora CLI version that matches the workspace node API.
-RUN cargo install dora-cli --version 0.5.0 --locked
+RUN cargo install dora-cli --version 1.2.0 --locked
 
 WORKDIR /build
+# ort (load-dynamic) only runs its build script for ORT_STRATEGY=download,
+# which fetches from GitHub (now 404). Skip it; the library is dlopen'd at
+# runtime from the onnxruntime stage below.
+ENV ORT_STRATEGY=system
 
 # Copy platform-specific workspace Cargo.toml (rover-kiwi members only)
 COPY docker/Cargo.rover.toml Cargo.toml
@@ -123,22 +127,13 @@ RUN cargo build --release \
 # =============================================================================
 FROM debian:bookworm-slim AS onnxruntime-downloader
 
-RUN apt-get update && apt-get install -y wget && rm -rf /var/lib/apt/lists/*
-
+# GitHub release downloads for microsoft/onnxruntime now return 404; copy the
+# bundle staged by `make models` (models/.runtime). amd64 only; ARM needs an
+# aarch64 bundle (follow-up).
 ARG TARGETARCH
 ARG ORT_VERSION=1.16.3
-
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-        ORT_ARCH="x64"; \
-    elif [ "$TARGETARCH" = "arm64" ]; then \
-        ORT_ARCH="aarch64"; \
-    else \
-        ORT_ARCH="aarch64"; \
-    fi && \
-    wget -q https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}.tgz -O /tmp/onnxruntime.tgz && \
-    tar -xzf /tmp/onnxruntime.tgz -C /tmp && \
-    mv /tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION} /onnxruntime && \
-    rm /tmp/onnxruntime.tgz
+RUN [ "$TARGETARCH" = "amd64" ] || { echo "ONNX Runtime bundle is staged for amd64 only (got '$TARGETARCH'); ARM64 is a follow-up" >&2; exit 1; }
+COPY models/.runtime/onnxruntime-linux-x64-${ORT_VERSION} /onnxruntime
 
 # =============================================================================
 # Stage 3: Runtime - Minimal image with binaries and dependencies

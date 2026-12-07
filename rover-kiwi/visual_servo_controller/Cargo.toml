@@ -12,4 +12,3 @@ eyre = { workspace = true }
 tracing = { workspace = true }
 nalgebra = { workspace = true }
 uuid = { workspace = true }
-arrow = "53.3"

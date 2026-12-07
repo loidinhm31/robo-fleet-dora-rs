@@ -4,7 +4,7 @@ use std::{
 };
 
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -56,7 +56,7 @@ pub fn run() -> Result<()> {
             Some(Event::Input { id, data, .. }) => {
                 if let Err(error) = handle_input(
                     id.as_str(),
-                    data.as_ref(),
+                    data.as_array().as_ref(),
                     &mut node,
                     &outputs,
                     &mut runtime,

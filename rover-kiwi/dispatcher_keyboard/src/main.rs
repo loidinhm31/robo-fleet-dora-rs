@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, AsArray, BinaryArray},
+    arrow_v59::array::{Array, AsArray, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 data,
             } => {
                 if id.as_str() == "keyboard" {
-                    if let Some(string_array) = data.as_string_opt::<i32>() {
+                    if let Some(string_array) = data.as_array().as_string_opt::<i32>() {
                         if string_array.len() > 0 {
                             let char_data = string_array.value(0);
                             let trimmed_char = char_data.trim();

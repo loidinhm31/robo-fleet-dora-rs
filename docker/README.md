@@ -5,7 +5,10 @@ This directory contains Docker configuration files for running the Robo-Fleet di
 Phase 10 verified the full Orchestra + Rover stack on the current Fedora x86_64
 workstation using Podman's Docker-compatible CLI plus the workstation override
 compose file. ARM64 and Raspberry Pi deployment paths still exist, but they are
-not the validated acceptance target for this phase.
+not the validated acceptance target for this phase. Since the dora 1.2
+migration the workstation override targets rootful Docker Engine only; the
+Podman-specific user-namespace and supplementary-group settings were removed,
+so Podman hosts are no longer a supported path for this override.
 
 ## Quick Start
 
@@ -32,7 +35,7 @@ Orchestra requires an existing, dedicated host directory below `/home`. The
 Compose file refuses to start if `HOST_RECORDING_PATH` is missing and mounts
 only that directory at `/recordings`; it never mounts `/home` or the workspace.
 The image user is UID/GID `1000:1000`, so make the ownership explicit before
-starting rootful Docker or the workstation Podman override:
+starting the rootful Docker workstation stack:
 
 ```bash
 export HOST_RECORDING_PATH=/home/$USER/robo-fleet-recordings
@@ -44,17 +47,19 @@ Run that preflight before every Orchestra container start. It fails fast if the
 path is missing, outside the allowed host area, or not writable by the container
 user.
 
-On Fedora/Podman, the workstation override adds `userns_mode: keep-id` so the
-container UID maps to the invoking host user; the `:Z` bind-mount label is
-applied by Compose. If a custom SELinux policy still denies access, inspect
-`podman logs robo-orchestra` and relabel only this directory with
+The workstation override targets rootful Docker Engine: the image UID/GID
+map 1:1 as `1000:1000`, so non-root `dora` retains access to the recording
+bind mount without `userns_mode`. This assumes the host user is UID/GID
+`1000:1000`; on other UIDs, `chown 1000:1000 "$HOST_RECORDING_PATH"`.
+On SELinux hosts (e.g. Fedora), Compose applies the `:Z` bind-mount label. If a
+custom SELinux policy still denies access, inspect `docker logs robo-orchestra`
+and relabel only this directory with
 `chcon -Rt container_file_t "$HOST_RECORDING_PATH"`.
 
 ### Local MongoDB for Scheduler Development
 
 The scheduler can use the local MongoDB Compose profile without starting the
-full Orchestra stack. On this Fedora workstation, `docker` may be Podman's
-Docker-compatible CLI; set its user runtime directory first. Compose still
+full Orchestra stack. Set the Docker user runtime directory first. Compose still
 expands the Orchestra recording-path variable while starting only the MongoDB
 profile, so provide a dedicated absolute project storage path:
 
@@ -167,16 +172,20 @@ native dataflows on the default Zenoh TCP port.
 
 **Orchestra:**
 - `models/.cache/sherpa-onnx` → `/models/sherpa-onnx` (shared Sherpa cache for central STT bundles)
-- `orchestra/zenoh_bridge/zenoh_config.json5` → `/app/config/zenoh_config.json5`
+- `orchestra/zenoh_bridge/zenoh_config.json5` → `/app/config/zenoh_config.json5` (bridge path configured by `BRIDGE_ZENOH_CONFIG`)
 - `$HOST_RECORDING_PATH` → `/recordings` (required, writable, SELinux relabeled)
-- `userns_mode: keep-id` in `docker-compose.workstation.yml` for rootless Podman
+- The rootful Docker Engine workstation override omits `userns_mode`;
+  image UID/GID `1000:1000` map 1:1 (host user UID 1000 assumed), preserving
+  non-root `dora` bind-mount access.
 
 **Rover:**
 - `models/.cache/yolo` → `/models/yolo` (YOLO model)
 - `models/.cache/reid` → `/models/reid` (OSNet model)
 - `models/.cache/sherpa-onnx` → `/models/sherpa-onnx` (TTS model)
-- `rover-kiwi/zenoh_bridge/zenoh_config.json5` → `/app/config/zenoh_config.json5`
+- `rover-kiwi/zenoh_bridge/zenoh_config.json5` → `/app/config/zenoh_config.json5` (bridge path configured by `BRIDGE_ZENOH_CONFIG`)
 - `rover-kiwi/config` → `/app/config/rover` (arm config, simulation config)
+- Workstation rover runs as root with `privileged: true` (base compose), so it
+  needs no supplementary `group_add` GIDs for device access.
 
 The verified workstation rover path uses `WORKSTATION_AUDIO_DEVICE` with
 `sysdefault:CARD=Camera` by default because that ALSA path was stable in the
@@ -321,7 +330,7 @@ docker/
 | `make logs-rover` | View rover logs |
 | `make shell-orchestra` | Open bash in orchestra |
 | `make shell-rover` | Open bash in rover |
-| `make status` | Check native Dora node status outside the phase 10 container flow |
+| `make status` | Show orchestra/rover container status (`docker ps -a`) |
 | `make clean` | Remove containers and images |
 | `make check-models` | Validate pinned model/runtime artifacts and fail on missing, corrupt, or unverified assets |
 
@@ -365,8 +374,8 @@ docker logs robo-orchestra
 ```
 
 The container must remain non-root and the host directory must be writable by
-the mapped `dora` user. Rootless Podman uses `keep-id` in the workstation
-override; rootful Docker uses the image UID/GID `1000:1000`. Do not solve this
+the mapped `dora` user. Rootful Docker Engine maps image UID/GID
+`1000:1000` 1:1. Do not solve this
 by mounting `/home` broadly, using `:U` (which changes host ownership), or
 running the recorder as root.
 
@@ -432,7 +441,7 @@ Check network configuration:
 docker exec robo-orchestra ping <rover-ip>
 docker exec robo-rover-kiwi ping <orchestra-ip>
 
-# Check Zenoh config
+# Check bridge Zenoh config (`BRIDGE_ZENOH_CONFIG`; default path shown below)
 make shell-orchestra
 cat /app/config/zenoh_config.json5
 ```

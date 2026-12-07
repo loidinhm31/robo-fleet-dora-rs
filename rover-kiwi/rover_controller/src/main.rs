@@ -1,5 +1,5 @@
-use dora_node_api::arrow::array::Array;
-use dora_node_api::{arrow::array::BinaryArray, dora_core::config::DataId, DoraNode, Event};
+use dora_node_api::arrow_v59::array::Array;
+use dora_node_api::{arrow_v59::array::BinaryArray, dora_core::config::DataId, DoraNode, Event};
 use eyre::Result;
 use robo_rover_lib::{
     init_tracing, BodyTwist, CommandMetadata, MecanumConfig, MecanumKinematics, RoverCommand,
@@ -55,7 +55,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 match id.as_str() {
                     "rover_command" | "rover_command_voice" | "rover_command_zenoh" => {
-                        if let Some(array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(array) = data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if array.len() > 0 {
                                 let bytes = array.value(0);
 
@@ -88,7 +89,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     "servo_command" => {
-                        if let Some(array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(array) = data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if array.len() > 0 {
                                 let bytes = array.value(0);
 
@@ -116,7 +118,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     "rover_telemetry" => {
-                        if let Some(array) = data.as_any().downcast_ref::<BinaryArray>() {
+                        if let Some(array) = data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
                             if array.len() > 0 {
                                 let bytes = array.value(0);
                                 match serde_json::from_slice::<RoverTelemetry>(bytes) {

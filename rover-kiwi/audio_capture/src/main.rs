@@ -5,7 +5,7 @@ mod signal_metrics;
 use capture_gate::CaptureGate;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
-use dora_node_api::arrow::array::{Array, BinaryArray, Float32Array};
+use dora_node_api::arrow_v59::array::{Array, BinaryArray, Float32Array};
 use dora_node_api::dora_core::config::DataId;
 use dora_node_api::{DoraNode, Event, MetadataParameters, Parameter};
 use eyre::Result;
@@ -14,7 +14,7 @@ use robo_rover_lib::PlaybackState;
 use robo_rover_lib::{
     describe_device_preference, init_tracing, matches_device_override, select_input_capture_plan,
     select_preferred_device_name, AudioAction, AudioControl, InputCapturePlan, MetricWindow,
-    SupportedInputConfigDescriptor,
+    SupportedInputConfigDescriptor, TargetedMediaControl,
 };
 use signal_metrics::{analyze_signal, PreflightSignalProbe, SignalMetricWindow};
 use std::env;
@@ -49,6 +49,11 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(800);
+
+    let local_entity_id = env::var("ENTITY_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     tracing::info!(
         "Audio configuration: {}Hz, {} channels, {} samples per chunk",
@@ -217,7 +222,9 @@ fn main() -> Result<()> {
                     }
                 }
                 "audio_control" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             let control_bytes = binary_array.value(0);
                             if let Ok(audio_control) =
@@ -227,62 +234,64 @@ fn main() -> Result<()> {
                                     "Audio control received: {:?}",
                                     audio_control.command
                                 );
-                                match audio_control.command {
-                                    AudioAction::Start => {
-                                        capture_gate.set_user_enabled(true);
-                                        if stream_opt.is_none() {
-                                            tracing::info!("Starting audio stream");
-                                            // Clear existing buffers and recreate stream
-                                            audio_buffer.clear();
-                                            if let Ok(mut cons) = consumer.lock() {
-                                                // Drain any remaining samples
-                                                while cons.try_pop().is_some() {}
-                                            }
-
-                                            match try_open_input_stream(
-                                                sample_rate,
-                                                channels,
-                                                producer.clone(),
-                                                rejected_samples.clone(),
-                                            ) {
-                                                Ok(new_stream) => {
-                                                    stream_opt = Some(new_stream);
-                                                    preflight_probe = PreflightSignalProbe::new(
-                                                        sample_rate,
-                                                        channels,
-                                                        PRE_FLIGHT_DURATION_MS,
-                                                    );
-                                                    tracing::info!("Audio stream started");
-                                                }
-                                                Err(e) => {
-                                                    tracing::warn!(
-                                                        "Failed to start audio stream: {}",
-                                                        e
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    AudioAction::Stop => {
-                                        capture_gate.set_user_enabled(false);
-                                        if let Some(_stream) = stream_opt.take() {
-                                            preflight_probe
-                                                .log_if_pending("capture_preflight_partial");
-                                            tracing::info!("Stopping audio stream");
-                                            // Stream is dropped here, stopping capture
-                                            // Clear audio buffer
-                                            audio_buffer.clear();
-                                            tracing::info!("Audio stream stopped");
-                                        }
-                                    }
-                                }
+                                capture_gate.set_user_enabled(matches!(
+                                    audio_control.command,
+                                    AudioAction::Start
+                                ));
+                                apply_audio_stream_action(
+                                    audio_control.command,
+                                    &mut stream_opt,
+                                    &mut audio_buffer,
+                                    &consumer,
+                                    sample_rate,
+                                    channels,
+                                    &producer,
+                                    &rejected_samples,
+                                    &mut preflight_probe,
+                                );
                             } else {
                                 tracing::error!("Failed to parse audio control command");
                             }
                         }
                     }
                 }
-                "playback_state" => match parse_playback_state(&*data) {
+                "targeted_media_control" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            match apply_targeted_media_to_capture_gate(
+                                binary_array.value(0),
+                                local_entity_id.as_deref(),
+                                &mut capture_gate,
+                            ) {
+                                Ok(Some((entity_id, action))) => {
+                                    tracing::info!(
+                                        entity_id = %entity_id,
+                                        ?action,
+                                        "Targeted media control audio action"
+                                    );
+                                    apply_audio_stream_action(
+                                        action,
+                                        &mut stream_opt,
+                                        &mut audio_buffer,
+                                        &consumer,
+                                        sample_rate,
+                                        channels,
+                                        &producer,
+                                        &rejected_samples,
+                                        &mut preflight_probe,
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "Failed to handle targeted media control");
+                                }
+                            }
+                        }
+                    }
+                }
+                "playback_state" => match parse_playback_state(data.as_array().as_ref()) {
                     Ok(state) => {
                         capture_gate.observe_playback(&state, Instant::now());
                         let flushed = clear_capture_buffers(&consumer, &mut audio_buffer);
@@ -362,6 +371,92 @@ fn main() -> Result<()> {
         "Audio capture stopped"
     );
     Ok(())
+}
+
+fn apply_targeted_media_to_capture_gate(
+    bytes: &[u8],
+    local_entity_id: Option<&str>,
+    capture_gate: &mut CaptureGate,
+) -> Result<Option<(String, AudioAction)>> {
+    let control: TargetedMediaControl = serde_json::from_slice(bytes)?;
+    control.validate().map_err(eyre::Report::msg)?;
+    if let Some(expected_entity) = local_entity_id.filter(|id| !id.trim().is_empty()) {
+        if control.entity_id != expected_entity {
+            tracing::debug!(
+                target_entity = %control.entity_id,
+                local_entity = %expected_entity,
+                "Ignoring targeted media control for another entity"
+            );
+            return Ok(None);
+        }
+    }
+    let Some(enabled) = control.microphone_enabled else {
+        return Ok(None);
+    };
+    let action = if enabled {
+        AudioAction::Start
+    } else {
+        AudioAction::Stop
+    };
+    capture_gate.set_user_enabled(enabled);
+    Ok(Some((control.entity_id, action)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_stream_action(
+    action: AudioAction,
+    stream_opt: &mut Option<Stream>,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    producer: &Arc<Mutex<ringbuf::HeapProd<f32>>>,
+    rejected_samples: &Arc<AtomicU64>,
+    preflight_probe: &mut PreflightSignalProbe,
+) {
+    match action {
+        AudioAction::Start => {
+            if stream_opt.is_none() {
+                tracing::info!("Starting audio stream");
+                // Clear existing buffers and recreate stream
+                audio_buffer.clear();
+                if let Ok(mut cons) = consumer.lock() {
+                    // Drain any remaining samples
+                    while cons.try_pop().is_some() {}
+                }
+
+                match try_open_input_stream(
+                    sample_rate,
+                    channels,
+                    producer.clone(),
+                    rejected_samples.clone(),
+                ) {
+                    Ok(new_stream) => {
+                        *stream_opt = Some(new_stream);
+                        *preflight_probe = PreflightSignalProbe::new(
+                            sample_rate,
+                            channels,
+                            PRE_FLIGHT_DURATION_MS,
+                        );
+                        tracing::info!("Audio stream started");
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to start audio stream: {}", e);
+                    }
+                }
+            }
+        }
+        AudioAction::Stop => {
+            if let Some(_stream) = stream_opt.take() {
+                preflight_probe.log_if_pending("capture_preflight_partial");
+                tracing::info!("Stopping audio stream");
+                // Stream is dropped here, stopping capture
+                // Clear audio buffer
+                audio_buffer.clear();
+                tracing::info!("Audio stream stopped");
+            }
+        }
+    }
 }
 
 fn parse_playback_state(data: &dyn Array) -> Result<PlaybackState> {
@@ -807,5 +902,88 @@ mod tests {
         assert!(partial.is_empty());
         assert_eq!(consumer.lock().unwrap().occupied_len(), 0);
         assert_eq!(cleared, 3);
+    }
+
+    #[test]
+    fn targeted_media_control_toggles_capture_gate_for_matching_entity() {
+        let mut gate = CaptureGate::new(false);
+        let enable_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: None,
+            jpeg_enabled: None,
+            microphone_enabled: Some(true),
+        })
+        .unwrap();
+
+        let applied =
+            apply_targeted_media_to_capture_gate(&enable_payload, Some("rover-kiwi"), &mut gate)
+                .unwrap();
+        assert!(matches!(applied, Some((_, AudioAction::Start))));
+        assert!(gate.can_publish(Instant::now()));
+
+        let disable_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: Some(true),
+            jpeg_enabled: Some(true),
+            microphone_enabled: Some(false),
+        })
+        .unwrap();
+
+        let applied =
+            apply_targeted_media_to_capture_gate(&disable_payload, Some("rover-kiwi"), &mut gate)
+                .unwrap();
+        assert!(matches!(applied, Some((_, AudioAction::Stop))));
+        assert!(!gate.can_publish(Instant::now()));
+    }
+
+    #[test]
+    fn targeted_media_control_none_microphone_is_noop() {
+        let mut gate = CaptureGate::new(true);
+        let video_only_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: Some(false),
+            jpeg_enabled: Some(false),
+            microphone_enabled: None,
+        })
+        .unwrap();
+
+        let applied = apply_targeted_media_to_capture_gate(
+            &video_only_payload,
+            Some("rover-kiwi"),
+            &mut gate,
+        )
+        .unwrap();
+        assert!(applied.is_none());
+        assert!(gate.can_publish(Instant::now()));
+    }
+
+    #[test]
+    fn targeted_media_control_filters_other_entity_id() {
+        let mut gate = CaptureGate::new(false);
+        let other_entity_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-a".into(),
+            camera_enabled: None,
+            jpeg_enabled: None,
+            microphone_enabled: Some(true),
+        })
+        .unwrap();
+
+        let applied = apply_targeted_media_to_capture_gate(
+            &other_entity_payload,
+            Some("rover-kiwi"),
+            &mut gate,
+        )
+        .unwrap();
+        assert!(applied.is_none());
+        assert!(!gate.can_publish(Instant::now()));
+
+        let applied_unfiltered =
+            apply_targeted_media_to_capture_gate(&other_entity_payload, None, &mut gate).unwrap();
+        assert!(matches!(applied_unfiltered, Some((_, AudioAction::Start))));
+        assert!(gate.can_publish(Instant::now()));
     }
 }

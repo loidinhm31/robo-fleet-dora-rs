@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, Event,
 };
@@ -39,6 +39,7 @@ fn main() -> Result<()> {
                 let started = Instant::now();
                 let result = (|| -> Result<(AudioFrameMetadata, Vec<u8>)> {
                     let input = data
+                        .as_array()
                         .as_any()
                         .downcast_ref::<Float32Array>()
                         .ok_or_else(|| eyre::eyre!("audio input must be Float32Array"))?;

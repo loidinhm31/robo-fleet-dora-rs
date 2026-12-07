@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     MetadataParameters, Parameter,
 };
 use eyre::{eyre, Result};

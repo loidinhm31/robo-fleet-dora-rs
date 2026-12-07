@@ -1,4 +1,4 @@
-use dora_node_api::arrow::array::{Array, BinaryArray};
+use dora_node_api::arrow_v59::array::{Array, BinaryArray};
 use eyre::{eyre, Result};
 use robo_rover_lib::TtsCommandResult;
 
@@ -18,7 +18,7 @@ pub fn parse_tts_result(data: &dyn Array) -> Result<TtsCommandResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dora_node_api::arrow::array::Float32Array;
+    use dora_node_api::arrow_v59::array::Float32Array;
     use robo_rover_lib::TtsResultState;
     use uuid::Uuid;
 

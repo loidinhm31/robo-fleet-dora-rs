@@ -63,7 +63,7 @@ impl MediaDemandRegistry {
         let was_empty = !self.has_demand(&demand.entity_id, resource);
         self.demands
             .insert(demand.clone())
-            .then(|| MediaDemandTransition {
+            .then_some(MediaDemandTransition {
                 entity_id: demand.entity_id,
                 resource,
                 enabled: was_empty,
@@ -120,18 +120,34 @@ impl MediaDemandRegistry {
             .collect()
     }
 
+    /// Release a pinned resource and return the entity it belonged to, even if
+    /// another consumer still holds demand for the same resource.
+    pub fn release_consumer_resource_entity(
+        &mut self,
+        consumer_id: &str,
+        resource: MediaResource,
+    ) -> Option<String> {
+        let demand = self
+            .demands
+            .iter()
+            .find(|demand| demand.consumer_id == consumer_id && demand.resource == resource)
+            .cloned()?;
+        self.demands.remove(&demand);
+        Some(demand.entity_id)
+    }
+
     /// Release a pinned resource without consulting mutable fleet selection.
     pub fn release_consumer_resource(
         &mut self,
         consumer_id: &str,
         resource: MediaResource,
     ) -> Option<MediaDemandTransition> {
-        let demand = self
-            .demands
-            .iter()
-            .find(|demand| demand.consumer_id == consumer_id && demand.resource == resource)
-            .cloned()?;
-        self.release(&demand.entity_id, consumer_id, resource)
+        let entity_id = self.release_consumer_resource_entity(consumer_id, resource)?;
+        (!self.has_demand(&entity_id, resource)).then_some(MediaDemandTransition {
+            entity_id,
+            resource,
+            enabled: false,
+        })
     }
 
     /// Selection migration touches only this consumer; recorder demands remain pinned.
@@ -215,7 +231,15 @@ impl MediaDemandRegistry {
             .any(|demand| demand.consumer_id == consumer_id)
     }
 
-    fn has_demand(&self, entity_id: &str, resource: MediaResource) -> bool {
+    pub fn entities_for_consumer_prefix(&self, prefix: &str) -> BTreeSet<String> {
+        self.demands
+            .iter()
+            .filter(|demand| demand.consumer_id.starts_with(prefix))
+            .map(|demand| demand.entity_id.clone())
+            .collect()
+    }
+
+    pub fn has_demand(&self, entity_id: &str, resource: MediaResource) -> bool {
         self.demands
             .iter()
             .any(|demand| demand.entity_id == entity_id && demand.resource == resource)
@@ -273,12 +297,11 @@ mod tests {
         assert!(registry
             .release("rover-a", "browser:one", MediaResource::Camera)
             .is_none());
-        assert_eq!(
-            registry
+        assert!(
+            !registry
                 .release("rover-a", "recording:one", MediaResource::Camera)
                 .unwrap()
-                .enabled,
-            false
+                .enabled
         );
     }
 
@@ -334,12 +357,11 @@ mod tests {
         assert!(registry
             .release("rover-a", "recording:request", MediaResource::Camera)
             .is_none());
-        assert_eq!(
-            registry
+        assert!(
+            !registry
                 .release("rover-a", "recording:session", MediaResource::Camera)
                 .unwrap()
-                .enabled,
-            false
+                .enabled
         );
     }
 
@@ -380,5 +402,27 @@ mod tests {
         assert_eq!(control.jpeg_enabled, None);
         assert_eq!(control.microphone_enabled, Some(true));
         control.validate().unwrap();
+    }
+
+    #[test]
+    fn release_consumer_resource_entity_reports_entity_while_preserving_shared_demand() {
+        let mut registry = MediaDemandRegistry::default();
+        registry.acquire("rover-a", "browser:one:stream", MediaResource::Camera);
+        registry.acquire("rover-a", "recording:one", MediaResource::Camera);
+
+        assert_eq!(
+            registry.release_consumer_resource_entity("browser:one:stream", MediaResource::Camera),
+            Some("rover-a".to_owned())
+        );
+        assert!(registry.has_demand("rover-a", MediaResource::Camera));
+        assert_eq!(
+            registry.release_consumer_resource_entity("browser:one:stream", MediaResource::Camera),
+            None
+        );
+        assert_eq!(
+            registry.release_consumer_resource_entity("recording:one", MediaResource::Camera),
+            Some("rover-a".to_owned())
+        );
+        assert!(!registry.has_demand("rover-a", MediaResource::Camera));
     }
 }

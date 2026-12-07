@@ -1,6 +1,6 @@
 # Codebase Summary
 
-Snapshot date: 2026-07-17
+Snapshot date: 2026-12-06
 
 ## Scope
 
@@ -9,6 +9,17 @@ Snapshot date: 2026-07-17
 - Rover side for capture, ML inference, control, and rover-side JPEG view output.
 - Shared Rust types in `robo_rover_lib`.
 - Web UI in `robo-control-app`.
+
+
+## Dora 1.2.0 Migration Status
+
+- Phase 01 updates the workspace toolchain to Rust 1.100.1 and the direct Dora dependency to `dora-node-api` 1.2.0 with `arrow-v59`; the lockfile resolves Arrow 59.3.3 and Zenoh 1.10.2. `dora-core` is no longer a direct workspace dependency.
+- Phase 02 ports Rust node sources to the 1.2.0 API. Import Arrow from `dora_node_api::arrow_v59` (often aliased as `arrow`); `Event::Input` data is a `DoraArray` and should be read through `data.as_array()` as a borrowed `&ArrayRef` without copying. Convert Dora node errors with `.map_err(eyre::Report::from)`.
+- Phase 03 aligns Docker builders and the Dora CLI with Rust 1.100.1 and Dora 1.2.0 (`dora-node-api` with `arrow-v59`; no `dora-core`); `rust-format` CI uses Rust 1.100.1, and `pybullet_sim` requires Python >=3.11 plus `dora-rs>=1.2,<2`. Entrypoints strip `build:` because image binaries are prebuilt; compose no longer sets container-wide `ZENOH_CONFIG`, while both bridges read `BRIDGE_ZENOH_CONFIG` from the dataflows. Rover sets `ORT_STRATEGY=system` to skip the download build script and copies staged amd64 ONNX Runtime 1.16.3 from `models/.runtime`; run `make models` before Docker builds. ARM64 ORT is a follow-up.
+- Docker/CLI integration targets Dora 1.2.0; Phase 04 completed workstation amd64 runtime cutover, but end-to-end acceptance remains partial (tracking-worker latency exceeds 5 ms; servo output was unobserved). This describes integration tooling, not the migrated Rust node API; workspace manifest versions alone do not mean the overall migration is complete.
+- Native Dora 1.2.0 startup uses `DORA_ZENOH_MULTICAST=off dora up`; per-node logs use `dora logs <dataflow-name> --node <node-name>`.
+- Workstation Docker caveats: `docker-compose.workstation.yml` supports rootful Docker Engine only (not Podman); `make status` reports containers via `docker ps -a`. Zenoh shared memory can fall back to heap buffering in containers; SHM sizing remains a follow-up.
+
 
 ## Current Architecture
 
@@ -58,11 +69,7 @@ Snapshot date: 2026-07-17
   make durable optimistic changes, and a conflict installs the server's current
   schedule before the user reapplies an edit. Manual recording remains usable
   when scheduler readiness is degraded.
-- Phase 6 verified one-time and overlapping scheduled recordings, final-owner
-  stop, and scheduler-disable/manual-recording rollback on the rootless
-  Podman/Docker-compatible `linux/amd64` workstation stack. This is not ARM64
-  image execution or Raspberry Pi camera/audio acceptance; physical ARM
-  acceptance remains pending.
+- Phase 6 verified one-time and overlapping scheduled recordings, final-owner stop, and scheduler-disable/manual-recording rollback on the rootless Podman `linux/amd64` workstation stack. This is not ARM64 image execution or Raspberry Pi camera/audio acceptance; physical ARM acceptance remains pending.
 - `central_speech_recognizer` now follows the Phase 01 STT contract: `SpeechTranscription` carries `source_kind`, `profile`, `target_entity_id`, `entity_id`, `stream_id`, `utterance_id`, `language`, `timestamp`, `duration_ms`, and optional `confidence`; `SttStatus` carries `state`, `profile`, `language`, `timestamp`, `error`.
 - Authenticated browsers control STT streams with `voice_command_control` start/stop events and send ordered Float32 frames with `voice_command_audio`; the web bridge owns stream identity, snapshots the selected rover at start, and forwards bounded start/audio/stop messages to central STT.
 - `central_speech_recognizer` has completed the Sherpa Phase 02 runtime cutover: it provisions fixed English/Vietnamese offline profile catalogs under `models/.cache/sherpa-onnx/asr`, validates required files, and loads Silero VAD plus the selected offline recognizer at startup.

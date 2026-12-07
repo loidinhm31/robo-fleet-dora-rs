@@ -1,5 +1,5 @@
 use crate::decoder::SharedNode;
-use dora_node_api::{arrow::array::BinaryArray, dora_core::config::DataId};
+use dora_node_api::{arrow_v59::array::BinaryArray, dora_core::config::DataId};
 use eyre::{eyre, Result};
 use robo_rover_lib::{SttProfile, SttState, SttStatus};
 
@@ -23,6 +23,7 @@ pub fn emit_status(node: &SharedNode, status: &SttStatus) -> Result<()> {
             Default::default(),
             array,
         )
+        .map_err(eyre::Report::from)
 }
 
 pub fn startup_profile() -> SttProfile {

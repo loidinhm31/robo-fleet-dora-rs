@@ -1,5 +1,5 @@
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray, Float32Array},
+    arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
     DoraNode, Event, Parameter,
 };
@@ -174,10 +174,10 @@ fn unsubscribe_from_rover(subs: RoverSubscriptions) {
 async fn handle_fleet_subscription_command(
     active_rovers: &mut HashMap<String, RoverSubscriptions>,
     session: &Arc<zenoh::Session>,
-    data: dora_node_api::ArrowData,
+    data: dora_node_api::DoraArray,
     latest_voice_config: Option<&[u8]>,
 ) -> Result<()> {
-    if let Some(binary_array) = data.0.as_any().downcast_ref::<BinaryArray>() {
+    if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
         if binary_array.len() > 0 {
             let bytes = binary_array.value(0);
             let cmd: FleetSubscriptionCommand = serde_json::from_slice(bytes)?;
@@ -311,7 +311,7 @@ async fn main() -> Result<()> {
     let (mut node, mut events) = DoraNode::init_from_env()?;
 
     // Initialize Zenoh session
-    let config_path = std::env::var("ZENOH_CONFIG")
+    let config_path = std::env::var("BRIDGE_ZENOH_CONFIG")
         .unwrap_or_else(|_| "orchestra/zenoh_bridge/zenoh_config.json5".to_string());
 
     // Log current working directory for debugging
@@ -439,7 +439,7 @@ async fn main() -> Result<()> {
 
                             // Fleet selection (which rover to send commands to)
                             "fleet_select_command" => {
-                                if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                                if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
                                     if binary_array.len() > 0 {
                                         let bytes = binary_array.value(0);
                                         if let Ok(cmd) = serde_json::from_slice::<FleetSelectCommand>(bytes) {
@@ -456,7 +456,7 @@ async fn main() -> Result<()> {
 
                             // Sparse, explicitly targeted media changes. Never use selected_entity.
                             "targeted_media_control" => {
-                                if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                                if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
                                     if let Some(bytes) = (binary_array.len() > 0).then(|| binary_array.value(0)) {
                                         if let Err(error) = publish_targeted_media_control(&session, &active_rovers, bytes).await {
                                             tracing::warn!(%error, "rejected targeted media control");
@@ -467,7 +467,7 @@ async fn main() -> Result<()> {
 
                             // Audio stream (web UI walkie-talkie mode)
                             "audio_stream_web" => {
-                                if let Some(float32_array) = data.as_any().downcast_ref::<Float32Array>() {
+                                if let Some(float32_array) = data.as_array().as_any().downcast_ref::<Float32Array>() {
                                     if float32_array.len() > 0 {
                                         // Route to currently selected rover
                                         if let Some(ref entity_id) = selected_entity {
@@ -496,8 +496,8 @@ async fn main() -> Result<()> {
                             }
 
                             // Other commands (BinaryArray - JSON serialized)
-                            _ if data.as_any().is::<BinaryArray>() => {
-                                if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                            _ if data.as_array().as_any().is::<BinaryArray>() => {
+                                if let Some(binary_array) = data.as_array().as_any().downcast_ref::<BinaryArray>() {
                                     if binary_array.len() > 0 {
                                         let bytes = binary_array.value(0);
                                         let input_id = id.as_str();
@@ -1024,9 +1024,6 @@ fn web_command_topic(input_id: &str, entity_id: &str) -> Option<String> {
     match input_id {
         "rover_command_web" => Some(format!("rover/{entity_id}/cmd/movement")),
         "arm_command_web" => Some(format!("rover/{entity_id}/cmd/arm")),
-        "camera_command_web" => Some(format!("rover/{entity_id}/cmd/camera")),
-        "audio_command_web" => Some(format!("rover/{entity_id}/cmd/audio")),
-        "stream_command_web" => Some(format!("rover/{entity_id}/cmd/stream/v1")),
         "tracking_command_web" => Some(format!("rover/{entity_id}/cmd/tracking")),
         "tts_command_web" => Some(format!("rover/{entity_id}/cmd/tts")),
         _ => None,
@@ -1340,11 +1337,8 @@ mod routing_tests {
         assert!(!is_parser_input("rover_command_web"));
         assert!(!is_parser_input("arm_command_web"));
         assert!(!is_parser_input("tracking_command_web"));
-        assert!(!is_parser_input("camera_command_web"));
         assert!(!is_parser_input("tts_command_web"));
         assert!(!is_parser_input("tts_config_command"));
-        assert!(!is_parser_input("audio_command_web"));
-        assert!(!is_parser_input("stream_command_web"));
         assert!(!is_parser_input("audio_stream_web"));
         assert!(!is_parser_input("fleet_subscription_command"));
         assert!(!is_parser_input("fleet_select_command"));

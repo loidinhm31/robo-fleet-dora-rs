@@ -66,7 +66,7 @@ if $PYTHON -c "import dora" 2>/dev/null; then
     echo "✓ dora-rs Python bindings installed"
 else
     echo -e "${YELLOW}Note: dora-rs not installed (optional for standalone testing)${NC}"
-    echo "Install with: $PIP install dora-rs"
+    echo "Install with: $PIP install \"dora-rs>=1.2,<2\""
 fi
 
 # Set environment variable

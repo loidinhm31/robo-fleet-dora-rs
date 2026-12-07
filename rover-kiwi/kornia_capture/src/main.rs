@@ -5,7 +5,7 @@ mod vision_worker;
 
 use dora_node_api::{
     self,
-    arrow::array::{Array as ArrowArray, BinaryArray},
+    arrow_v59::array::{Array as ArrowArray, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event, Parameter,
 };
@@ -18,7 +18,7 @@ use reid_extractor::ReIdConfig;
 use robo_rover_lib::{
     init_tracing,
     types::{TrackingCommand, TrackingState, TrackingTelemetry},
-    CameraAction, CameraControl, MetricWindow, StreamCommand, StreamControl,
+    CameraAction, CameraControl, MetricWindow, StreamCommand, StreamControl, TargetedMediaControl,
 };
 use std::{
     env,
@@ -38,6 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let source_type = env::var("SOURCE_TYPE").map_err(|e| format!("SOURCE_TYPE: {e}"))?;
     let source_uri = env::var("SOURCE_URI").map_err(|e| format!("SOURCE_URI: {e}"))?;
+    let local_entity_id = env::var("ENTITY_ID")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     // Build camera based on source type
     let mut camera_opt: Option<CameraCapture> = Some(match source_type.as_str() {
@@ -302,7 +306,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "web"
                     };
 
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<CameraControl>(binary_array.value(0)) {
                                 Ok(ctrl) => {
@@ -310,22 +316,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "Camera control from {source}: {:?}",
                                         ctrl.command
                                     );
-                                    match ctrl.command {
-                                        CameraAction::Start => {
-                                            if camera_opt.is_none() {
-                                                let cam = build_camera(&source_type, &source_uri)?;
-                                                cam.start()?;
-                                                camera_opt = Some(cam);
-                                                tracing::info!("Camera restarted");
-                                            }
-                                        }
-                                        CameraAction::Stop => {
-                                            if let Some(cam) = camera_opt.take() {
-                                                cam.close()?;
-                                                tracing::info!("Camera stopped");
-                                            }
-                                        }
-                                    }
+                                    apply_camera_action(
+                                        ctrl.command,
+                                        &mut camera_opt,
+                                        &source_type,
+                                        &source_uri,
+                                    )?;
                                 }
                                 Err(e) => tracing::error!("Failed to parse CameraControl: {e}"),
                             }
@@ -333,7 +329,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "tracking_command" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<TrackingCommand>(binary_array.value(0)) {
                                 Ok(cmd) => {
@@ -370,7 +368,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "stream_control" => {
-                    if let Some(binary_array) = data.as_any().downcast_ref::<BinaryArray>() {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
                         if binary_array.len() > 0 {
                             match serde_json::from_slice::<StreamControl>(binary_array.value(0)) {
                                 Ok(ctrl) => {
@@ -382,6 +382,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 }
                                 Err(e) => tracing::error!("Failed to parse StreamControl: {e}"),
+                            }
+                        }
+                    }
+                }
+                "targeted_media_control" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            match parse_targeted_media_control(
+                                binary_array.value(0),
+                                local_entity_id.as_deref(),
+                            ) {
+                                Ok(Some(control)) => {
+                                    if let Some(camera_action) =
+                                        apply_targeted_media_control_to_video(
+                                            &control,
+                                            &mut view_output,
+                                        )
+                                    {
+                                        tracing::info!(
+                                            entity_id = %control.entity_id,
+                                            ?camera_action,
+                                            "Targeted media control camera action"
+                                        );
+                                        apply_camera_action(
+                                            camera_action,
+                                            &mut camera_opt,
+                                            &source_type,
+                                            &source_uri,
+                                        )?;
+                                    }
+                                    if control.jpeg_enabled.is_some() {
+                                        tracing::info!(
+                                            entity_id = %control.entity_id,
+                                            view_enabled = view_output.is_enabled(),
+                                            "Targeted media control view gate updated"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => tracing::warn!("{err}"),
                             }
                         }
                     }
@@ -403,6 +445,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shutdown_worker(&mut vision_worker);
 
     Ok(())
+}
+
+fn apply_camera_action(
+    action: CameraAction,
+    camera_opt: &mut Option<CameraCapture>,
+    source_type: &str,
+    source_uri: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        CameraAction::Start => {
+            if camera_opt.is_none() {
+                let cam = build_camera(source_type, source_uri)?;
+                cam.start()?;
+                *camera_opt = Some(cam);
+                tracing::info!("Camera restarted");
+            }
+        }
+        CameraAction::Stop => {
+            if let Some(cam) = camera_opt.take() {
+                cam.close()?;
+                tracing::info!("Camera stopped");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_targeted_media_control(
+    bytes: &[u8],
+    local_entity_id: Option<&str>,
+) -> Result<Option<TargetedMediaControl>, String> {
+    let control: TargetedMediaControl = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Failed to parse TargetedMediaControl: {e}"))?;
+    control
+        .validate()
+        .map_err(|e| format!("Invalid TargetedMediaControl: {e}"))?;
+    if let Some(expected_entity) = local_entity_id.filter(|id| !id.trim().is_empty()) {
+        if control.entity_id != expected_entity {
+            tracing::debug!(
+                target_entity = %control.entity_id,
+                local_entity = %expected_entity,
+                "Ignoring targeted media control for another entity"
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(control))
+}
+
+fn apply_targeted_media_control_to_video(
+    control: &TargetedMediaControl,
+    view_output: &mut ViewOutputGate,
+) -> Option<CameraAction> {
+    if let Some(jpeg_enabled) = control.jpeg_enabled {
+        let stream_ctrl = StreamControl {
+            command: if jpeg_enabled {
+                StreamCommand::Start
+            } else {
+                StreamCommand::Stop
+            },
+            video_enabled: jpeg_enabled,
+            audio_enabled: false,
+            quality: None,
+            target_fps: None,
+        };
+        view_output.apply(&stream_ctrl);
+    }
+    control.camera_enabled.map(|camera_enabled| {
+        if camera_enabled {
+            CameraAction::Start
+        } else {
+            CameraAction::Stop
+        }
+    })
 }
 
 fn build_camera(
@@ -959,10 +1075,13 @@ fn log_metric_snapshot(
 #[cfg(test)]
 mod tests {
     use super::{
+        apply_targeted_media_control_to_video, parse_targeted_media_control,
         resolve_path_from_bases, ViewFrameCadence, ViewOutputGate, VisionSubmissionGate,
         MAX_SERVO_FRAME_AGE,
     };
-    use robo_rover_lib::{StreamCommand, StreamControl, TrackingCommand};
+    use robo_rover_lib::{
+        CameraAction, StreamCommand, StreamControl, TargetedMediaControl, TrackingCommand,
+    };
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1230,5 +1349,100 @@ mod tests {
         }
 
         assert_eq!(emitted, 60);
+    }
+
+    #[test]
+    fn targeted_media_control_parses_and_applies_camera_and_jpeg_fields() {
+        let mut gate = ViewOutputGate::default();
+        let enable_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: Some(true),
+            jpeg_enabled: Some(true),
+            microphone_enabled: None,
+        })
+        .unwrap();
+
+        let control = parse_targeted_media_control(&enable_payload, Some("rover-kiwi"))
+            .unwrap()
+            .expect("matching entity should be accepted");
+        let action = apply_targeted_media_control_to_video(&control, &mut gate);
+        assert!(matches!(action, Some(CameraAction::Start)));
+        assert!(gate.is_enabled());
+
+        let disable_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: Some(false),
+            jpeg_enabled: Some(false),
+            microphone_enabled: Some(true),
+        })
+        .unwrap();
+
+        let control = parse_targeted_media_control(&disable_payload, Some("rover-kiwi"))
+            .unwrap()
+            .expect("matching entity should be accepted");
+        let action = apply_targeted_media_control_to_video(&control, &mut gate);
+        assert!(matches!(action, Some(CameraAction::Stop)));
+        assert!(!gate.is_enabled());
+    }
+
+    #[test]
+    fn targeted_media_control_leaves_unspecified_video_fields_unchanged() {
+        let mut gate = ViewOutputGate::default();
+        gate.apply(&stream_control(StreamCommand::Start, true));
+
+        let mic_only_payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: None,
+            jpeg_enabled: None,
+            microphone_enabled: Some(false),
+        })
+        .unwrap();
+
+        let control = parse_targeted_media_control(&mic_only_payload, Some("rover-kiwi"))
+            .unwrap()
+            .unwrap();
+        let action = apply_targeted_media_control_to_video(&control, &mut gate);
+        assert!(action.is_none());
+        assert!(gate.is_enabled());
+    }
+
+    #[test]
+    fn targeted_media_control_filters_by_entity_id_when_configured() {
+        let payload = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-b".into(),
+            camera_enabled: Some(true),
+            jpeg_enabled: Some(true),
+            microphone_enabled: None,
+        })
+        .unwrap();
+
+        assert!(parse_targeted_media_control(&payload, Some("rover-kiwi"))
+            .unwrap()
+            .is_none());
+        assert!(parse_targeted_media_control(&payload, Some(""))
+            .unwrap()
+            .is_some());
+        assert!(parse_targeted_media_control(&payload, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn targeted_media_control_rejects_empty_or_invalid_payloads() {
+        let empty_change = serde_json::to_vec(&TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-kiwi".into(),
+            camera_enabled: None,
+            jpeg_enabled: None,
+            microphone_enabled: None,
+        })
+        .unwrap();
+
+        assert!(parse_targeted_media_control(&empty_change, Some("rover-kiwi")).is_err());
+        assert!(parse_targeted_media_control(b"{not-json", Some("rover-kiwi")).is_err());
     }
 }

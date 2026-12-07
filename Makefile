@@ -49,7 +49,7 @@ help:
 	@echo "  make logs-mongodb    - View MongoDB logs (follow mode)"
 	@echo "  make logs-orchestra  - View orchestra logs (follow mode)"
 	@echo "  make logs-rover      - View rover logs (follow mode)"
-	@echo "  make status          - Check Dora node status in containers"
+	@echo "  make status          - Show orchestra/rover container status (docker ps -a)"
 	@echo "  make validate-edge-voice-x86 - Run the native x86 edge-voice benchmark"
 	@echo ""
 	@echo "Shell Access:"
@@ -67,7 +67,7 @@ help:
 	@echo ""
 	@echo "Environment Variables:"
 	@echo "  MONGODB_URI          - MongoDB connection string (default: mongodb://127.0.0.1:27017)"
-	@echo "  MONGODB_DATABASE     - MongoDB database name (default: gleanOak)"
+	@echo "  MONGODB_DATABASE     - MongoDB database name (default: gleanHub)"
 	@echo "  MONGODB_PORT         - Loopback host port for the local MongoDB container (default: 27017)"
 	@echo "  JWT_SECRET           - JWT signing secret (auto-generated if unset, warn-only)"
 	@echo "  ALLOW_DEFAULT_CREDENTIALS - Bootstrap mode: allow default admin/password (default: false)"
@@ -132,7 +132,7 @@ up-orchestra: validate-recording-path
 	$(COMPOSE) --profile orchestra up -d
 	@echo ""
 	@echo "Orchestra started! Access web UI at: http://localhost:3030"
-	@echo "Auth: MongoDB at $${MONGODB_URI:-mongodb://127.0.0.1:27017} (db: $${MONGODB_DATABASE:-gleanOak})"
+	@echo "Auth: MongoDB at $${MONGODB_URI:-mongodb://127.0.0.1:27017} (db: $${MONGODB_DATABASE:-gleanHub})"
 	@echo ""
 	@echo "View logs with: make logs-orchestra"
 
@@ -202,14 +202,14 @@ shell-rover:
 # =============================================================================
 status:
 	@echo "╔════════════════════════════════════════════════════════════════════════╗"
-	@echo "║                     Dora Node Status                                   ║"
+	@echo "║                     Container Status                                   ║"
 	@echo "╚════════════════════════════════════════════════════════════════════════╝"
 	@echo ""
-	@echo "Orchestra Nodes:"
-	@docker exec robo-orchestra dora list 2>/dev/null || echo "  Orchestra container not running"
+	@echo "Orchestra Container:"
+	@docker ps -a --filter name=robo-orchestra --format '{{.Names}}\t{{.Status}}'
 	@echo ""
-	@echo "Rover-Kiwi Nodes:"
-	@docker exec robo-rover-kiwi dora list 2>/dev/null || echo "  Rover container not running"
+	@echo "Rover-Kiwi Container:"
+	@docker ps -a --filter name=robo-rover-kiwi --format '{{.Names}}\t{{.Status}}'
 	@echo ""
 
 # =============================================================================

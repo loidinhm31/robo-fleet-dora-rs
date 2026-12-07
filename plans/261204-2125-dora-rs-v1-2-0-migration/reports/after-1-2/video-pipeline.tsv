@@ -1,0 +1,13 @@
+local_time	metric	count	drops	errors	p50_us	p95_us	p99_us	max_us	notes
+01:40:53	capture	150	2	0	2	3	6	7	~30 fps camera capture; tracking disabled
+01:40:58	capture	151	1	0	2	3	4	4	~30 fps camera capture; tracking disabled
+01:41:03	capture	150	2	0	2	3	4	4	~30 fps camera capture; tracking disabled
+01:40:53	capture_interval	150	0	0	32902	33787	65925	66881	~33 ms p50 interval; p99 includes delayed frame
+01:40:58	capture_interval	151	0	0	32991	33716	33847	65720	~33 ms p50 interval; p99 includes delayed frame
+01:41:03	capture_interval	150	0	0	32912	33830	66103	66443	~33 ms p50 interval; p99 includes delayed frame
+01:40:53	vision_worker_result	0	0	0	0	0	0	0	tracking command unavailable; model inference not exercised
+01:40:58	vision_worker_result	0	0	0	0	0	0	0	tracking command unavailable; model inference not exercised
+01:41:03	vision_worker_result	0	0	0	0	0	0	0	tracking command unavailable; model inference not exercised
+01:40:53	view_branch_emit	0	150	0	0	0	0	0	operator stream inactive; no web client subscribed
+01:40:58	view_branch_emit	0	151	0	0	0	0	0	operator stream inactive; no web client subscribed
+01:41:03	view_branch_emit	0	150	0	0	0	0	0	operator stream inactive; no web client subscribed

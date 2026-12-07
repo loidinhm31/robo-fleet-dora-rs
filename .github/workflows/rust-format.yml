@@ -14,6 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned Rust formatter
-        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
       - name: Check workspace formatting
-        run: cargo +1.88.0 fmt --all -- --check
+        run: cargo +1.100.1 fmt --all -- --check

@@ -45,7 +45,7 @@ orchestra/pybullet_sim/
 
 ### Prerequisites
 
-- Python 3.8 or higher
+- Python 3.11 or higher
 - pip package manager
 - LeKiwi URDF file (`model/LeKiwi.urdf`)
 
@@ -60,7 +60,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 # Optional: Install dora-rs for full integration
-pip install dora-rs
+pip install "dora-rs>=1.2,<2"
 ```
 
 ### Dependencies
@@ -386,7 +386,7 @@ export REAL_TIME="true"
 
 **Solution**: Either install dora-rs or run in standalone mode:
 ```bash
-pip install dora-rs
+pip install "dora-rs>=1.2,<2"
 # OR run standalone tests which don't require dora
 python3 test_standalone.py
 ```

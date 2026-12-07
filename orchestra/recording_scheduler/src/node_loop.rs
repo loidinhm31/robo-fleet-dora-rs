@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use dora_node_api::{
-    arrow::array::{Array, BinaryArray},
+    arrow_v59::array::{Array, BinaryArray},
     dora_core::config::DataId,
     DoraNode, Event, MetadataParameters,
 };
@@ -166,7 +166,9 @@ fn run_ready_session(
         if let Some(Event::Input { id, data, .. }) = event {
             match id.as_str() {
                 "recording_schedule_command" => {
-                    if let Some(value) = decode::<AuthenticatedRecordingScheduleCommand>(&*data) {
+                    if let Some(value) =
+                        decode::<AuthenticatedRecordingScheduleCommand>(data.as_array().as_ref())
+                    {
                         let response = tokio.block_on(service.execute(value));
                         tracing::info!(
                             event = "recording_scheduler_command",
@@ -194,7 +196,8 @@ fn run_ready_session(
                     }
                 }
                 "recording_schedule_query" => {
-                    if let Some(query) = decode::<RecordingScheduleQuery>(&*data) {
+                    if let Some(query) = decode::<RecordingScheduleQuery>(data.as_array().as_ref())
+                    {
                         if let Err(error) = query.validate() {
                             tracing::warn!(%error, "rejected recording schedule query");
                             continue;
@@ -217,15 +220,19 @@ fn run_ready_session(
                         )?;
                         // The snapshot owns definitions; occurrence updates carry scheduler-owned
                         // next-run and lifecycle state without letting the browser infer recurrence.
-                        for occurrence in scheduler.occurrences.values().filter(|value| {
-                            value.entity_id == query.entity_id
-                        }) {
+                        for occurrence in scheduler
+                            .occurrences
+                            .values()
+                            .filter(|value| value.entity_id == query.entity_id)
+                        {
                             send(&mut node, &occurrence_status, occurrence)?;
                         }
                     }
                 }
                 "recording_scheduler_recorder_feedback" => {
-                    if let Some(value) = decode::<RecordingCoordinatorFeedback>(&*data) {
+                    if let Some(value) =
+                        decode::<RecordingCoordinatorFeedback>(data.as_array().as_ref())
+                    {
                         tracing::info!(
                             event = "recording_scheduler_feedback",
                             accepted = value.accepted,
@@ -242,14 +249,18 @@ fn run_ready_session(
                             if value.manual_suppression {
                                 send(&mut node, &manual_suppression_ack, &value)?;
                             }
-                            if let Some(occurrence) = scheduler.occurrences.get(&value.occurrence_id) {
+                            if let Some(occurrence) =
+                                scheduler.occurrences.get(&value.occurrence_id)
+                            {
                                 send(&mut node, &occurrence_status, occurrence)?;
                             }
                             if value.manual_suppression && value.group_id.is_some() {
                                 let group_id = value.group_id.as_deref();
-                                for occurrence in scheduler.occurrences.values().filter(|occurrence| {
-                                    occurrence.group_id.as_deref() == group_id
-                                }) {
+                                for occurrence in scheduler
+                                    .occurrences
+                                    .values()
+                                    .filter(|occurrence| occurrence.group_id.as_deref() == group_id)
+                                {
                                     send(&mut node, &occurrence_status, occurrence)?;
                                 }
                             }
@@ -296,7 +307,9 @@ fn run_ready_session(
                     }
                 }
                 "recording_reconciliation_snapshot" => {
-                    if let Some(value) = decode::<RecordingReconciliationSnapshot>(&*data) {
+                    if let Some(value) =
+                        decode::<RecordingReconciliationSnapshot>(data.as_array().as_ref())
+                    {
                         if !reconciliation.accepts(&value.request_id) {
                             continue;
                         }
@@ -376,8 +389,22 @@ fn run_ready_session(
             send(&mut node, &reconcile, &request)?;
             next_snapshot_ms = now_ms + reconcile_interval_ms;
         }
-        emit_due(tokio, &repository, node, &intent, &occurrence_status, &mut scheduler)?;
-        emit_stops(tokio, &repository, node, &intent, &occurrence_status, &mut scheduler)?;
+        emit_due(
+            tokio,
+            &repository,
+            node,
+            &intent,
+            &occurrence_status,
+            &mut scheduler,
+        )?;
+        emit_stops(
+            tokio,
+            &repository,
+            node,
+            &intent,
+            &occurrence_status,
+            &mut scheduler,
+        )?;
     }
     log_metrics(&scheduler, "shutdown");
     Ok(())

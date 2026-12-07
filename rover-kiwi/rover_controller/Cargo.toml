@@ -6,7 +6,6 @@ description = "Rover controller node for input and command processing"
 
 [dependencies]
 dora-node-api = { workspace = true }
-dora-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
