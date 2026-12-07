@@ -58,11 +58,6 @@ nodes:
       rover_command_web: web-bridge/rover_command
       arm_command_web: web-bridge/arm_command
       tracking_command_web: web-bridge/tracking_command
-      camera_command_web: web-bridge/camera_command
-      audio_command_web:
-        source: web-bridge/audio_command
-        queue_size: 8
-      stream_command_web: web-bridge/stream_command
       # Target-aware aggregate demand from browser viewers and future recorder sessions.
       targeted_media_control: web-bridge/targeted_media_control
       audio_stream_web:
@@ -318,9 +313,6 @@ nodes:
       - rover_command
       - arm_command
       - tracking_command
-      - camera_command
-      - audio_command
-      - stream_command
       - targeted_media_control
       - tts_command
       - tts_config_command
@@ -359,7 +351,7 @@ nodes:
       ALLOW_DEFAULT_CREDENTIALS: "${ALLOW_DEFAULT_CREDENTIALS:-true}"
 
       # CORS
-      ALLOWED_ORIGINS: "http://localhost:1420,http://localhost:3000,http://localhost:3001"
+      ALLOWED_ORIGINS: "http://localhost:25010,http://localhost:3000,http://localhost:3001"
 
       # Rate Limiting
       RATE_LIMIT_AUTH_PER_MINUTE: "5"

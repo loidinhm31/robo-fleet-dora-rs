@@ -7,8 +7,8 @@ nodes:
       tick:
         source: dora/timer/millis/50  # 20 Hz
         queue_size: 1
-      audio_control:
-        source: web-bridge/audio_command
+      targeted_media_control:
+        source: web-bridge/targeted_media_control
         queue_size: 8
       playback_state:
         source: audio-playback/playback_state
@@ -16,6 +16,7 @@ nodes:
     outputs:
       - audio  # Float32 audio data
     env:
+      ENTITY_ID: "rover-kiwi"
       SAMPLE_RATE: "16000"
       CHANNELS: "1"  # preserve downstream mono contract; multichannel mics are downmixed in audio_capture
       CHUNK_SIZE: "800"
@@ -100,8 +101,7 @@ nodes:
     path: ../target/release/kornia_capture
     inputs:
       tick: dora/timer/millis/33  # ~30 FPS
-      camera_control: web-bridge/camera_command
-      stream_control: web-bridge/stream_command
+      targeted_media_control: web-bridge/targeted_media_control
       tracking_command: web-bridge/tracking_command
     outputs:
       - frame                  # 15 FPS raw RGB8 view branch for local JPEG encoding
@@ -109,6 +109,7 @@ nodes:
       - tracked_detections     # DetectionFrame with tracking IDs
       - tracking_telemetry     # TrackingTelemetry
     env:
+      ENTITY_ID: "rover-kiwi"
       SOURCE_TYPE: "webcam"
       SOURCE_URI: "${ROVER_CAMERA_URI:-/dev/video0}"
       IMAGE_COLS: "640"
@@ -233,9 +234,7 @@ nodes:
     outputs:
       - rover_command
       - arm_command
-      - camera_command
-      - audio_command
-      - stream_command
+      - targeted_media_control
       - tracking_command
       - tts_command
       - tts_config_command

@@ -1024,9 +1024,6 @@ fn web_command_topic(input_id: &str, entity_id: &str) -> Option<String> {
     match input_id {
         "rover_command_web" => Some(format!("rover/{entity_id}/cmd/movement")),
         "arm_command_web" => Some(format!("rover/{entity_id}/cmd/arm")),
-        "camera_command_web" => Some(format!("rover/{entity_id}/cmd/camera")),
-        "audio_command_web" => Some(format!("rover/{entity_id}/cmd/audio")),
-        "stream_command_web" => Some(format!("rover/{entity_id}/cmd/stream/v1")),
         "tracking_command_web" => Some(format!("rover/{entity_id}/cmd/tracking")),
         "tts_command_web" => Some(format!("rover/{entity_id}/cmd/tts")),
         _ => None,
@@ -1340,11 +1337,8 @@ mod routing_tests {
         assert!(!is_parser_input("rover_command_web"));
         assert!(!is_parser_input("arm_command_web"));
         assert!(!is_parser_input("tracking_command_web"));
-        assert!(!is_parser_input("camera_command_web"));
         assert!(!is_parser_input("tts_command_web"));
         assert!(!is_parser_input("tts_config_command"));
-        assert!(!is_parser_input("audio_command_web"));
-        assert!(!is_parser_input("stream_command_web"));
         assert!(!is_parser_input("audio_stream_web"));
         assert!(!is_parser_input("fleet_subscription_command"));
         assert!(!is_parser_input("fleet_select_command"));
