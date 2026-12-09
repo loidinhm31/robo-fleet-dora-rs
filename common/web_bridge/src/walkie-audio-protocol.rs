@@ -108,9 +108,11 @@ fn validate_metadata(
 
 fn decode_f32le(payload: &[u8]) -> Result<Vec<f32>, String> {
     payload
-        .chunks_exact(4)
-        .map(|chunk| {
-            let sample = f32::from_le_bytes(chunk.try_into().expect("four-byte chunk"));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| {
+            let sample = f32::from_le_bytes(chunk);
             sample
                 .is_finite()
                 .then_some(sample)

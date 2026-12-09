@@ -60,55 +60,6 @@ pub struct RecordingState {
     request_ttl: Duration,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pending_request_ids_are_unique_and_bounded_by_admission() {
-        let state = RecordingState::from_env();
-        state
-            .admit("request-a", "socket-a", RequestKind::ClipList)
-            .unwrap();
-        assert!(state
-            .admit("request-a", "socket-b", RequestKind::PlaybackTicket)
-            .is_err());
-        let pending = state.take("request-a").unwrap();
-        assert_eq!(pending.socket_id, "socket-a");
-        assert_eq!(pending.kind, RequestKind::ClipList);
-    }
-
-    #[test]
-    fn scheduled_command_retains_generation_guard_until_dispatch() {
-        let state = RecordingState::from_env();
-        let command = RecordingSessionCommand {
-            protocol_version: 1,
-            request_id: "start-request".into(),
-            action: robo_rover_lib::RecordingSessionAction::Start {
-                entity_id: "rover-a".into(),
-                relative_directory: "scheduled/a".into(),
-            },
-        };
-        state
-            .enqueue_scheduled_command(
-                command.clone(),
-                ScheduledCommandGuard {
-                    group_id: "group-a".into(),
-                    generation: 7,
-                    consumer_id: "scheduled:group-a:7".into(),
-                    planned_end_ms: 100,
-                },
-            )
-            .unwrap();
-        let queued = state.next_command().unwrap();
-        assert_eq!(queued.command, command);
-        let guard = queued.scheduled_guard.unwrap();
-        assert_eq!(guard.generation, 7);
-        assert!(!guard.is_expired_at(99));
-        assert!(guard.is_expired_at(100));
-    }
-}
-
 impl RecordingState {
     pub fn from_env() -> Self {
         let capacity = std::env::var("RECORDING_CONTROL_QUEUE_CAPACITY")
@@ -322,5 +273,54 @@ impl RecordingState {
             .lock()
             .map(|statuses| statuses.values().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_request_ids_are_unique_and_bounded_by_admission() {
+        let state = RecordingState::from_env();
+        state
+            .admit("request-a", "socket-a", RequestKind::ClipList)
+            .unwrap();
+        assert!(state
+            .admit("request-a", "socket-b", RequestKind::PlaybackTicket)
+            .is_err());
+        let pending = state.take("request-a").unwrap();
+        assert_eq!(pending.socket_id, "socket-a");
+        assert_eq!(pending.kind, RequestKind::ClipList);
+    }
+
+    #[test]
+    fn scheduled_command_retains_generation_guard_until_dispatch() {
+        let state = RecordingState::from_env();
+        let command = RecordingSessionCommand {
+            protocol_version: 1,
+            request_id: "start-request".into(),
+            action: robo_rover_lib::RecordingSessionAction::Start {
+                entity_id: "rover-a".into(),
+                relative_directory: "scheduled/a".into(),
+            },
+        };
+        state
+            .enqueue_scheduled_command(
+                command.clone(),
+                ScheduledCommandGuard {
+                    group_id: "group-a".into(),
+                    generation: 7,
+                    consumer_id: "scheduled:group-a:7".into(),
+                    planned_end_ms: 100,
+                },
+            )
+            .unwrap();
+        let queued = state.next_command().unwrap();
+        assert_eq!(queued.command, command);
+        let guard = queued.scheduled_guard.unwrap();
+        assert_eq!(guard.generation, 7);
+        assert!(!guard.is_expired_at(99));
+        assert!(guard.is_expired_at(100));
     }
 }

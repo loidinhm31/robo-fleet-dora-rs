@@ -28,7 +28,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
-use uuid;
 
 const QUEUE_DRAIN_BATCH_LIMIT: usize = 32;
 
@@ -1686,7 +1685,6 @@ fn setup_socketio(
                         ),
                     );
                     tracing::warn!(action = "recording_clip_list", request_id = %request_id, outcome = "rejected", reason = "queue_full", "recording catalog request rejected");
-                    return;
                 }
             },
         );
@@ -1820,7 +1818,7 @@ fn setup_socketio(
             if let Ok(web_cmd) = serde_json::from_value::<WebArmCommand>(data) {
                 // Validate joint positions if present
                 if let Some(ref positions) = web_cmd.joint_positions {
-                    let joint_values = vec![
+                    let joint_values = [
                         positions.shoulder_pan, positions.shoulder_lift, positions.elbow_flex,
                         positions.wrist_flex, positions.wrist_roll, positions.gripper
                     ];
@@ -4590,8 +4588,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn convert_web_command_to_arm_command(web_cmd: &WebArmCommand) -> Option<ArmCommand> {
     match web_cmd.command_type.as_str() {
         "joint_position" => {
-            if let Some(ref positions) = web_cmd.joint_positions {
-                Some(ArmCommand::JointPosition {
+            web_cmd
+                .joint_positions
+                .as_ref()
+                .map(|positions| ArmCommand::JointPosition {
                     joint_angles: vec![
                         positions.shoulder_pan,
                         positions.shoulder_lift,
@@ -4602,9 +4602,6 @@ fn convert_web_command_to_arm_command(web_cmd: &WebArmCommand) -> Option<ArmComm
                     ],
                     max_velocity: None,
                 })
-            } else {
-                None
-            }
         }
         "home" => Some(ArmCommand::Home),
         "stop" => Some(ArmCommand::Stop),
@@ -4683,17 +4680,525 @@ fn convert_web_command_to_tracking_command(
                     tracking_id,
                     timestamp,
                 })
-            } else if let Some(detection_index) = web_cmd.detection_index {
-                Some(TrackingCommand::SelectTarget {
-                    detection_index,
-                    timestamp,
-                })
             } else {
-                None
+                web_cmd
+                    .detection_index
+                    .map(|detection_index| TrackingCommand::SelectTarget {
+                        detection_index,
+                        timestamp,
+                    })
             }
         }
         "clear_target" => Some(TrackingCommand::ClearTarget { timestamp }),
         _ => None,
+    }
+}
+
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn current_tts_config_state(shared_state: &SharedState) -> TtsConfigState {
+    shared_state
+        .voice_runtime
+        .lock()
+        .map(|runtime| runtime.config_state(current_timestamp_ms()))
+        .unwrap_or_else(|_| TtsConfigState {
+            desired_revision: 0,
+            desired_config: TtsRuntimeConfig::default(),
+            applied_rovers: 0,
+            active_rovers: 0,
+            rovers: Vec::new(),
+            timestamp: current_timestamp_ms(),
+        })
+}
+
+fn current_voice_statuses(shared_state: &SharedState) -> Vec<VoiceStatus> {
+    shared_state
+        .voice_runtime
+        .lock()
+        .map(|runtime| runtime.active_voice_statuses(current_timestamp_ms()))
+        .unwrap_or_default()
+}
+
+fn emit_tts_config_state(socket: &SocketRef, state: &TtsConfigState) {
+    if let Err(error) = state.validate() {
+        tracing::warn!(%error, "refusing to emit invalid tts_config_state");
+        return;
+    }
+    match serde_json::to_value(state) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("tts_config_state", payload) {
+                tracing::warn!(%error, "failed to emit tts_config_state");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize tts_config_state");
+        }
+    }
+}
+
+fn emit_voice_status(socket: &SocketRef, status: &VoiceStatus) {
+    if let Err(error) = status.validate() {
+        tracing::warn!(%error, "refusing to emit invalid voice_status");
+        return;
+    }
+    match serde_json::to_value(status) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("voice_status", payload) {
+                tracing::warn!(%error, "failed to emit voice_status");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize voice_status");
+        }
+    }
+}
+
+fn broadcast_tts_config_state(
+    io: &SocketIo,
+    session_registry: &SessionRegistry,
+    state: &TtsConfigState,
+) {
+    if let Err(error) = state.validate() {
+        tracing::warn!(%error, "refusing to broadcast invalid tts_config_state");
+        return;
+    }
+    if let Some(namespace) = io.of("/") {
+        emit_authenticated(
+            namespace,
+            session_registry,
+            "tts_config_state",
+            serde_json::to_value(state).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn selected_target_entity(shared_state: &SharedState) -> String {
+    shared_state
+        .fleet_status
+        .lock()
+        .map(|status| status.selected_entity.clone())
+        .unwrap_or_else(|_| "rover-kiwi".to_string())
+}
+
+fn is_target_active(shared_state: &SharedState, entity_id: &str) -> bool {
+    shared_state
+        .active_rovers_status
+        .lock()
+        .map(|status| status.active_rovers.contains(&entity_id.to_string()))
+        .unwrap_or(false)
+}
+
+fn recording_consumer_id(recording_id: &str) -> String {
+    format!("recording:{recording_id}")
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+fn enqueue_recording_demand(
+    shared_state: &SharedState,
+    entity_id: &str,
+    consumer_id: &str,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    let resources = [
+        MediaResource::Camera,
+        MediaResource::Jpeg,
+        MediaResource::Microphone,
+    ];
+    let transitions = shared_state
+        .media_demand_registry
+        .lock()
+        .map_err(|_| "media demand unavailable")
+        .map(|mut registry| {
+            resources
+                .into_iter()
+                .filter_map(|resource| {
+                    if enabled {
+                        registry.acquire(entity_id, consumer_id, resource)
+                    } else {
+                        registry.release_consumer_resource(consumer_id, resource)
+                    }
+                })
+                .collect::<Vec<_>>()
+        })?;
+    enqueue_media_transitions(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        transitions,
+    );
+    Ok(())
+}
+
+fn rename_recording_demand(shared_state: &SharedState, request_id: &str, recording_id: &str) {
+    if let Ok(mut registry) = shared_state.media_demand_registry.lock() {
+        registry.rename_consumer(
+            &recording_consumer_id(request_id),
+            &recording_consumer_id(recording_id),
+        );
+    }
+}
+
+fn release_recording_demand(shared_state: &SharedState, recording_id: &str) {
+    let transitions = shared_state
+        .media_demand_registry
+        .lock()
+        .ok()
+        .map(|mut registry| registry.release_consumer(&recording_consumer_id(recording_id)))
+        .unwrap_or_default();
+    enqueue_media_transitions(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        transitions,
+    );
+}
+
+fn apply_scheduled_effects(shared_state: &SharedState, effects: Vec<CoordinatorEffect>) {
+    for effect in effects {
+        match effect {
+            CoordinatorEffect::StartScheduled {
+                group_id,
+                generation,
+                entity_id,
+                consumer_id,
+                planned_end_ms,
+                command,
+            } => {
+                let failure = if !is_target_active(shared_state, &entity_id) {
+                    Some("target rover is not active")
+                } else if enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true)
+                    .is_err()
+                {
+                    Some("scheduled media demand unavailable")
+                } else if shared_state
+                    .recording
+                    .enqueue_scheduled_command(
+                        command,
+                        ScheduledCommandGuard {
+                            group_id: group_id.clone(),
+                            generation,
+                            consumer_id: consumer_id.clone(),
+                            planned_end_ms,
+                        },
+                    )
+                    .is_err()
+                {
+                    // The scheduled consumer is generation-scoped, so this rollback
+                    // cannot release a browser/manual recording hold.
+                    let _ = enqueue_recording_demand(shared_state, &entity_id, &consumer_id, false);
+                    Some("recording command queue is full")
+                } else {
+                    shared_state
+                        .scheduled_coordinator
+                        .lock()
+                        .map(|mut coordinator| {
+                            coordinator.scheduled_start_enqueued(&group_id, generation)
+                        })
+                        .ok();
+                    None
+                };
+                if let Some(detail) = failure {
+                    let effects = shared_state
+                        .scheduled_coordinator
+                        .lock()
+                        .map(|mut coordinator| {
+                            coordinator
+                                .scheduled_start_enqueue_failed(&group_id, generation, detail)
+                        })
+                        .unwrap_or_default();
+                    apply_scheduled_effects(shared_state, effects);
+                }
+            }
+            CoordinatorEffect::AcquireMedia {
+                entity_id,
+                consumer_id,
+            } => {
+                if let Err(error) =
+                    enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true)
+                {
+                    tracing::warn!(%error, entity_id, "failed to acquire scheduled recording demand");
+                }
+            }
+            CoordinatorEffect::ReleaseMedia { consumer_id } => {
+                if let Err(error) = enqueue_recording_demand(shared_state, "", &consumer_id, false)
+                {
+                    tracing::warn!(%error, "failed to release scheduled recording demand");
+                }
+            }
+            CoordinatorEffect::RecorderCommand(command) => {
+                let durable_manual_stop = shared_state
+                    .scheduled_coordinator
+                    .lock()
+                    .map(|coordinator| coordinator.is_durable_manual_stop(&command))
+                    .unwrap_or(false);
+                if durable_manual_stop {
+                    // Scheduler suppression is already durable. Wait for the
+                    // bounded recorder queue to make room instead of dropping
+                    // the exact Stop and diverging from that durable state.
+                    while shared_state
+                        .recording
+                        .enqueue_command(command.clone())
+                        .is_err()
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else if shared_state
+                    .recording
+                    .enqueue_command(command.clone())
+                    .is_err()
+                {
+                    tracing::warn!("recording command queue unavailable for scheduled intent");
+                    let effects = shared_state
+                        .scheduled_coordinator
+                        .lock()
+                        .map(|mut coordinator| {
+                            coordinator.recorder_command_enqueue_failed(&command)
+                        })
+                        .unwrap_or_default();
+                    apply_scheduled_effects(shared_state, effects);
+                }
+            }
+            CoordinatorEffect::ManualRecorderCommand(command) => {
+                let RecordingSessionAction::Start { entity_id, .. } = &command.action else {
+                    continue;
+                };
+                let entity_id = entity_id.clone();
+                let consumer_id = recording_consumer_id(&command.request_id);
+                if enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true).is_err() {
+                    tracing::warn!(
+                        entity_id,
+                        "failed to acquire manual replacement media demand"
+                    );
+                    continue;
+                }
+                if shared_state.recording.enqueue_command(command).is_ok() {
+                    // The manual session begins only after terminal scheduled status
+                    // released the generation-scoped scheduled consumer.
+                } else {
+                    let _ = enqueue_recording_demand(shared_state, &entity_id, &consumer_id, false);
+                    tracing::warn!("recording command queue unavailable for manual replacement");
+                }
+            }
+            CoordinatorEffect::Feedback(feedback) => {
+                let _ = shared_state
+                    .schedule_feedback_spool
+                    .persist_blocking(feedback);
+            }
+            CoordinatorEffect::InvariantViolation { entity_id } => {
+                tracing::error!(
+                    entity_id,
+                    "recorder snapshot has multiple active sessions; refusing scheduled adoption"
+                );
+            }
+            CoordinatorEffect::ManualStartDeferred { entity_id } => {
+                tracing::info!(
+                    entity_id,
+                    "manual start deferred until scheduled recording finalizes"
+                );
+            }
+        }
+    }
+}
+
+fn rejected_recording_command(
+    request_id: &str,
+    reason_code: RecordingReasonCode,
+    detail: &str,
+) -> RecordingSessionCommandResult {
+    RecordingSessionCommandResult {
+        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        accepted: false,
+        recording_id: None,
+        reason_code: Some(reason_code),
+        detail: Some(detail.chars().take(256).collect()),
+    }
+}
+
+fn rejected_recording_clip_query(
+    request_id: &str,
+    reason_code: RecordingReasonCode,
+    detail: &str,
+) -> RecordingClipQueryResult {
+    RecordingClipQueryResult {
+        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        accepted: false,
+        clips: Vec::new(),
+        reason_code: Some(reason_code),
+        detail: Some(detail.chars().take(256).collect()),
+    }
+}
+
+fn rejected_recording_playback_ticket(
+    request_id: &str,
+    reason_code: RecordingReasonCode,
+    detail: &str,
+) -> Value {
+    serde_json::json!({
+        "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+        "request_id": request_id,
+        "accepted": false,
+        "reason_code": reason_code,
+        "detail": detail.chars().take(256).collect::<String>(),
+    })
+}
+
+fn rejected_recording_delete(
+    request_id: &str,
+    reason_code: RecordingReasonCode,
+    detail: &str,
+) -> RecordingDeleteResult {
+    RecordingDeleteResult {
+        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        accepted: false,
+        recording_id: None,
+        reason_code: Some(reason_code),
+        detail: Some(detail.chars().take(256).collect()),
+    }
+}
+
+fn emit_recording_timeout(
+    io: &SocketIo,
+    state: &SharedState,
+    request_id: &str,
+    pending: &PendingRequest,
+) {
+    let detail = "recording request timed out";
+    let (event, payload) = match pending.kind {
+        RequestKind::Command => (
+            "recording_session_command_result",
+            serde_json::to_value(rejected_recording_command(
+                request_id,
+                RecordingReasonCode::Timeout,
+                detail,
+            ))
+            .unwrap_or(Value::Null),
+        ),
+        RequestKind::ClipList => (
+            "recording_clip_list_result",
+            serde_json::to_value(rejected_recording_clip_query(
+                request_id,
+                RecordingReasonCode::Timeout,
+                detail,
+            ))
+            .unwrap_or(Value::Null),
+        ),
+        RequestKind::PlaybackTicket => (
+            "recording_playback_ticket_result",
+            rejected_recording_playback_ticket(request_id, RecordingReasonCode::Timeout, detail),
+        ),
+        RequestKind::Delete => (
+            "recording_delete_result",
+            serde_json::to_value(rejected_recording_delete(
+                request_id,
+                RecordingReasonCode::Timeout,
+                detail,
+            ))
+            .unwrap_or(Value::Null),
+        ),
+    };
+    emit_recording_to_owner(io, state, &pending.socket_id, event, payload);
+}
+
+fn emit_recording_event(socket: &SocketRef, event: &'static str, payload: impl Serialize) {
+    if let Err(error) = socket.emit(event, payload) {
+        tracing::debug!(%error, event, "recording event delivery failed");
+    }
+}
+
+fn emit_recording_to_owner(
+    io: &SocketIo,
+    state: &SharedState,
+    owner: &str,
+    event: &'static str,
+    payload: Value,
+) {
+    if !state.session_registry.is_valid(owner) {
+        return;
+    }
+    let Some(namespace) = io.of("/") else {
+        return;
+    };
+    let Ok(socket_id) = owner.parse() else {
+        return;
+    };
+    if let Some(socket) = namespace.get_socket(socket_id) {
+        socket.emit(event, payload).ok();
+    }
+}
+
+fn is_walkie_active(shared_state: &SharedState, entity_id: &str) -> bool {
+    shared_state
+        .voice_admission
+        .lock()
+        .map(|mut state| state.is_walkie_active(entity_id, Instant::now()))
+        .unwrap_or(false)
+}
+
+fn build_tts_ack(
+    command_id: &str,
+    target_entity_id: &str,
+    state: TtsAckState,
+    reason_code: Option<VoiceReasonCode>,
+    detail: Option<String>,
+) -> TtsCommandAck {
+    TtsCommandAck {
+        command_id: command_id.to_string(),
+        target_entity_id: target_entity_id.to_string(),
+        state,
+        timestamp: current_timestamp_ms(),
+        reason_code,
+        detail,
+    }
+}
+
+fn emit_tts_ack(socket: &SocketRef, ack: &TtsCommandAck) {
+    if let Err(error) = ack.validate() {
+        tracing::warn!(%error, "refusing to emit invalid tts_command_ack");
+        return;
+    }
+    match serde_json::to_value(ack) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("tts_command_ack", payload) {
+                tracing::warn!(%error, "failed to emit tts_command_ack");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize tts_command_ack");
+        }
+    }
+}
+
+fn convert_web_command_to_tts_command(web_cmd: &WebTtsCommand) -> robo_rover_lib::TtsCommand {
+    use robo_rover_lib::TtsPriority;
+
+    robo_rover_lib::TtsCommand {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        text: web_cmd.text.clone(),
+        timestamp: current_timestamp_ms(),
+        priority: TtsPriority::Normal,
+    }
+}
+
+fn create_metadata() -> CommandMetadata {
+    CommandMetadata {
+        source: InputSource::WebBridge,
+        priority: CommandPriority::Normal,
+        timestamp: current_timestamp_ms(),
+        command_id: uuid::Uuid::new_v4().to_string(),
     }
 }
 
@@ -6238,513 +6743,5 @@ mod tests {
             "retry pause should resume spool checks after 100ms"
         );
         handle.abort();
-    }
-}
-
-fn current_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn current_tts_config_state(shared_state: &SharedState) -> TtsConfigState {
-    shared_state
-        .voice_runtime
-        .lock()
-        .map(|runtime| runtime.config_state(current_timestamp_ms()))
-        .unwrap_or_else(|_| TtsConfigState {
-            desired_revision: 0,
-            desired_config: TtsRuntimeConfig::default(),
-            applied_rovers: 0,
-            active_rovers: 0,
-            rovers: Vec::new(),
-            timestamp: current_timestamp_ms(),
-        })
-}
-
-fn current_voice_statuses(shared_state: &SharedState) -> Vec<VoiceStatus> {
-    shared_state
-        .voice_runtime
-        .lock()
-        .map(|runtime| runtime.active_voice_statuses(current_timestamp_ms()))
-        .unwrap_or_default()
-}
-
-fn emit_tts_config_state(socket: &SocketRef, state: &TtsConfigState) {
-    if let Err(error) = state.validate() {
-        tracing::warn!(%error, "refusing to emit invalid tts_config_state");
-        return;
-    }
-    match serde_json::to_value(state) {
-        Ok(payload) => {
-            if let Err(error) = socket.emit("tts_config_state", payload) {
-                tracing::warn!(%error, "failed to emit tts_config_state");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize tts_config_state");
-        }
-    }
-}
-
-fn emit_voice_status(socket: &SocketRef, status: &VoiceStatus) {
-    if let Err(error) = status.validate() {
-        tracing::warn!(%error, "refusing to emit invalid voice_status");
-        return;
-    }
-    match serde_json::to_value(status) {
-        Ok(payload) => {
-            if let Err(error) = socket.emit("voice_status", payload) {
-                tracing::warn!(%error, "failed to emit voice_status");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize voice_status");
-        }
-    }
-}
-
-fn broadcast_tts_config_state(
-    io: &SocketIo,
-    session_registry: &SessionRegistry,
-    state: &TtsConfigState,
-) {
-    if let Err(error) = state.validate() {
-        tracing::warn!(%error, "refusing to broadcast invalid tts_config_state");
-        return;
-    }
-    if let Some(namespace) = io.of("/") {
-        emit_authenticated(
-            namespace,
-            session_registry,
-            "tts_config_state",
-            serde_json::to_value(state).unwrap_or(Value::Null),
-        );
-    }
-}
-
-fn selected_target_entity(shared_state: &SharedState) -> String {
-    shared_state
-        .fleet_status
-        .lock()
-        .map(|status| status.selected_entity.clone())
-        .unwrap_or_else(|_| "rover-kiwi".to_string())
-}
-
-fn is_target_active(shared_state: &SharedState, entity_id: &str) -> bool {
-    shared_state
-        .active_rovers_status
-        .lock()
-        .map(|status| status.active_rovers.contains(&entity_id.to_string()))
-        .unwrap_or(false)
-}
-
-fn recording_consumer_id(recording_id: &str) -> String {
-    format!("recording:{recording_id}")
-}
-
-fn unix_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
-fn enqueue_recording_demand(
-    shared_state: &SharedState,
-    entity_id: &str,
-    consumer_id: &str,
-    enabled: bool,
-) -> Result<(), &'static str> {
-    let resources = [
-        MediaResource::Camera,
-        MediaResource::Jpeg,
-        MediaResource::Microphone,
-    ];
-    let transitions = shared_state
-        .media_demand_registry
-        .lock()
-        .map_err(|_| "media demand unavailable")
-        .map(|mut registry| {
-            resources
-                .into_iter()
-                .filter_map(|resource| {
-                    if enabled {
-                        registry.acquire(entity_id, consumer_id, resource)
-                    } else {
-                        registry.release_consumer_resource(consumer_id, resource)
-                    }
-                })
-                .collect::<Vec<_>>()
-        })?;
-    enqueue_media_transitions(
-        &shared_state.targeted_media_control_queue,
-        &shared_state.targeted_media_control_notify,
-        transitions,
-    );
-    Ok(())
-}
-
-fn rename_recording_demand(shared_state: &SharedState, request_id: &str, recording_id: &str) {
-    if let Ok(mut registry) = shared_state.media_demand_registry.lock() {
-        registry.rename_consumer(
-            &recording_consumer_id(request_id),
-            &recording_consumer_id(recording_id),
-        );
-    }
-}
-
-fn release_recording_demand(shared_state: &SharedState, recording_id: &str) {
-    let transitions = shared_state
-        .media_demand_registry
-        .lock()
-        .ok()
-        .map(|mut registry| registry.release_consumer(&recording_consumer_id(recording_id)))
-        .unwrap_or_default();
-    enqueue_media_transitions(
-        &shared_state.targeted_media_control_queue,
-        &shared_state.targeted_media_control_notify,
-        transitions,
-    );
-}
-
-fn apply_scheduled_effects(shared_state: &SharedState, effects: Vec<CoordinatorEffect>) {
-    for effect in effects {
-        match effect {
-            CoordinatorEffect::StartScheduled {
-                group_id,
-                generation,
-                entity_id,
-                consumer_id,
-                planned_end_ms,
-                command,
-            } => {
-                let failure = if !is_target_active(shared_state, &entity_id) {
-                    Some("target rover is not active")
-                } else if enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true)
-                    .is_err()
-                {
-                    Some("scheduled media demand unavailable")
-                } else if shared_state
-                    .recording
-                    .enqueue_scheduled_command(
-                        command,
-                        ScheduledCommandGuard {
-                            group_id: group_id.clone(),
-                            generation,
-                            consumer_id: consumer_id.clone(),
-                            planned_end_ms,
-                        },
-                    )
-                    .is_err()
-                {
-                    // The scheduled consumer is generation-scoped, so this rollback
-                    // cannot release a browser/manual recording hold.
-                    let _ = enqueue_recording_demand(shared_state, &entity_id, &consumer_id, false);
-                    Some("recording command queue is full")
-                } else {
-                    shared_state
-                        .scheduled_coordinator
-                        .lock()
-                        .map(|mut coordinator| {
-                            coordinator.scheduled_start_enqueued(&group_id, generation)
-                        })
-                        .ok();
-                    None
-                };
-                if let Some(detail) = failure {
-                    let effects = shared_state
-                        .scheduled_coordinator
-                        .lock()
-                        .map(|mut coordinator| {
-                            coordinator
-                                .scheduled_start_enqueue_failed(&group_id, generation, detail)
-                        })
-                        .unwrap_or_default();
-                    apply_scheduled_effects(shared_state, effects);
-                }
-            }
-            CoordinatorEffect::AcquireMedia {
-                entity_id,
-                consumer_id,
-            } => {
-                if let Err(error) =
-                    enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true)
-                {
-                    tracing::warn!(%error, entity_id, "failed to acquire scheduled recording demand");
-                }
-            }
-            CoordinatorEffect::ReleaseMedia { consumer_id } => {
-                if let Err(error) = enqueue_recording_demand(shared_state, "", &consumer_id, false)
-                {
-                    tracing::warn!(%error, "failed to release scheduled recording demand");
-                }
-            }
-            CoordinatorEffect::RecorderCommand(command) => {
-                let durable_manual_stop = shared_state
-                    .scheduled_coordinator
-                    .lock()
-                    .map(|coordinator| coordinator.is_durable_manual_stop(&command))
-                    .unwrap_or(false);
-                if durable_manual_stop {
-                    // Scheduler suppression is already durable. Wait for the
-                    // bounded recorder queue to make room instead of dropping
-                    // the exact Stop and diverging from that durable state.
-                    while shared_state
-                        .recording
-                        .enqueue_command(command.clone())
-                        .is_err()
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                } else if shared_state
-                    .recording
-                    .enqueue_command(command.clone())
-                    .is_err()
-                {
-                    tracing::warn!("recording command queue unavailable for scheduled intent");
-                    let effects = shared_state
-                        .scheduled_coordinator
-                        .lock()
-                        .map(|mut coordinator| {
-                            coordinator.recorder_command_enqueue_failed(&command)
-                        })
-                        .unwrap_or_default();
-                    apply_scheduled_effects(shared_state, effects);
-                }
-            }
-            CoordinatorEffect::ManualRecorderCommand(command) => {
-                let RecordingSessionAction::Start { entity_id, .. } = &command.action else {
-                    continue;
-                };
-                let entity_id = entity_id.clone();
-                let consumer_id = recording_consumer_id(&command.request_id);
-                if enqueue_recording_demand(shared_state, &entity_id, &consumer_id, true).is_err() {
-                    tracing::warn!(
-                        entity_id,
-                        "failed to acquire manual replacement media demand"
-                    );
-                    continue;
-                }
-                if shared_state.recording.enqueue_command(command).is_ok() {
-                    // The manual session begins only after terminal scheduled status
-                    // released the generation-scoped scheduled consumer.
-                } else {
-                    let _ = enqueue_recording_demand(shared_state, &entity_id, &consumer_id, false);
-                    tracing::warn!("recording command queue unavailable for manual replacement");
-                }
-            }
-            CoordinatorEffect::Feedback(feedback) => {
-                let _ = shared_state
-                    .schedule_feedback_spool
-                    .persist_blocking(feedback);
-            }
-            CoordinatorEffect::InvariantViolation { entity_id } => {
-                tracing::error!(
-                    entity_id,
-                    "recorder snapshot has multiple active sessions; refusing scheduled adoption"
-                );
-            }
-            CoordinatorEffect::ManualStartDeferred { entity_id } => {
-                tracing::info!(
-                    entity_id,
-                    "manual start deferred until scheduled recording finalizes"
-                );
-            }
-        }
-    }
-}
-
-fn rejected_recording_command(
-    request_id: &str,
-    reason_code: RecordingReasonCode,
-    detail: &str,
-) -> RecordingSessionCommandResult {
-    RecordingSessionCommandResult {
-        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-        request_id: request_id.to_owned(),
-        accepted: false,
-        recording_id: None,
-        reason_code: Some(reason_code),
-        detail: Some(detail.chars().take(256).collect()),
-    }
-}
-
-fn rejected_recording_clip_query(
-    request_id: &str,
-    reason_code: RecordingReasonCode,
-    detail: &str,
-) -> RecordingClipQueryResult {
-    RecordingClipQueryResult {
-        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-        request_id: request_id.to_owned(),
-        accepted: false,
-        clips: Vec::new(),
-        reason_code: Some(reason_code),
-        detail: Some(detail.chars().take(256).collect()),
-    }
-}
-
-fn rejected_recording_playback_ticket(
-    request_id: &str,
-    reason_code: RecordingReasonCode,
-    detail: &str,
-) -> Value {
-    serde_json::json!({
-        "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-        "request_id": request_id,
-        "accepted": false,
-        "reason_code": reason_code,
-        "detail": detail.chars().take(256).collect::<String>(),
-    })
-}
-
-fn rejected_recording_delete(
-    request_id: &str,
-    reason_code: RecordingReasonCode,
-    detail: &str,
-) -> RecordingDeleteResult {
-    RecordingDeleteResult {
-        protocol_version: robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-        request_id: request_id.to_owned(),
-        accepted: false,
-        recording_id: None,
-        reason_code: Some(reason_code),
-        detail: Some(detail.chars().take(256).collect()),
-    }
-}
-
-fn emit_recording_timeout(
-    io: &SocketIo,
-    state: &SharedState,
-    request_id: &str,
-    pending: &PendingRequest,
-) {
-    let detail = "recording request timed out";
-    let (event, payload) = match pending.kind {
-        RequestKind::Command => (
-            "recording_session_command_result",
-            serde_json::to_value(rejected_recording_command(
-                request_id,
-                RecordingReasonCode::Timeout,
-                detail,
-            ))
-            .unwrap_or(Value::Null),
-        ),
-        RequestKind::ClipList => (
-            "recording_clip_list_result",
-            serde_json::to_value(rejected_recording_clip_query(
-                request_id,
-                RecordingReasonCode::Timeout,
-                detail,
-            ))
-            .unwrap_or(Value::Null),
-        ),
-        RequestKind::PlaybackTicket => (
-            "recording_playback_ticket_result",
-            rejected_recording_playback_ticket(request_id, RecordingReasonCode::Timeout, detail),
-        ),
-        RequestKind::Delete => (
-            "recording_delete_result",
-            serde_json::to_value(rejected_recording_delete(
-                request_id,
-                RecordingReasonCode::Timeout,
-                detail,
-            ))
-            .unwrap_or(Value::Null),
-        ),
-    };
-    emit_recording_to_owner(io, state, &pending.socket_id, event, payload);
-}
-
-fn emit_recording_event(socket: &SocketRef, event: &'static str, payload: impl Serialize) {
-    if let Err(error) = socket.emit(event, payload) {
-        tracing::debug!(%error, event, "recording event delivery failed");
-    }
-}
-
-fn emit_recording_to_owner(
-    io: &SocketIo,
-    state: &SharedState,
-    owner: &str,
-    event: &'static str,
-    payload: Value,
-) {
-    if !state.session_registry.is_valid(owner) {
-        return;
-    }
-    let Some(namespace) = io.of("/") else {
-        return;
-    };
-    let Ok(socket_id) = owner.parse() else {
-        return;
-    };
-    if let Some(socket) = namespace.get_socket(socket_id) {
-        socket.emit(event, payload).ok();
-    }
-}
-
-fn is_walkie_active(shared_state: &SharedState, entity_id: &str) -> bool {
-    shared_state
-        .voice_admission
-        .lock()
-        .map(|mut state| state.is_walkie_active(entity_id, Instant::now()))
-        .unwrap_or(false)
-}
-
-fn build_tts_ack(
-    command_id: &str,
-    target_entity_id: &str,
-    state: TtsAckState,
-    reason_code: Option<VoiceReasonCode>,
-    detail: Option<String>,
-) -> TtsCommandAck {
-    TtsCommandAck {
-        command_id: command_id.to_string(),
-        target_entity_id: target_entity_id.to_string(),
-        state,
-        timestamp: current_timestamp_ms(),
-        reason_code,
-        detail,
-    }
-}
-
-fn emit_tts_ack(socket: &SocketRef, ack: &TtsCommandAck) {
-    if let Err(error) = ack.validate() {
-        tracing::warn!(%error, "refusing to emit invalid tts_command_ack");
-        return;
-    }
-    match serde_json::to_value(ack) {
-        Ok(payload) => {
-            if let Err(error) = socket.emit("tts_command_ack", payload) {
-                tracing::warn!(%error, "failed to emit tts_command_ack");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize tts_command_ack");
-        }
-    }
-}
-
-fn convert_web_command_to_tts_command(web_cmd: &WebTtsCommand) -> robo_rover_lib::TtsCommand {
-    use robo_rover_lib::TtsPriority;
-
-    robo_rover_lib::TtsCommand {
-        command_id: uuid::Uuid::new_v4().to_string(),
-        text: web_cmd.text.clone(),
-        timestamp: current_timestamp_ms(),
-        priority: TtsPriority::Normal,
-    }
-}
-
-fn create_metadata() -> CommandMetadata {
-    CommandMetadata {
-        source: InputSource::WebBridge,
-        priority: CommandPriority::Normal,
-        timestamp: current_timestamp_ms(),
-        command_id: uuid::Uuid::new_v4().to_string(),
     }
 }

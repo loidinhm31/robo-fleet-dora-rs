@@ -17,10 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ─── Rate Limiters ──────────────────────────────────────────────────────────
 
+type LimiterMap =
+    Arc<Mutex<HashMap<String, (RateLimiter<NotKeyed, InMemoryState, DefaultClock>, Instant)>>>;
+
 /// Rate limiter for authentication attempts (per socket ID)
 pub struct AuthRateLimiter {
-    limiters:
-        Arc<Mutex<HashMap<String, (RateLimiter<NotKeyed, InMemoryState, DefaultClock>, Instant)>>>,
+    limiters: LimiterMap,
     max_attempts: u32,
 }
 
@@ -61,8 +63,7 @@ impl AuthRateLimiter {
 
 /// Rate limiter for authentication attempts (per IP address)
 pub struct IpRateLimiter {
-    limiters:
-        Arc<Mutex<HashMap<String, (RateLimiter<NotKeyed, InMemoryState, DefaultClock>, Instant)>>>,
+    limiters: LimiterMap,
     max_attempts: u32,
 }
 
@@ -98,8 +99,7 @@ impl IpRateLimiter {
 
 /// Rate limiter for commands (per socket ID)
 pub struct CommandRateLimiter {
-    limiters:
-        Arc<Mutex<HashMap<String, (RateLimiter<NotKeyed, InMemoryState, DefaultClock>, Instant)>>>,
+    limiters: LimiterMap,
     max_commands: u32,
 }
 
