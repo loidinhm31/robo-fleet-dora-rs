@@ -966,8 +966,9 @@ struct FrameResampler {
 
 impl FrameResampler {
     fn new(channels: usize, input_rate: u32, output_rate: u32) -> Self {
-        let integer_downsample_factor = (input_rate > output_rate && input_rate % output_rate == 0)
-            .then_some((input_rate / output_rate) as usize);
+        let integer_downsample_factor = (input_rate > output_rate
+            && input_rate.is_multiple_of(output_rate))
+        .then_some((input_rate / output_rate) as usize);
         Self {
             channels,
             input_rate,
