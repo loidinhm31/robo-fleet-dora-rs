@@ -109,6 +109,66 @@ impl RebuildBackoff {
     }
 }
 
+/// Rate-limits periodic rechecks for an unmatched `AUDIO_DEVICE` override while
+/// capturing from a fallback device.
+#[derive(Debug, Default)]
+pub(crate) struct OverrideRecheck {
+    next_check: Option<Instant>,
+}
+
+impl OverrideRecheck {
+    pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn on_stream_opened(&mut self, now: Instant, is_fallback: bool) {
+        self.next_check = is_fallback.then_some(now + Self::RECHECK_INTERVAL);
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.next_check = None;
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.next_check.is_some_and(|at| now >= at)
+    }
+
+    pub(crate) fn mark_checked(&mut self, now: Instant) {
+        if self.next_check.is_some() {
+            self.next_check = Some(now + Self::RECHECK_INTERVAL);
+        }
+    }
+}
+
+pub(crate) fn has_matching_override_device(device_names: &[String], target: &str) -> bool {
+    device_names
+        .iter()
+        .any(|name| robo_rover_lib::matches_device_override(name, target))
+}
+
+pub(crate) fn should_switch_to_override<F>(
+    stream_wanted: bool,
+    override_miss: Option<&str>,
+    recheck: &mut OverrideRecheck,
+    now: Instant,
+    list_device_names: F,
+) -> bool
+where
+    F: FnOnce() -> Vec<String>,
+{
+    let Some(target) = override_miss.filter(|_| stream_wanted) else {
+        return false;
+    };
+    if !recheck.is_due(now) {
+        return false;
+    }
+    recheck.mark_checked(now);
+    let names = list_device_names();
+    has_matching_override_device(&names, target)
+}
+
 #[derive(Debug)]
 pub(crate) struct ErrorSummaryLimiter {
     window: Duration,
@@ -317,5 +377,120 @@ mod tests {
         assert_eq!(limiter.take_due(t1 + Duration::from_secs(9)), None);
         assert_eq!(limiter.take_due(t1 + Duration::from_secs(10)), Some(20));
         assert_eq!(limiter.take_due(t1 + Duration::from_secs(11)), None);
+    }
+
+    #[test]
+    fn override_recheck_is_due_only_after_interval_when_fallback_active() {
+        let mut recheck = OverrideRecheck::new();
+        let t0 = Instant::now();
+
+        assert!(!recheck.is_due(t0));
+        assert!(!recheck.is_due(t0 + Duration::from_secs(100)));
+
+        // Non-fallback stream must not schedule checks.
+        recheck.on_stream_opened(t0, false);
+        assert!(!recheck.is_due(t0 + OverrideRecheck::RECHECK_INTERVAL));
+
+        // Fallback stream schedules first check one interval after opening.
+        recheck.on_stream_opened(t0, true);
+        assert!(!recheck.is_due(t0 + OverrideRecheck::RECHECK_INTERVAL - Duration::from_millis(1)));
+        assert!(recheck.is_due(t0 + OverrideRecheck::RECHECK_INTERVAL));
+
+        let t1 = t0 + OverrideRecheck::RECHECK_INTERVAL;
+        recheck.mark_checked(t1);
+        assert!(!recheck.is_due(t1 + OverrideRecheck::RECHECK_INTERVAL - Duration::from_millis(1)));
+        assert!(recheck.is_due(t1 + OverrideRecheck::RECHECK_INTERVAL));
+    }
+
+    #[test]
+    fn override_recheck_resets_on_new_stream_and_cancel() {
+        let mut recheck = OverrideRecheck::new();
+        let t0 = Instant::now();
+
+        recheck.on_stream_opened(t0, true);
+        let t1 = t0 + Duration::from_secs(6);
+        recheck.on_stream_opened(t1, true);
+
+        // Old deadline (t0 + 10s) must no longer fire; new deadline is t1 + 10s.
+        assert!(!recheck.is_due(t0 + OverrideRecheck::RECHECK_INTERVAL));
+        assert!(recheck.is_due(t1 + OverrideRecheck::RECHECK_INTERVAL));
+
+        // Switching to a matched stream clears pending recheck.
+        recheck.on_stream_opened(t1 + Duration::from_secs(10), false);
+        assert!(!recheck.is_due(t1 + Duration::from_secs(100)));
+
+        // Cancel clears pending recheck.
+        recheck.on_stream_opened(t1, true);
+        recheck.cancel();
+        assert!(!recheck.is_due(t1 + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn should_switch_to_override_respects_wanted_miss_timer_and_device_list() {
+        let mut recheck = OverrideRecheck::new();
+        let t0 = Instant::now();
+        recheck.on_stream_opened(t0, true);
+
+        let t_before = t0 + Duration::from_secs(9);
+        assert!(!should_switch_to_override(
+            true,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_before,
+            || panic!("must not enumerate devices before interval"),
+        ));
+
+        // Suppressed when stream_wanted is false or no fallback miss exists.
+        let t_due = t0 + OverrideRecheck::RECHECK_INTERVAL;
+        assert!(!should_switch_to_override(
+            false,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_due,
+            || panic!("must not enumerate devices when stream is not wanted"),
+        ));
+        assert!(!should_switch_to_override(
+            true,
+            None,
+            &mut recheck,
+            t_due,
+            || panic!("must not enumerate devices without fallback miss"),
+        ));
+
+        // Device still absent: returns false and advances timer by another 10s.
+        assert!(!should_switch_to_override(
+            true,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_due,
+            || vec!["lavrate".to_string(), "default".to_string()],
+        ));
+        assert!(!should_switch_to_override(
+            true,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_due + Duration::from_secs(9),
+            || panic!("must rate-limit rechecks to 10s"),
+        ));
+
+        // Device reappears at next 10s boundary: returns true.
+        let t_next = t_due + OverrideRecheck::RECHECK_INTERVAL;
+        assert!(should_switch_to_override(
+            true,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_next,
+            || vec!["lavrate".to_string(), "hw:CARD=Camera,DEV=0".to_string(),],
+        ));
+
+        // If reopen falls back again, recheck stays rate-limited to 10s from reopen.
+        recheck.on_stream_opened(t_next, true);
+        assert!(!should_switch_to_override(
+            true,
+            Some("CARD=Camera"),
+            &mut recheck,
+            t_next + Duration::from_secs(9),
+            || panic!("must not loop faster than 10s after fallback reopen"),
+        ));
     }
 }
