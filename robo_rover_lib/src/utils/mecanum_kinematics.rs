@@ -143,7 +143,7 @@ impl MecanumKinematics {
     /// V_b = H(0)^† * u  (using pseudoinverse)
     pub fn wheel_speeds_to_body_twist(&self, wheel_speeds: &Vector3<f64>) -> BodyTwist {
         // Use pseudoinverse for better numerical stability
-        let h_pinv = self.h_matrix.clone().pseudo_inverse(1e-10).unwrap();
+        let h_pinv = self.h_matrix.pseudo_inverse(1e-10).unwrap();
         let twist_vec = h_pinv * wheel_speeds;
         BodyTwist::from_vector(twist_vec)
     }

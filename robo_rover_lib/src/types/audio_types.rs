@@ -90,7 +90,7 @@ impl AudioFrameMetadata {
         if self.channels == 0 || self.channels > MAX_CHANNELS {
             return Err(format!("invalid PCM channel count: {}", self.channels));
         }
-        if self.sample_count == 0 || self.sample_count % u32::from(self.channels) != 0 {
+        if self.sample_count == 0 || !self.sample_count.is_multiple_of(u32::from(self.channels)) {
             return Err("PCM sample count must contain complete interleaved frames".into());
         }
         let duration_numerator = u64::from(self.sample_count)

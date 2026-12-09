@@ -35,7 +35,7 @@ impl ForwardKinematics {
         for (i, dh) in self.dh_params.iter().enumerate() {
             let theta = joint_angles[i] + dh.theta;
             let dh_transform = self.dh_transformation(dh.a, dh.alpha, dh.d, theta);
-            transform = transform * dh_transform;
+            transform *= dh_transform;
         }
 
         let position = Vector3::new(transform[(0, 3)], transform[(1, 3)], transform[(2, 3)]);
@@ -117,7 +117,7 @@ impl ForwardKinematics {
         for (i, dh) in self.dh_params.iter().enumerate() {
             let theta = joint_angles[i] + dh.theta;
             let dh_transform = self.dh_transformation(dh.a, dh.alpha, dh.d, theta);
-            current_transform = current_transform * dh_transform;
+            current_transform *= dh_transform;
             transforms.push(current_transform);
         }
 

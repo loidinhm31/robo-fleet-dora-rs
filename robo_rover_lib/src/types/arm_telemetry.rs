@@ -40,3 +40,9 @@ impl ArmTelemetry {
         }
     }
 }
+
+impl Default for ArmTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
