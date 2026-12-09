@@ -4568,6 +4568,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    "power_keepalive" => {
+                        tracing::trace!("Received orchestra power keepalive tick");
+                    }
                     other => {
                         tracing::warn!("Unhandled dora input: '{}'", other);
                     }

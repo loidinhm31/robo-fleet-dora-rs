@@ -308,6 +308,10 @@ nodes:
         source: central-speech-recognizer/stt_status
         queue_size: 8
       command_feedback: command-parser/feedback
+      # Disarms Dora 1.2 finish-straggler watchdog (120 s) when scheduler is inert/absent.
+      power_keepalive:
+        source: dora/timer/millis/60000
+        queue_size: 1
     outputs:
       # Commands to selected rover (via orchestra-bridge)
       - rover_command
