@@ -2689,7 +2689,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sweep_audio_counters = shared_state.audio_counters.clone();
     let sweep_stt = shared_state.stt_bridge.clone();
     let sweep_io = io.clone();
-    tokio::spawn(async move {
+    let session_sweep_handle = tokio::spawn(async move {
         tracing::info!("Session sweep task started (interval: 60s)");
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -2735,7 +2735,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let idle_audio_counters = shared_state.audio_counters.clone();
     let idle_stt = shared_state.stt_bridge.clone();
     let idle_io = io.clone();
-    tokio::spawn(async move {
+    let idle_sweep_handle = tokio::spawn(async move {
         tracing::info!(
             "Idle sweep task started (timeout: {}s, interval: 60s)",
             idle_timeout_secs
@@ -2792,7 +2792,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let recording_sweep_io = io.clone();
     let recording_sweep_state = shared_state.clone();
-    tokio::spawn(async move {
+    let recording_sweep_handle = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             for (request_id, pending) in recording_sweep_state.recording.expire() {
@@ -2914,7 +2914,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_clone_arm = shared_state.clone();
 
     let state_clone_recording = shared_state.clone();
-    let _recording_processor = tokio::spawn(async move {
+    let recording_processor = tokio::spawn(async move {
         let recording_notify = state_clone_recording.recording.notifier();
         loop {
             let mut drained = 0usize;
@@ -2998,7 +2998,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // feedback is first persisted in Mongo, so a recorder burst cannot starve
     // CRUD/reconciliation work or grow an in-memory retry ledger.
     let state_clone_schedule = shared_state.clone();
-    let _schedule_processor = tokio::spawn(async move {
+    let schedule_processor = tokio::spawn(async move {
         // Keep a dequeued feedback item locally until Dora accepts it. This is
         // bounded to one item and prevents a transient output failure from
         // converting terminal recorder evidence into a dropped scheduler reply.
@@ -3183,7 +3183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Process tracking commands
     let state_clone_tracking = shared_state.clone();
-    let _tracking_command_processor = tokio::spawn(run_notify_batch_loop(
+    let tracking_command_processor = tokio::spawn(run_notify_batch_loop(
         state_clone_tracking.tracking_command_queue.clone(),
         state_clone_tracking.tracking_command_notify.clone(),
         move |web_cmd| {
@@ -3199,7 +3199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Process TTS commands
     let state_clone_tts = shared_state.clone();
-    let _tts_command_processor = tokio::spawn(run_notify_batch_loop(
+    let tts_command_processor = tokio::spawn(run_notify_batch_loop(
         state_clone_tts.tts_command_queue.clone(),
         state_clone_tts.tts_command_notify.clone(),
         move |tts_cmd| {
@@ -3267,7 +3267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Preserve start/audio/stop ordering while keeping browser STT transport bounded.
     let state_clone_stt = shared_state.clone();
-    let _stt_transport_processor = tokio::spawn(run_stt_transport_loop(
+    let stt_transport_processor = tokio::spawn(run_stt_transport_loop(
         state_clone_stt.stt_bridge.clone(),
         move |message| {
             let mut node_guard = node_clone_stt
@@ -3281,7 +3281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Process fleet subscription commands
     let state_clone_fleet_sub = shared_state.clone();
     let node_for_fleet_sub = node_clone_fleet_sub.clone();
-    let _fleet_subscription_processor = tokio::spawn(run_notify_batch_loop(
+    let fleet_subscription_processor = tokio::spawn(run_notify_batch_loop(
         state_clone_fleet_sub
             .fleet_subscription_command_queue
             .clone(),
@@ -3322,7 +3322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_clone_fleet_select = shared_state.clone();
     let node_clone_fleet_select = node_clone_fleet_sub.clone();
     let fleet_select_command_output_clone = fleet_select_command_output.clone();
-    let _fleet_select_processor = tokio::spawn(run_notify_batch_loop(
+    let fleet_select_processor = tokio::spawn(run_notify_batch_loop(
         state_clone_fleet_select.fleet_select_command_queue.clone(),
         state_clone_fleet_select.fleet_select_notify.clone(),
         move |cmd| {
@@ -3358,405 +3358,204 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio_errors = AudioDeliveryErrorCounts::default();
     let mut audio_sequence_drops = 0u64;
 
-    loop {
-        if let Some(event) = events.recv() {
-            match event {
-                Event::Input {
-                    id, data, metadata, ..
-                } => match id.as_str() {
-                    "audio_frame" | "playback_audio_frame" => {
-                        let source_kind = if id.as_str() == "playback_audio_frame" {
-                            "rover_playback"
-                        } else {
-                            "rover_microphone"
-                        };
-                        let Some(entity_id) = media_source_entity(
-                            &metadata.parameters,
-                            standalone_media_entity.as_deref(),
-                        ) else {
+    while let Some(event) = events.recv_async().await {
+        match event {
+            Event::Input {
+                id, data, metadata, ..
+            } => match id.as_str() {
+                "audio_frame" | "playback_audio_frame" => {
+                    let source_kind = if id.as_str() == "playback_audio_frame" {
+                        "rover_playback"
+                    } else {
+                        "rover_microphone"
+                    };
+                    let Some(entity_id) = media_source_entity(
+                        &metadata.parameters,
+                        standalone_media_entity.as_deref(),
+                    ) else {
+                        record_audio_error(&mut audio_emit_metrics, &mut audio_errors.input);
+                        tracing::debug!("skipping audio frame without a rover identity");
+                        continue;
+                    };
+                    let started = Instant::now();
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() != 1 {
                             record_audio_error(&mut audio_emit_metrics, &mut audio_errors.input);
-                            tracing::debug!("skipping audio frame without a rover identity");
+                            tracing::warn!("audio frame must contain exactly one payload");
                             continue;
-                        };
-                        let started = Instant::now();
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() != 1 {
-                                record_audio_error(
-                                    &mut audio_emit_metrics,
-                                    &mut audio_errors.input,
-                                );
-                                tracing::warn!("audio frame must contain exactly one payload");
-                                continue;
-                            }
-                            let audio_bytes = binary_array.value(0);
-                            match audio_frame_metadata(&metadata.parameters, audio_bytes.len()) {
-                                Ok(origin) => {
-                                    let sequence_key = format!("{source_kind}:{entity_id}");
-                                    match audio_sequences
-                                        .entry(sequence_key)
-                                        .or_default()
-                                        .observe(origin)
-                                    {
-                                        Ok(observation) => {
-                                            audio_emit_metrics
-                                                .record_drops(observation.missing_frames);
-                                            audio_sequence_drops = audio_sequence_drops
-                                                .saturating_add(observation.missing_frames);
-                                            // Process-level cumulative: these drops
-                                            // would otherwise be lost on client
-                                            // disconnect.
-                                            state_for_video
-                                                .audio_counters
-                                                .record_sequence_drops(observation.missing_frames);
-                                        }
-                                        Err(error) => {
-                                            record_audio_error(
-                                                &mut audio_emit_metrics,
-                                                &mut audio_errors.input,
-                                            );
-                                            tracing::warn!(%error, "rejected duplicate or regressed browser audio frame");
-                                            continue;
-                                        }
+                        }
+                        let audio_bytes = binary_array.value(0);
+                        match audio_frame_metadata(&metadata.parameters, audio_bytes.len()) {
+                            Ok(origin) => {
+                                let sequence_key = format!("{source_kind}:{entity_id}");
+                                match audio_sequences
+                                    .entry(sequence_key)
+                                    .or_default()
+                                    .observe(origin)
+                                {
+                                    Ok(observation) => {
+                                        audio_emit_metrics.record_drops(observation.missing_frames);
+                                        audio_sequence_drops = audio_sequence_drops
+                                            .saturating_add(observation.missing_frames);
+                                        // Process-level cumulative: these drops
+                                        // would otherwise be lost on client
+                                        // disconnect.
+                                        state_for_video
+                                            .audio_counters
+                                            .record_sequence_drops(observation.missing_frames);
                                     }
-                                    let frame_age_ms = record_capture_age(
-                                        &mut audio_age_metrics,
-                                        origin.capture_timestamp_ms,
-                                    );
-                                    if frame_age_ms.is_none() {
+                                    Err(error) => {
                                         record_audio_error(
                                             &mut audio_emit_metrics,
                                             &mut audio_errors.input,
                                         );
+                                        tracing::warn!(%error, "rejected duplicate or regressed browser audio frame");
+                                        continue;
                                     }
-                                    let mut audio_frame_data = None;
+                                }
+                                let frame_age_ms = record_capture_age(
+                                    &mut audio_age_metrics,
+                                    origin.capture_timestamp_ms,
+                                );
+                                if frame_age_ms.is_none() {
+                                    record_audio_error(
+                                        &mut audio_emit_metrics,
+                                        &mut audio_errors.input,
+                                    );
+                                }
+                                let mut audio_frame_data = None;
 
-                                    if let Ok(clients) = state_for_video.video_clients.lock() {
-                                        for client in clients
-                                            .iter()
-                                            .filter(|client| client.should_send_audio(entity_id))
+                                if let Ok(clients) = state_for_video.video_clients.lock() {
+                                    for client in clients
+                                        .iter()
+                                        .filter(|client| client.should_send_audio(entity_id))
+                                    {
+                                        let socket_id = match client.socket_id.parse() {
+                                            Ok(socket_id) => socket_id,
+                                            Err(error) => {
+                                                record_audio_error(
+                                                    &mut audio_emit_metrics,
+                                                    &mut audio_errors.socket_id,
+                                                );
+                                                tracing::warn!(%error, "invalid audio client socket ID");
+                                                continue;
+                                            }
+                                        };
+                                        let io_guard = match io_for_video.lock() {
+                                            Ok(guard) => guard,
+                                            Err(_) => {
+                                                record_audio_error(
+                                                    &mut audio_emit_metrics,
+                                                    &mut audio_errors.routing,
+                                                );
+                                                continue;
+                                            }
+                                        };
+                                        let Some(io) = io_guard.as_ref() else {
+                                            record_audio_error(
+                                                &mut audio_emit_metrics,
+                                                &mut audio_errors.routing,
+                                            );
+                                            continue;
+                                        };
+                                        let Some(namespace) = io.of("/") else {
+                                            record_audio_error(
+                                                &mut audio_emit_metrics,
+                                                &mut audio_errors.routing,
+                                            );
+                                            continue;
+                                        };
+                                        let Some(socket) = namespace.get_socket(socket_id) else {
+                                            record_audio_error(
+                                                &mut audio_emit_metrics,
+                                                &mut audio_errors.socket_missing,
+                                            );
+                                            audio_emit_metrics.record_drop();
+                                            client.mark_audio_dropped();
+                                            // Process-level cumulative: this
+                                            // drop would otherwise be lost when
+                                            // the client disconnects.
+                                            state_for_video.audio_counters.record_emit_drop();
+                                            continue;
+                                        };
+                                        let frame_data =
+                                            audio_frame_data.get_or_insert_with(|| {
+                                                browser_audio_frame_payload(
+                                                    origin,
+                                                    entity_id,
+                                                    source_kind,
+                                                )
+                                            });
+                                        match socket
+                                            .bin(vec![audio_bytes.to_vec()])
+                                            .emit("audio_frame", &*frame_data)
                                         {
-                                            let socket_id = match client.socket_id.parse() {
-                                                Ok(socket_id) => socket_id,
-                                                Err(error) => {
-                                                    record_audio_error(
-                                                        &mut audio_emit_metrics,
-                                                        &mut audio_errors.socket_id,
-                                                    );
-                                                    tracing::warn!(%error, "invalid audio client socket ID");
-                                                    continue;
-                                                }
-                                            };
-                                            let io_guard = match io_for_video.lock() {
-                                                Ok(guard) => guard,
-                                                Err(_) => {
-                                                    record_audio_error(
-                                                        &mut audio_emit_metrics,
-                                                        &mut audio_errors.routing,
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            let Some(io) = io_guard.as_ref() else {
+                                            Ok(()) => {
+                                                client.mark_audio_sent();
+                                                // Process-level cumulative: must
+                                                // move in lockstep with the
+                                                // per-client counter so totals
+                                                // survive client disconnect.
+                                                state_for_video
+                                                    .audio_counters
+                                                    .record_emit_success();
+                                                audio_emit_metrics
+                                                    .record(started.elapsed(), audio_bytes.len());
+                                            }
+                                            Err(error) => {
                                                 record_audio_error(
                                                     &mut audio_emit_metrics,
-                                                    &mut audio_errors.routing,
-                                                );
-                                                continue;
-                                            };
-                                            let Some(namespace) = io.of("/") else {
-                                                record_audio_error(
-                                                    &mut audio_emit_metrics,
-                                                    &mut audio_errors.routing,
-                                                );
-                                                continue;
-                                            };
-                                            let Some(socket) = namespace.get_socket(socket_id)
-                                            else {
-                                                record_audio_error(
-                                                    &mut audio_emit_metrics,
-                                                    &mut audio_errors.socket_missing,
+                                                    &mut audio_errors.emit,
                                                 );
                                                 audio_emit_metrics.record_drop();
                                                 client.mark_audio_dropped();
-                                                // Process-level cumulative: this
-                                                // drop would otherwise be lost when
-                                                // the client disconnects.
+                                                // Process-level cumulative: emit
+                                                // errors must persist past
+                                                // disconnect.
                                                 state_for_video.audio_counters.record_emit_drop();
-                                                continue;
-                                            };
-                                            let frame_data =
-                                                audio_frame_data.get_or_insert_with(|| {
-                                                    browser_audio_frame_payload(
-                                                        origin,
-                                                        entity_id,
-                                                        source_kind,
-                                                    )
-                                                });
-                                            match socket
-                                                .bin(vec![audio_bytes.to_vec()])
-                                                .emit("audio_frame", &*frame_data)
-                                            {
-                                                Ok(()) => {
-                                                    client.mark_audio_sent();
-                                                    // Process-level cumulative: must
-                                                    // move in lockstep with the
-                                                    // per-client counter so totals
-                                                    // survive client disconnect.
-                                                    state_for_video
-                                                        .audio_counters
-                                                        .record_emit_success();
-                                                    audio_emit_metrics.record(
-                                                        started.elapsed(),
-                                                        audio_bytes.len(),
-                                                    );
-                                                }
-                                                Err(error) => {
-                                                    record_audio_error(
-                                                        &mut audio_emit_metrics,
-                                                        &mut audio_errors.emit,
-                                                    );
-                                                    audio_emit_metrics.record_drop();
-                                                    client.mark_audio_dropped();
-                                                    // Process-level cumulative: emit
-                                                    // errors must persist past
-                                                    // disconnect.
-                                                    state_for_video
-                                                        .audio_counters
-                                                        .record_emit_drop();
-                                                    tracing::warn!(%error, "failed to emit audio frame");
-                                                }
+                                                tracing::warn!(%error, "failed to emit audio frame");
                                             }
                                         }
-                                    } else {
-                                        record_audio_error(
-                                            &mut audio_emit_metrics,
-                                            &mut audio_errors.routing,
-                                        );
                                     }
+                                } else {
+                                    record_audio_error(
+                                        &mut audio_emit_metrics,
+                                        &mut audio_errors.routing,
+                                    );
+                                }
 
-                                    if let Some(snapshot) = audio_emit_metrics.snapshot_if_due() {
-                                        tracing::info!(metric="audio_pipeline", stage="web_socket_emit",
+                                if let Some(snapshot) = audio_emit_metrics.snapshot_if_due() {
+                                    tracing::info!(metric="audio_pipeline", stage="web_socket_emit",
                                             stream_id=%origin.stream_id, frame_id=origin.frame_id,
                                             frame_age_ms=?frame_age_ms, count=snapshot.count, bytes=snapshot.bytes,
                                             drops=snapshot.drops, errors=snapshot.errors,
                                             p50_us=snapshot.p50_us, p95_us=snapshot.p95_us,
                                             p99_us=snapshot.p99_us, max_us=snapshot.max_us);
-                                    }
-                                    if let Some(snapshot) = audio_age_metrics.snapshot_if_due() {
-                                        tracing::info!(
-                                            metric = "audio_pipeline",
-                                            stage = "web_socket_emit_age",
-                                            count = snapshot.count,
-                                            p50_us = snapshot.p50_us,
-                                            p95_us = snapshot.p95_us,
-                                            p99_us = snapshot.p99_us,
-                                            max_us = snapshot.max_us
-                                        );
-                                    }
                                 }
-                                Err(error) => {
-                                    record_audio_error(
-                                        &mut audio_emit_metrics,
-                                        &mut audio_errors.input,
+                                if let Some(snapshot) = audio_age_metrics.snapshot_if_due() {
+                                    tracing::info!(
+                                        metric = "audio_pipeline",
+                                        stage = "web_socket_emit_age",
+                                        count = snapshot.count,
+                                        p50_us = snapshot.p50_us,
+                                        p95_us = snapshot.p95_us,
+                                        p99_us = snapshot.p99_us,
+                                        max_us = snapshot.max_us
                                     );
-                                    tracing::warn!(%error, "rejected invalid browser audio frame");
-                                    if let Some(snapshot) = audio_emit_metrics.snapshot_if_due() {
-                                        tracing::info!(
-                                            metric = "audio_pipeline",
-                                            stage = "web_socket_emit",
-                                            count = snapshot.count,
-                                            bytes = snapshot.bytes,
-                                            drops = snapshot.drops,
-                                            errors = snapshot.errors,
-                                            p50_us = snapshot.p50_us,
-                                            p95_us = snapshot.p95_us,
-                                            p99_us = snapshot.p99_us,
-                                            max_us = snapshot.max_us
-                                        );
-                                    }
                                 }
                             }
-                        } else {
-                            record_audio_error(&mut audio_emit_metrics, &mut audio_errors.input);
-                            tracing::error!("Invalid audio frame data type (expected BinaryArray)");
-                        }
-                    }
-                    "video_frame" => {
-                        let Some(entity_id) = media_source_entity(
-                            &metadata.parameters,
-                            standalone_media_entity.as_deref(),
-                        ) else {
-                            video_emit_metrics.record_error();
-                            tracing::debug!("skipping video frame without a rover identity");
-                            continue;
-                        };
-                        // Extract metadata (added by video-encoder)
-                        let width = metadata
-                            .parameters
-                            .get("width")
-                            .and_then(|v| match v {
-                                dora_node_api::Parameter::Integer(i) => Some(*i as u32),
-                                _ => None,
-                            })
-                            .unwrap_or(640);
-
-                        let height = metadata
-                            .parameters
-                            .get("height")
-                            .and_then(|v| match v {
-                                dora_node_api::Parameter::Integer(i) => Some(*i as u32),
-                                _ => None,
-                            })
-                            .unwrap_or(480);
-
-                        let codec = metadata
-                            .parameters
-                            .get("codec")
-                            .and_then(|v| match v {
-                                dora_node_api::Parameter::String(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "jpeg".to_string());
-
-                        let capture_frame_id =
-                            metadata
-                                .parameters
-                                .get("frame_id")
-                                .and_then(|value| match value {
-                                    dora_node_api::Parameter::Integer(value) => {
-                                        u64::try_from(*value).ok()
-                                    }
-                                    _ => None,
-                                });
-                        let capture_timestamp_ms = metadata
-                            .parameters
-                            .get("capture_timestamp_ms")
-                            .and_then(|value| match value {
-                                dora_node_api::Parameter::Integer(value) => {
-                                    u64::try_from(*value).ok()
-                                }
-                                _ => None,
-                            });
-
-                        // Get pre-encoded JPEG data from video-encoder (sent as BinaryArray)
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let emit_started = Instant::now();
-                                let jpeg_data = binary_array.value(0);
-
-                                let (Some(capture_frame_id), Some(capture_timestamp_ms)) =
-                                    (capture_frame_id, capture_timestamp_ms)
-                                else {
-                                    video_emit_metrics.record_error();
-                                    tracing::error!("video frame missing capture identity");
-                                    continue;
-                                };
-                                let observation =
-                                    if let Some(sequence) = video_sequences.get_mut(entity_id) {
-                                        sequence.observe(capture_frame_id)
-                                    } else {
-                                        video_sequences
-                                            .entry(entity_id.to_owned())
-                                            .or_default()
-                                            .observe(capture_frame_id)
-                                    };
-                                match observation {
-                                    Ok(missing) => video_emit_metrics.record_drops(missing),
-                                    Err(()) => video_emit_metrics.record_error(),
-                                }
-                                let frame_age_ms = capture_age_ms(capture_timestamp_ms)
-                                    .unwrap_or_else(|| {
-                                        video_emit_metrics.record_error();
-                                        0
-                                    });
-                                video_age_metrics.record(Duration::from_millis(frame_age_ms), 0);
-
-                                tracing::debug!(
-                                    "Received pre-encoded frame {}: {}x{} {} ({} bytes)",
-                                    capture_frame_id,
-                                    width,
-                                    height,
-                                    codec,
-                                    jpeg_data.len()
+                            Err(error) => {
+                                record_audio_error(
+                                    &mut audio_emit_metrics,
+                                    &mut audio_errors.input,
                                 );
-
-                                if let Err(reason) = validate_browser_jpeg_payload(jpeg_data) {
-                                    video_emit_metrics.record_error();
-                                    tracing::warn!(
-                                        reason,
-                                        frame_id = capture_frame_id,
-                                        bytes = jpeg_data.len(),
-                                        head = ?jpeg_data.get(..jpeg_data.len().min(4)),
-                                        tail = ?jpeg_data.get(jpeg_data.len().saturating_sub(4)..),
-                                        "rejected invalid browser jpeg payload"
-                                    );
-                                    continue;
-                                }
-
-                                if let Ok(clients) = state_for_video.video_clients.lock() {
-                                    let namespace = io_for_video
-                                        .lock()
-                                        .unwrap()
-                                        .as_ref()
-                                        .and_then(|io| io.of("/"));
-                                    if let Some(namespace) = namespace {
-                                        let mut frame_data = None;
-                                        for client in clients
-                                            .iter()
-                                            .filter(|client| client.views_video_from(entity_id))
-                                        {
-                                            if !client.video_frame_due() {
-                                                client.mark_frame_dropped();
-                                                video_emit_metrics.record_drop();
-                                                continue;
-                                            }
-                                            client.mark_video_sent();
-                                            if let Some(socket) =
-                                                client.socket_id.parse().ok().and_then(
-                                                    |socket_id| namespace.get_socket(socket_id),
-                                                )
-                                            {
-                                                let data = frame_data.get_or_insert_with(|| {
-                                                    browser_video_frame_payload(
-                                                        capture_timestamp_ms,
-                                                        capture_frame_id,
-                                                        width,
-                                                        height,
-                                                        &codec,
-                                                    )
-                                                });
-                                                match socket
-                                                    .bin(vec![jpeg_data.to_vec()])
-                                                    .emit("video_frame", &*data)
-                                                {
-                                                    Ok(()) => video_emit_metrics.record(
-                                                        emit_started.elapsed(),
-                                                        jpeg_data.len(),
-                                                    ),
-                                                    Err(error) => {
-                                                        video_emit_metrics.record_error();
-                                                        tracing::warn!(%error, "video frame emit failed");
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(snapshot) = video_emit_metrics.snapshot_if_due() {
-                                    let frame_age_ms = capture_age_ms(capture_timestamp_ms)
-                                        .unwrap_or_else(|| {
-                                            video_emit_metrics.record_error();
-                                            0
-                                        });
+                                tracing::warn!(%error, "rejected invalid browser audio frame");
+                                if let Some(snapshot) = audio_emit_metrics.snapshot_if_due() {
                                     tracing::info!(
-                                        metric = "video_pipeline",
-                                        stage = "web_emit",
-                                        frame_id = capture_frame_id,
-                                        frame_age_ms,
+                                        metric = "audio_pipeline",
+                                        stage = "web_socket_emit",
                                         count = snapshot.count,
                                         bytes = snapshot.bytes,
                                         drops = snapshot.drops,
@@ -3767,83 +3566,232 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         max_us = snapshot.max_us
                                     );
                                 }
-                                if let Some(snapshot) = video_age_metrics.snapshot_if_due() {
-                                    tracing::info!(
-                                        metric = "video_pipeline",
-                                        stage = "web_receive_age",
-                                        count = snapshot.count,
-                                        p50_us = snapshot.p50_us,
-                                        p95_us = snapshot.p95_us,
-                                        p99_us = snapshot.p99_us,
-                                        max_us = snapshot.max_us
-                                    );
-                                }
                             }
-                        } else {
-                            tracing::error!("Invalid video frame data type (expected BinaryArray from video-encoder)");
                         }
+                    } else {
+                        record_audio_error(&mut audio_emit_metrics, &mut audio_errors.input);
+                        tracing::error!("Invalid audio frame data type (expected BinaryArray)");
                     }
-                    "detections" => {
-                        // Handle detection frames from object_detector
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let detection_data = binary_array.value(0);
+                }
+                "video_frame" => {
+                    let Some(entity_id) = media_source_entity(
+                        &metadata.parameters,
+                        standalone_media_entity.as_deref(),
+                    ) else {
+                        video_emit_metrics.record_error();
+                        tracing::debug!("skipping video frame without a rover identity");
+                        continue;
+                    };
+                    // Extract metadata (added by video-encoder)
+                    let width = metadata
+                        .parameters
+                        .get("width")
+                        .and_then(|v| match v {
+                            dora_node_api::Parameter::Integer(i) => Some(*i as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(640);
 
-                                // Deserialize DetectionFrame
-                                match serde_json::from_slice::<DetectionFrame>(detection_data) {
-                                    Ok(detection_frame) => {
-                                        // Forward detections to all connected clients
-                                        if let Ok(_clients) = state_for_video.video_clients.lock() {
-                                            if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                                // Emit to all clients via Socket.IO
-                                                let _ = io.of("/").unwrap().emit(
-                                                    "detections",
-                                                    serde_json::to_value(&detection_frame).unwrap(),
-                                                );
-                                                tracing::info!(
-                                                    event = "detections_forwarded",
-                                                    frame_id = detection_frame.frame_id,
-                                                    object_count = detection_frame.detections.len(),
-                                                    width = detection_frame.width,
-                                                    height = detection_frame.height
-                                                );
+                    let height = metadata
+                        .parameters
+                        .get("height")
+                        .and_then(|v| match v {
+                            dora_node_api::Parameter::Integer(i) => Some(*i as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(480);
+
+                    let codec = metadata
+                        .parameters
+                        .get("codec")
+                        .and_then(|v| match v {
+                            dora_node_api::Parameter::String(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "jpeg".to_string());
+
+                    let capture_frame_id =
+                        metadata
+                            .parameters
+                            .get("frame_id")
+                            .and_then(|value| match value {
+                                dora_node_api::Parameter::Integer(value) => {
+                                    u64::try_from(*value).ok()
+                                }
+                                _ => None,
+                            });
+                    let capture_timestamp_ms = metadata
+                        .parameters
+                        .get("capture_timestamp_ms")
+                        .and_then(|value| match value {
+                            dora_node_api::Parameter::Integer(value) => u64::try_from(*value).ok(),
+                            _ => None,
+                        });
+
+                    // Get pre-encoded JPEG data from video-encoder (sent as BinaryArray)
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let emit_started = Instant::now();
+                            let jpeg_data = binary_array.value(0);
+
+                            let (Some(capture_frame_id), Some(capture_timestamp_ms)) =
+                                (capture_frame_id, capture_timestamp_ms)
+                            else {
+                                video_emit_metrics.record_error();
+                                tracing::error!("video frame missing capture identity");
+                                continue;
+                            };
+                            let observation =
+                                if let Some(sequence) = video_sequences.get_mut(entity_id) {
+                                    sequence.observe(capture_frame_id)
+                                } else {
+                                    video_sequences
+                                        .entry(entity_id.to_owned())
+                                        .or_default()
+                                        .observe(capture_frame_id)
+                                };
+                            match observation {
+                                Ok(missing) => video_emit_metrics.record_drops(missing),
+                                Err(()) => video_emit_metrics.record_error(),
+                            }
+                            let frame_age_ms =
+                                capture_age_ms(capture_timestamp_ms).unwrap_or_else(|| {
+                                    video_emit_metrics.record_error();
+                                    0
+                                });
+                            video_age_metrics.record(Duration::from_millis(frame_age_ms), 0);
+
+                            tracing::debug!(
+                                "Received pre-encoded frame {}: {}x{} {} ({} bytes)",
+                                capture_frame_id,
+                                width,
+                                height,
+                                codec,
+                                jpeg_data.len()
+                            );
+
+                            if let Err(reason) = validate_browser_jpeg_payload(jpeg_data) {
+                                video_emit_metrics.record_error();
+                                tracing::warn!(
+                                    reason,
+                                    frame_id = capture_frame_id,
+                                    bytes = jpeg_data.len(),
+                                    head = ?jpeg_data.get(..jpeg_data.len().min(4)),
+                                    tail = ?jpeg_data.get(jpeg_data.len().saturating_sub(4)..),
+                                    "rejected invalid browser jpeg payload"
+                                );
+                                continue;
+                            }
+
+                            if let Ok(clients) = state_for_video.video_clients.lock() {
+                                let namespace = io_for_video
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .and_then(|io| io.of("/"));
+                                if let Some(namespace) = namespace {
+                                    let mut frame_data = None;
+                                    for client in clients
+                                        .iter()
+                                        .filter(|client| client.views_video_from(entity_id))
+                                    {
+                                        if !client.video_frame_due() {
+                                            client.mark_frame_dropped();
+                                            video_emit_metrics.record_drop();
+                                            continue;
+                                        }
+                                        client.mark_video_sent();
+                                        if let Some(socket) =
+                                            client.socket_id.parse().ok().and_then(|socket_id| {
+                                                namespace.get_socket(socket_id)
+                                            })
+                                        {
+                                            let data = frame_data.get_or_insert_with(|| {
+                                                browser_video_frame_payload(
+                                                    capture_timestamp_ms,
+                                                    capture_frame_id,
+                                                    width,
+                                                    height,
+                                                    &codec,
+                                                )
+                                            });
+                                            match socket
+                                                .bin(vec![jpeg_data.to_vec()])
+                                                .emit("video_frame", &*data)
+                                            {
+                                                Ok(()) => video_emit_metrics.record(
+                                                    emit_started.elapsed(),
+                                                    jpeg_data.len(),
+                                                ),
+                                                Err(error) => {
+                                                    video_emit_metrics.record_error();
+                                                    tracing::warn!(%error, "video frame emit failed");
+                                                }
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        tracing::error!("Failed to deserialize detections: {}", e);
-                                    }
                                 }
-                            } else {
-                                tracing::warn!("Received empty detections payload from Dora input");
                             }
-                        } else {
-                            tracing::error!(
-                                "Invalid detections data type (expected BinaryArray from gst-camera)"
-                            );
+                            if let Some(snapshot) = video_emit_metrics.snapshot_if_due() {
+                                let frame_age_ms = capture_age_ms(capture_timestamp_ms)
+                                    .unwrap_or_else(|| {
+                                        video_emit_metrics.record_error();
+                                        0
+                                    });
+                                tracing::info!(
+                                    metric = "video_pipeline",
+                                    stage = "web_emit",
+                                    frame_id = capture_frame_id,
+                                    frame_age_ms,
+                                    count = snapshot.count,
+                                    bytes = snapshot.bytes,
+                                    drops = snapshot.drops,
+                                    errors = snapshot.errors,
+                                    p50_us = snapshot.p50_us,
+                                    p95_us = snapshot.p95_us,
+                                    p99_us = snapshot.p99_us,
+                                    max_us = snapshot.max_us
+                                );
+                            }
+                            if let Some(snapshot) = video_age_metrics.snapshot_if_due() {
+                                tracing::info!(
+                                    metric = "video_pipeline",
+                                    stage = "web_receive_age",
+                                    count = snapshot.count,
+                                    p50_us = snapshot.p50_us,
+                                    p95_us = snapshot.p95_us,
+                                    p99_us = snapshot.p99_us,
+                                    max_us = snapshot.max_us
+                                );
+                            }
                         }
+                    } else {
+                        tracing::error!("Invalid video frame data type (expected BinaryArray from video-encoder)");
                     }
-                    "tracked_detections" => {
-                        // Handle tracked detection frames from object_tracker
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let detection_data = binary_array.value(0);
+                }
+                "detections" => {
+                    // Handle detection frames from object_detector
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let detection_data = binary_array.value(0);
 
-                                // Deserialize DetectionFrame with tracking IDs
-                                match serde_json::from_slice::<DetectionFrame>(detection_data) {
-                                    Ok(detection_frame) => {
-                                        // Forward tracked detections to all connected clients
+                            // Deserialize DetectionFrame
+                            match serde_json::from_slice::<DetectionFrame>(detection_data) {
+                                Ok(detection_frame) => {
+                                    // Forward detections to all connected clients
+                                    if let Ok(_clients) = state_for_video.video_clients.lock() {
                                         if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                            // Emit to all clients via Socket.IO
                                             let _ = io.of("/").unwrap().emit(
-                                                "tracked_detections",
+                                                "detections",
                                                 serde_json::to_value(&detection_frame).unwrap(),
                                             );
                                             tracing::info!(
-                                                event = "tracked_detections_forwarded",
+                                                event = "detections_forwarded",
                                                 frame_id = detection_frame.frame_id,
                                                 object_count = detection_frame.detections.len(),
                                                 width = detection_frame.width,
@@ -3851,746 +3799,370 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             );
                                         }
                                     }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to deserialize tracked detections: {}",
-                                            e
+                                }
+                                Err(e) => {
+                                    tracing::error!("Failed to deserialize detections: {}", e);
+                                }
+                            }
+                        } else {
+                            tracing::warn!("Received empty detections payload from Dora input");
+                        }
+                    } else {
+                        tracing::error!(
+                            "Invalid detections data type (expected BinaryArray from gst-camera)"
+                        );
+                    }
+                }
+                "tracked_detections" => {
+                    // Handle tracked detection frames from object_tracker
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let detection_data = binary_array.value(0);
+
+                            // Deserialize DetectionFrame with tracking IDs
+                            match serde_json::from_slice::<DetectionFrame>(detection_data) {
+                                Ok(detection_frame) => {
+                                    // Forward tracked detections to all connected clients
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        let _ = io.of("/").unwrap().emit(
+                                            "tracked_detections",
+                                            serde_json::to_value(&detection_frame).unwrap(),
+                                        );
+                                        tracing::info!(
+                                            event = "tracked_detections_forwarded",
+                                            frame_id = detection_frame.frame_id,
+                                            object_count = detection_frame.detections.len(),
+                                            width = detection_frame.width,
+                                            height = detection_frame.height
                                         );
                                     }
                                 }
-                            } else {
-                                tracing::warn!(
-                                    "Received empty tracked_detections payload from Dora input"
-                                );
+                                Err(e) => {
+                                    tracing::error!(
+                                        "Failed to deserialize tracked detections: {}",
+                                        e
+                                    );
+                                }
                             }
                         } else {
-                            tracing::error!(
+                            tracing::warn!(
+                                "Received empty tracked_detections payload from Dora input"
+                            );
+                        }
+                    } else {
+                        tracing::error!(
                                 "Invalid tracked_detections data type (expected BinaryArray from gst-camera)"
                             );
-                        }
                     }
-                    "tracking_telemetry" => {
-                        // Handle tracking telemetry from object_tracker
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let telemetry_data = binary_array.value(0);
+                }
+                "tracking_telemetry" => {
+                    // Handle tracking telemetry from object_tracker
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let telemetry_data = binary_array.value(0);
 
-                                // Deserialize TrackingTelemetry
-                                match serde_json::from_slice::<TrackingTelemetry>(telemetry_data) {
-                                    Ok(telemetry) => {
-                                        // Forward telemetry to all connected clients
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            let _ = io.of("/").unwrap().emit(
-                                                "tracking_telemetry",
-                                                serde_json::to_value(&telemetry).unwrap(),
-                                            );
-                                            tracing::info!(
-                                                event = "tracking_telemetry_forwarded",
-                                                state = ?telemetry.state,
-                                                has_target = telemetry.target.is_some(),
-                                                control_mode = ?telemetry.control_mode,
-                                                timestamp = telemetry.timestamp
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to deserialize tracking telemetry: {}",
-                                            e
+                            // Deserialize TrackingTelemetry
+                            match serde_json::from_slice::<TrackingTelemetry>(telemetry_data) {
+                                Ok(telemetry) => {
+                                    // Forward telemetry to all connected clients
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        let _ = io.of("/").unwrap().emit(
+                                            "tracking_telemetry",
+                                            serde_json::to_value(&telemetry).unwrap(),
+                                        );
+                                        tracing::info!(
+                                            event = "tracking_telemetry_forwarded",
+                                            state = ?telemetry.state,
+                                            has_target = telemetry.target.is_some(),
+                                            control_mode = ?telemetry.control_mode,
+                                            timestamp = telemetry.timestamp
                                         );
                                     }
                                 }
-                            } else {
-                                tracing::warn!(
-                                    "Received empty tracking_telemetry payload from Dora input"
-                                );
+                                Err(e) => {
+                                    tracing::error!(
+                                        "Failed to deserialize tracking telemetry: {}",
+                                        e
+                                    );
+                                }
                             }
                         } else {
-                            tracing::error!(
-                                "Invalid tracking_telemetry data type (expected BinaryArray from gst-camera)"
+                            tracing::warn!(
+                                "Received empty tracking_telemetry payload from Dora input"
                             );
                         }
+                    } else {
+                        tracing::error!(
+                                "Invalid tracking_telemetry data type (expected BinaryArray from gst-camera)"
+                            );
                     }
-                    "servo_telemetry" => {
-                        // Handle servo telemetry from visual-servo-controller
-                        // This includes distance estimation and control mode (auto/manual)
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let telemetry_data = binary_array.value(0);
+                }
+                "servo_telemetry" => {
+                    // Handle servo telemetry from visual-servo-controller
+                    // This includes distance estimation and control mode (auto/manual)
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let telemetry_data = binary_array.value(0);
 
-                                // Deserialize TrackingTelemetry (with enhanced distance and mode)
-                                match serde_json::from_slice::<TrackingTelemetry>(telemetry_data) {
-                                    Ok(telemetry) => {
-                                        // Forward enhanced telemetry to all connected clients
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            let _ = io.of("/").unwrap().emit(
-                                                "servo_telemetry",
-                                                serde_json::to_value(&telemetry).unwrap(),
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to deserialize servo telemetry: {}",
-                                            e
+                            // Deserialize TrackingTelemetry (with enhanced distance and mode)
+                            match serde_json::from_slice::<TrackingTelemetry>(telemetry_data) {
+                                Ok(telemetry) => {
+                                    // Forward enhanced telemetry to all connected clients
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        let _ = io.of("/").unwrap().emit(
+                                            "servo_telemetry",
+                                            serde_json::to_value(&telemetry).unwrap(),
                                         );
                                     }
+                                }
+                                Err(e) => {
+                                    tracing::error!("Failed to deserialize servo telemetry: {}", e);
                                 }
                             }
                         }
                     }
-                    "transcription" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let transcription_data = binary_array.value(0);
-                                match serde_json::from_slice::<SpeechTranscription>(
-                                    transcription_data,
-                                ) {
-                                    Ok(transcription) => {
-                                        tracing::info!(
-                                            source = ?transcription.source_kind,
-                                            stream_id = %transcription.stream_id,
-                                            utterance_id = %transcription.utterance_id,
-                                            "Final transcription received"
-                                        );
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            if let Some(namespace) = io.of("/") {
-                                                let payload = serde_json::to_value(&transcription)
-                                                    .unwrap_or(Value::Null);
-                                                match state_for_video
-                                                    .stt_bridge
-                                                    .route_transcription(&transcription)
-                                                {
-                                                    TranscriptRoute::Browser { socket_id } => {
-                                                        if !state_for_video
-                                                            .session_registry
-                                                            .is_valid(&socket_id)
-                                                        {
-                                                            tracing::warn!(
-                                                                stream_id = %transcription.stream_id,
-                                                                "Dropping browser transcription for unauthenticated owner"
-                                                            );
-                                                            continue;
-                                                        }
-                                                        let socket =
-                                                            socket_id.parse().ok().and_then(
-                                                                |sid| namespace.get_socket(sid),
-                                                            );
-                                                        if let Some(socket) = socket {
-                                                            if let Err(error) = socket.emit(
-                                                                "voice_command_transcription",
-                                                                payload,
-                                                            ) {
-                                                                tracing::warn!(
-                                                                    %error,
-                                                                    stream_id = %transcription.stream_id,
-                                                                    "Failed to emit private browser transcription"
-                                                                );
-                                                            }
-                                                        } else {
-                                                            tracing::warn!(
-                                                                stream_id = %transcription.stream_id,
-                                                                "Browser transcription owner disconnected before emit"
-                                                            );
-                                                        }
-                                                    }
-                                                    TranscriptRoute::RoverBroadcast => {
-                                                        emit_authenticated(
-                                                            namespace,
-                                                            &state_for_video.session_registry,
-                                                            "transcription",
-                                                            payload,
-                                                        );
-                                                    }
-                                                    TranscriptRoute::Drop(reason) => {
+                }
+                "transcription" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let transcription_data = binary_array.value(0);
+                            match serde_json::from_slice::<SpeechTranscription>(transcription_data)
+                            {
+                                Ok(transcription) => {
+                                    tracing::info!(
+                                        source = ?transcription.source_kind,
+                                        stream_id = %transcription.stream_id,
+                                        utterance_id = %transcription.utterance_id,
+                                        "Final transcription received"
+                                    );
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        if let Some(namespace) = io.of("/") {
+                                            let payload = serde_json::to_value(&transcription)
+                                                .unwrap_or(Value::Null);
+                                            match state_for_video
+                                                .stt_bridge
+                                                .route_transcription(&transcription)
+                                            {
+                                                TranscriptRoute::Browser { socket_id } => {
+                                                    if !state_for_video
+                                                        .session_registry
+                                                        .is_valid(&socket_id)
+                                                    {
                                                         tracing::warn!(
-                                                            %reason,
                                                             stream_id = %transcription.stream_id,
-                                                            "Dropping unroutable transcription"
+                                                            "Dropping browser transcription for unauthenticated owner"
+                                                        );
+                                                        continue;
+                                                    }
+                                                    let socket = socket_id
+                                                        .parse()
+                                                        .ok()
+                                                        .and_then(|sid| namespace.get_socket(sid));
+                                                    if let Some(socket) = socket {
+                                                        if let Err(error) = socket.emit(
+                                                            "voice_command_transcription",
+                                                            payload,
+                                                        ) {
+                                                            tracing::warn!(
+                                                                %error,
+                                                                stream_id = %transcription.stream_id,
+                                                                "Failed to emit private browser transcription"
+                                                            );
+                                                        }
+                                                    } else {
+                                                        tracing::warn!(
+                                                            stream_id = %transcription.stream_id,
+                                                            "Browser transcription owner disconnected before emit"
                                                         );
                                                     }
+                                                }
+                                                TranscriptRoute::RoverBroadcast => {
+                                                    emit_authenticated(
+                                                        namespace,
+                                                        &state_for_video.session_registry,
+                                                        "transcription",
+                                                        payload,
+                                                    );
+                                                }
+                                                TranscriptRoute::Drop(reason) => {
+                                                    tracing::warn!(
+                                                        %reason,
+                                                        stream_id = %transcription.stream_id,
+                                                        "Dropping unroutable transcription"
+                                                    );
                                                 }
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to deserialize transcription: {}",
-                                            e
-                                        );
-                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!("Failed to deserialize transcription: {}", e);
                                 }
                             }
                         }
                     }
-                    "stt_status" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                match serde_json::from_slice::<SttStatus>(binary_array.value(0)) {
-                                    Ok(status) => {
-                                        state_for_video.stt_bridge.cache_status(status.clone());
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            if let Some(namespace) = io.of("/") {
-                                                emit_authenticated(
-                                                    namespace,
-                                                    &state_for_video.session_registry,
-                                                    "stt_status",
-                                                    serde_json::to_value(status)
-                                                        .unwrap_or(Value::Null),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(%error, "Failed to deserialize STT status");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "voice_status" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                match serde_json::from_slice::<VoiceStatus>(binary_array.value(0)) {
-                                    Ok(status) => {
-                                        if let Err(error) = status.validate() {
-                                            tracing::warn!(%error, "Rejected invalid voice status");
-                                            continue;
-                                        }
-                                        let accepted = {
-                                            let mut runtime =
-                                                state_for_video.voice_runtime.lock().unwrap();
-                                            runtime.record_voice_status(status.clone())
-                                        };
-                                        if !accepted {
-                                            tracing::debug!(
-                                                entity_id = %status.entity_id,
-                                                revision = status.applied_revision,
-                                                timestamp = status.timestamp,
-                                                "Ignored stale voice status"
-                                            );
-                                            continue;
-                                        }
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            if let Some(namespace) = io.of("/") {
-                                                emit_authenticated(
-                                                    namespace,
-                                                    &state_for_video.session_registry,
-                                                    "voice_status",
-                                                    serde_json::to_value(&status)
-                                                        .unwrap_or(Value::Null),
-                                                );
-                                            }
-                                            if let Some(namespace) = io.of("/") {
-                                                let config_state =
-                                                    current_tts_config_state(&state_for_video);
-                                                emit_authenticated(
-                                                    namespace,
-                                                    &state_for_video.session_registry,
-                                                    "tts_config_state",
-                                                    serde_json::to_value(config_state)
-                                                        .unwrap_or(Value::Null),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(
-                                            %error,
-                                            "Failed to deserialize voice status"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "tts_command_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                match serde_json::from_slice::<TtsCommandResult>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(result) => {
-                                        if let Err(error) = result.validate() {
-                                            tracing::warn!(%error, "Rejected invalid TTS result");
-                                            continue;
-                                        }
-                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                            if let Some(namespace) = io.of("/") {
-                                                emit_authenticated(
-                                                    namespace,
-                                                    &state_for_video.session_registry,
-                                                    "tts_command_result",
-                                                    serde_json::to_value(result)
-                                                        .unwrap_or(Value::Null),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(%error, "Failed to deserialize TTS result");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_session_command_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let result = match serde_json::from_slice::<
-                                    RecordingSessionCommandResult,
-                                >(
-                                    binary_array.value(0)
-                                ) {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed recording command result");
-                                        continue;
-                                    }
-                                };
-                                if let Err(error) = result.validate() {
-                                    tracing::warn!(%error, "rejected invalid recording command result");
-                                    continue;
-                                }
-                                let scheduled_effects = state_for_video
-                                    .scheduled_coordinator
-                                    .lock()
-                                    .map(|mut coordinator| coordinator.recorder_result(&result))
-                                    .unwrap_or_default();
-                                apply_scheduled_effects(&state_for_video, scheduled_effects);
-                                if !result.accepted {
-                                    release_recording_demand(&state_for_video, &result.request_id);
-                                }
-                                if let Some(pending) =
-                                    state_for_video.recording.take(&result.request_id)
-                                {
-                                    if let Ok(payload) = serde_json::to_value(&result) {
-                                        if let Some(io) =
-                                            io_for_video.lock().ok().and_then(|io| io.clone())
-                                        {
-                                            emit_recording_to_owner(
-                                                &io,
-                                                &state_for_video,
-                                                &pending.socket_id,
-                                                "recording_session_command_result",
-                                                payload,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_session_status" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let status = match serde_json::from_slice::<RecordingSessionStatus>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(status) => status,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed recording status");
-                                        continue;
-                                    }
-                                };
-                                if let Err(error) = status.validate() {
-                                    tracing::warn!(%error, "rejected invalid recording status");
-                                    continue;
-                                }
-                                if matches!(
-                                    status.state,
-                                    RecordingSessionState::Starting
-                                        | RecordingSessionState::Recording
-                                        | RecordingSessionState::Stopping
-                                ) {
-                                    if status.state == RecordingSessionState::Starting {
-                                        rename_recording_demand(
-                                            &state_for_video,
-                                            &status.request_id,
-                                            &status.recording_id,
-                                        );
-                                    }
-                                    state_for_video
-                                        .recording
-                                        .remember_active(&status.recording_id, &status.entity_id);
-                                } else {
-                                    release_recording_demand(
-                                        &state_for_video,
-                                        &status.recording_id,
-                                    );
-                                    state_for_video
-                                        .recording
-                                        .forget_active(&status.recording_id);
-                                }
-                                let status_changed =
-                                    state_for_video.recording.cache_status(status.clone());
-                                let scheduled_effects = state_for_video
-                                    .scheduled_coordinator
-                                    .lock()
-                                    .map(|mut coordinator| {
-                                        coordinator
-                                            .recorder_status(&status.recording_id, status.state)
-                                    })
-                                    .unwrap_or_default();
-                                apply_scheduled_effects(&state_for_video, scheduled_effects);
-                                if status_changed {
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
+                }
+                "stt_status" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            match serde_json::from_slice::<SttStatus>(binary_array.value(0)) {
+                                Ok(status) => {
+                                    state_for_video.stt_bridge.cache_status(status.clone());
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
                                         if let Some(namespace) = io.of("/") {
                                             emit_authenticated(
                                                 namespace,
                                                 &state_for_video.session_registry,
-                                                "recording_session_status",
+                                                "stt_status",
                                                 serde_json::to_value(status).unwrap_or(Value::Null),
                                             );
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-                    "scheduled_recording_intent" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                match serde_json::from_slice::<ScheduledRecordingIntent>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(intent) => {
-                                        let effects = state_for_video
-                                            .scheduled_coordinator
-                                            .lock()
-                                            .map(|mut coordinator| coordinator.apply(intent))
-                                            .unwrap_or_default();
-                                        apply_scheduled_effects(&state_for_video, effects);
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed scheduled recording intent")
-                                    }
+                                Err(error) => {
+                                    tracing::error!(%error, "Failed to deserialize STT status");
                                 }
                             }
                         }
                     }
-                    "recording_schedule_command_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(result) =
-                                    serde_json::from_slice::<RecordingScheduleCommandResult>(
-                                        binary_array.value(0),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                if result.validate().is_err() {
-                                    continue;
-                                }
-                                if let Some(pending) =
-                                    state_for_video.schedule.take(&result.request_id)
-                                {
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
-                                        emit_recording_to_owner(
-                                            &io,
-                                            &state_for_video,
-                                            &pending.socket_id,
-                                            "recording_schedule_command_result",
-                                            serde_json::to_value(result).unwrap_or(Value::Null),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_schedule_snapshot" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(snapshot) =
-                                    serde_json::from_slice::<RecordingScheduleSnapshot>(
-                                        binary_array.value(0),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                if snapshot.validate().is_err() {
-                                    continue;
-                                }
-                                if let Some(pending) =
-                                    state_for_video.schedule.take(&snapshot.request_id)
-                                {
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
-                                        emit_recording_to_owner(
-                                            &io,
-                                            &state_for_video,
-                                            &pending.socket_id,
-                                            "recording_schedule_snapshot",
-                                            serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_occurrence_status" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(occurrence) = serde_json::from_slice::<RecordingOccurrence>(
-                                    binary_array.value(0),
-                                ) else {
-                                    continue;
-                                };
-                                if occurrence.validate().is_err() {
-                                    continue;
-                                }
-                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
-                                {
-                                    if let Some(namespace) = io.of("/") {
-                                        emit_authenticated(
-                                            namespace,
-                                            &state_for_video.session_registry,
-                                            "recording_occurrence_status",
-                                            serde_json::to_value(occurrence).unwrap_or(Value::Null),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_scheduler_status" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(status) = serde_json::from_slice::<RecordingSchedulerStatus>(
-                                    binary_array.value(0),
-                                ) else {
-                                    continue;
-                                };
-                                if status.protocol_version
-                                    != robo_rover_lib::RECORDING_SCHEDULE_PROTOCOL_VERSION
-                                {
-                                    continue;
-                                }
-                                let ready = status.readiness == RecordingSchedulerReadiness::Ready;
-                                state_for_video.schedule.set_ready(ready);
-                                tracing::info!(
-                                    scheduler_ready = ready,
-                                    readiness = ?status.readiness,
-                                    "recording scheduler status updated"
-                                );
-                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
-                                {
-                                    if let Some(namespace) = io.of("/") {
-                                        emit_authenticated(
-                                            namespace,
-                                            &state_for_video.session_registry,
-                                            "recording_scheduler_status",
-                                            serde_json::to_value(status).unwrap_or(Value::Null),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_reconciliation_request" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(request) =
-                                    serde_json::from_slice::<RecordingReconciliationRequest>(
-                                        binary_array.value(0),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                if request.validate().is_ok() {
-                                    if let Ok(bytes) = serde_json::to_vec(&request) {
-                                        if let Ok(mut node) = node_handle.lock() {
-                                            let _ = node.send_output(
-                                                reconciliation_request_output.clone(),
-                                                Default::default(),
-                                                BinaryArray::from_vec(vec![bytes.as_slice()]),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_reconciliation_snapshot" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(snapshot) =
-                                    serde_json::from_slice::<RecordingReconciliationSnapshot>(
-                                        binary_array.value(0),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                if snapshot.validate().is_ok() {
-                                    let effects = state_for_video
-                                        .scheduled_coordinator
-                                        .lock()
-                                        .map(|mut coordinator| {
-                                            coordinator.reconcile_snapshot(&snapshot)
-                                        })
-                                        .unwrap_or_default();
-                                    apply_scheduled_effects(&state_for_video, effects);
-                                    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-                                        if let Ok(mut node) = node_handle.lock() {
-                                            let _ = node.send_output(
-                                                reconciliation_snapshot_output.clone(),
-                                                Default::default(),
-                                                BinaryArray::from_vec(vec![bytes.as_slice()]),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_scheduler_manual_suppression_ack" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() == 1 {
-                                let Ok(feedback) =
-                                    serde_json::from_slice::<RecordingCoordinatorFeedback>(
-                                        binary_array.value(0),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                let effects = state_for_video
-                                    .scheduled_coordinator
-                                    .lock()
-                                    .map(|mut coordinator| {
-                                        coordinator.manual_suppression_persisted(&feedback)
-                                    })
-                                    .unwrap_or_default();
-                                apply_scheduled_effects(&state_for_video, effects);
-                            }
-                        }
-                    }
-                    "recording_clip_list_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let result = match serde_json::from_slice::<RecordingClipQueryResult>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed recording clip result");
+                }
+                "voice_status" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            match serde_json::from_slice::<VoiceStatus>(binary_array.value(0)) {
+                                Ok(status) => {
+                                    if let Err(error) = status.validate() {
+                                        tracing::warn!(%error, "Rejected invalid voice status");
                                         continue;
                                     }
-                                };
-                                if let Err(error) = result.validate() {
-                                    tracing::warn!(%error, "rejected invalid recording clip result");
-                                    continue;
-                                }
-                                if let Some(pending) =
-                                    state_for_video.recording.take(&result.request_id)
-                                {
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
-                                        emit_recording_to_owner(
-                                            &io,
-                                            &state_for_video,
-                                            &pending.socket_id,
-                                            "recording_clip_list_result",
-                                            serde_json::to_value(result).unwrap_or(Value::Null),
+                                    let accepted = {
+                                        let mut runtime =
+                                            state_for_video.voice_runtime.lock().unwrap();
+                                        runtime.record_voice_status(status.clone())
+                                    };
+                                    if !accepted {
+                                        tracing::debug!(
+                                            entity_id = %status.entity_id,
+                                            revision = status.applied_revision,
+                                            timestamp = status.timestamp,
+                                            "Ignored stale voice status"
                                         );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "recording_playback_clip_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let result = match serde_json::from_slice::<RecordingClipQueryResult>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed playback lookup result");
                                         continue;
                                     }
-                                };
-                                if let Err(error) = result.validate() {
-                                    tracing::warn!(%error, "rejected invalid playback lookup result");
-                                    continue;
-                                }
-                                if let Some(pending) =
-                                    state_for_video.recording.take(&result.request_id)
-                                {
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
-                                        let payload = if result.accepted && result.clips.len() == 1
-                                        {
-                                            match state_for_video
-                                                .recording_access
-                                                .issue(&result.request_id, &result.clips[0])
-                                            {
-                                                Ok(ticket) => serde_json::to_value(ticket)
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        if let Some(namespace) = io.of("/") {
+                                            emit_authenticated(
+                                                namespace,
+                                                &state_for_video.session_registry,
+                                                "voice_status",
+                                                serde_json::to_value(&status)
                                                     .unwrap_or(Value::Null),
-                                                Err(error) => serde_json::json!({
-                                                    "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-                                                    "request_id": result.request_id,
-                                                    "accepted": false,
-                                                    "reason_code": "storage_unavailable",
-                                                    "detail": error.chars().take(256).collect::<String>(),
-                                                }),
-                                            }
-                                        } else {
-                                            serde_json::json!({
-                                                "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
-                                                "request_id": result.request_id,
-                                                "accepted": false,
-                                                "reason_code": result.reason_code.map(|code| serde_json::to_value(code).unwrap_or(Value::Null)).unwrap_or(serde_json::json!("not_found")),
-                                                "detail": result.detail,
-                                            })
-                                        };
+                                            );
+                                        }
+                                        if let Some(namespace) = io.of("/") {
+                                            let config_state =
+                                                current_tts_config_state(&state_for_video);
+                                            emit_authenticated(
+                                                namespace,
+                                                &state_for_video.session_registry,
+                                                "tts_config_state",
+                                                serde_json::to_value(config_state)
+                                                    .unwrap_or(Value::Null),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        %error,
+                                        "Failed to deserialize voice status"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "tts_command_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            match serde_json::from_slice::<TtsCommandResult>(binary_array.value(0))
+                            {
+                                Ok(result) => {
+                                    if let Err(error) = result.validate() {
+                                        tracing::warn!(%error, "Rejected invalid TTS result");
+                                        continue;
+                                    }
+                                    if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                        if let Some(namespace) = io.of("/") {
+                                            emit_authenticated(
+                                                namespace,
+                                                &state_for_video.session_registry,
+                                                "tts_command_result",
+                                                serde_json::to_value(result).unwrap_or(Value::Null),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::error!(%error, "Failed to deserialize TTS result");
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_session_command_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let result = match serde_json::from_slice::<RecordingSessionCommandResult>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed recording command result");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = result.validate() {
+                                tracing::warn!(%error, "rejected invalid recording command result");
+                                continue;
+                            }
+                            let scheduled_effects = state_for_video
+                                .scheduled_coordinator
+                                .lock()
+                                .map(|mut coordinator| coordinator.recorder_result(&result))
+                                .unwrap_or_default();
+                            apply_scheduled_effects(&state_for_video, scheduled_effects);
+                            if !result.accepted {
+                                release_recording_demand(&state_for_video, &result.request_id);
+                            }
+                            if let Some(pending) =
+                                state_for_video.recording.take(&result.request_id)
+                            {
+                                if let Ok(payload) = serde_json::to_value(&result) {
+                                    if let Some(io) =
+                                        io_for_video.lock().ok().and_then(|io| io.clone())
+                                    {
                                         emit_recording_to_owner(
                                             &io,
                                             &state_for_video,
                                             &pending.socket_id,
-                                            "recording_playback_ticket_result",
+                                            "recording_session_command_result",
                                             payload,
                                         );
                                     }
@@ -4598,66 +4170,447 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    "recording_delete_result" => {
-                        if let Some(binary_array) =
-                            data.as_array().as_any().downcast_ref::<BinaryArray>()
-                        {
-                            if binary_array.len() > 0 {
-                                let result = match serde_json::from_slice::<RecordingDeleteResult>(
-                                    binary_array.value(0),
-                                ) {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "rejected malformed recording delete result");
-                                        continue;
-                                    }
-                                };
-                                if let Err(error) = result.validate() {
-                                    tracing::warn!(%error, "rejected invalid recording delete result");
+                }
+                "recording_session_status" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let status = match serde_json::from_slice::<RecordingSessionStatus>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(status) => status,
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed recording status");
                                     continue;
                                 }
-                                if let Some(pending) =
-                                    state_for_video.recording.take(&result.request_id)
+                            };
+                            if let Err(error) = status.validate() {
+                                tracing::warn!(%error, "rejected invalid recording status");
+                                continue;
+                            }
+                            if matches!(
+                                status.state,
+                                RecordingSessionState::Starting
+                                    | RecordingSessionState::Recording
+                                    | RecordingSessionState::Stopping
+                            ) {
+                                if status.state == RecordingSessionState::Starting {
+                                    rename_recording_demand(
+                                        &state_for_video,
+                                        &status.request_id,
+                                        &status.recording_id,
+                                    );
+                                }
+                                state_for_video
+                                    .recording
+                                    .remember_active(&status.recording_id, &status.entity_id);
+                            } else {
+                                release_recording_demand(&state_for_video, &status.recording_id);
+                                state_for_video
+                                    .recording
+                                    .forget_active(&status.recording_id);
+                            }
+                            let status_changed =
+                                state_for_video.recording.cache_status(status.clone());
+                            let scheduled_effects = state_for_video
+                                .scheduled_coordinator
+                                .lock()
+                                .map(|mut coordinator| {
+                                    coordinator.recorder_status(&status.recording_id, status.state)
+                                })
+                                .unwrap_or_default();
+                            apply_scheduled_effects(&state_for_video, scheduled_effects);
+                            if status_changed {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
                                 {
-                                    if result.accepted {
-                                        if let Some(recording_id) = result.recording_id.as_deref() {
-                                            state_for_video.recording_access.revoke(recording_id);
-                                        }
-                                    }
-                                    if let Some(io) =
-                                        io_for_video.lock().ok().and_then(|io| io.clone())
-                                    {
-                                        emit_recording_to_owner(
-                                            &io,
-                                            &state_for_video,
-                                            &pending.socket_id,
-                                            "recording_delete_result",
-                                            serde_json::to_value(result).unwrap_or(Value::Null),
+                                    if let Some(namespace) = io.of("/") {
+                                        emit_authenticated(
+                                            namespace,
+                                            &state_for_video.session_registry,
+                                            "recording_session_status",
+                                            serde_json::to_value(status).unwrap_or(Value::Null),
                                         );
                                     }
                                 }
                             }
                         }
                     }
-                    "performance_metrics" => {
-                        // Handle performance metrics from performance_monitor
-                        // Only forward if monitoring is enabled
-                        let monitoring_enabled = *state_for_video
-                            .performance_monitoring_enabled
-                            .lock()
-                            .unwrap();
-
-                        if monitoring_enabled {
-                            if let Some(binary_array) =
-                                data.as_array().as_any().downcast_ref::<BinaryArray>()
+                }
+                "scheduled_recording_intent" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            match serde_json::from_slice::<ScheduledRecordingIntent>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(intent) => {
+                                    let effects = state_for_video
+                                        .scheduled_coordinator
+                                        .lock()
+                                        .map(|mut coordinator| coordinator.apply(intent))
+                                        .unwrap_or_default();
+                                    apply_scheduled_effects(&state_for_video, effects);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed scheduled recording intent")
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_schedule_command_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(result) = serde_json::from_slice::<RecordingScheduleCommandResult>(
+                                binary_array.value(0),
+                            ) else {
+                                continue;
+                            };
+                            if result.validate().is_err() {
+                                continue;
+                            }
+                            if let Some(pending) = state_for_video.schedule.take(&result.request_id)
                             {
-                                if binary_array.len() > 0 {
-                                    let metrics_data = binary_array.value(0);
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
+                                    emit_recording_to_owner(
+                                        &io,
+                                        &state_for_video,
+                                        &pending.socket_id,
+                                        "recording_schedule_command_result",
+                                        serde_json::to_value(result).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_schedule_snapshot" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(snapshot) = serde_json::from_slice::<RecordingScheduleSnapshot>(
+                                binary_array.value(0),
+                            ) else {
+                                continue;
+                            };
+                            if snapshot.validate().is_err() {
+                                continue;
+                            }
+                            if let Some(pending) =
+                                state_for_video.schedule.take(&snapshot.request_id)
+                            {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
+                                    emit_recording_to_owner(
+                                        &io,
+                                        &state_for_video,
+                                        &pending.socket_id,
+                                        "recording_schedule_snapshot",
+                                        serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_occurrence_status" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(occurrence) = serde_json::from_slice::<RecordingOccurrence>(
+                                binary_array.value(0),
+                            ) else {
+                                continue;
+                            };
+                            if occurrence.validate().is_err() {
+                                continue;
+                            }
+                            if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone()) {
+                                if let Some(namespace) = io.of("/") {
+                                    emit_authenticated(
+                                        namespace,
+                                        &state_for_video.session_registry,
+                                        "recording_occurrence_status",
+                                        serde_json::to_value(occurrence).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_scheduler_status" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(status) = serde_json::from_slice::<RecordingSchedulerStatus>(
+                                binary_array.value(0),
+                            ) else {
+                                continue;
+                            };
+                            if status.protocol_version
+                                != robo_rover_lib::RECORDING_SCHEDULE_PROTOCOL_VERSION
+                            {
+                                continue;
+                            }
+                            let ready = status.readiness == RecordingSchedulerReadiness::Ready;
+                            state_for_video.schedule.set_ready(ready);
+                            tracing::info!(
+                                scheduler_ready = ready,
+                                readiness = ?status.readiness,
+                                "recording scheduler status updated"
+                            );
+                            if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone()) {
+                                if let Some(namespace) = io.of("/") {
+                                    emit_authenticated(
+                                        namespace,
+                                        &state_for_video.session_registry,
+                                        "recording_scheduler_status",
+                                        serde_json::to_value(status).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_reconciliation_request" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(request) = serde_json::from_slice::<
+                                RecordingReconciliationRequest,
+                            >(binary_array.value(0)) else {
+                                continue;
+                            };
+                            if request.validate().is_ok() {
+                                if let Ok(bytes) = serde_json::to_vec(&request) {
+                                    if let Ok(mut node) = node_handle.lock() {
+                                        let _ = node.send_output(
+                                            reconciliation_request_output.clone(),
+                                            Default::default(),
+                                            BinaryArray::from_vec(vec![bytes.as_slice()]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_reconciliation_snapshot" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(snapshot) = serde_json::from_slice::<
+                                RecordingReconciliationSnapshot,
+                            >(binary_array.value(0)) else {
+                                continue;
+                            };
+                            if snapshot.validate().is_ok() {
+                                let effects = state_for_video
+                                    .scheduled_coordinator
+                                    .lock()
+                                    .map(|mut coordinator| {
+                                        coordinator.reconcile_snapshot(&snapshot)
+                                    })
+                                    .unwrap_or_default();
+                                apply_scheduled_effects(&state_for_video, effects);
+                                if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+                                    if let Ok(mut node) = node_handle.lock() {
+                                        let _ = node.send_output(
+                                            reconciliation_snapshot_output.clone(),
+                                            Default::default(),
+                                            BinaryArray::from_vec(vec![bytes.as_slice()]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_scheduler_manual_suppression_ack" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() == 1 {
+                            let Ok(feedback) = serde_json::from_slice::<RecordingCoordinatorFeedback>(
+                                binary_array.value(0),
+                            ) else {
+                                continue;
+                            };
+                            let effects = state_for_video
+                                .scheduled_coordinator
+                                .lock()
+                                .map(|mut coordinator| {
+                                    coordinator.manual_suppression_persisted(&feedback)
+                                })
+                                .unwrap_or_default();
+                            apply_scheduled_effects(&state_for_video, effects);
+                        }
+                    }
+                }
+                "recording_clip_list_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let result = match serde_json::from_slice::<RecordingClipQueryResult>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed recording clip result");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = result.validate() {
+                                tracing::warn!(%error, "rejected invalid recording clip result");
+                                continue;
+                            }
+                            if let Some(pending) =
+                                state_for_video.recording.take(&result.request_id)
+                            {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
+                                    emit_recording_to_owner(
+                                        &io,
+                                        &state_for_video,
+                                        &pending.socket_id,
+                                        "recording_clip_list_result",
+                                        serde_json::to_value(result).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_playback_clip_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let result = match serde_json::from_slice::<RecordingClipQueryResult>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed playback lookup result");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = result.validate() {
+                                tracing::warn!(%error, "rejected invalid playback lookup result");
+                                continue;
+                            }
+                            if let Some(pending) =
+                                state_for_video.recording.take(&result.request_id)
+                            {
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
+                                    let payload = if result.accepted && result.clips.len() == 1 {
+                                        match state_for_video
+                                            .recording_access
+                                            .issue(&result.request_id, &result.clips[0])
+                                        {
+                                            Ok(ticket) => {
+                                                serde_json::to_value(ticket).unwrap_or(Value::Null)
+                                            }
+                                            Err(error) => serde_json::json!({
+                                                "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+                                                "request_id": result.request_id,
+                                                "accepted": false,
+                                                "reason_code": "storage_unavailable",
+                                                "detail": error.chars().take(256).collect::<String>(),
+                                            }),
+                                        }
+                                    } else {
+                                        serde_json::json!({
+                                            "protocol_version": robo_rover_lib::RECORDING_PROTOCOL_VERSION,
+                                            "request_id": result.request_id,
+                                            "accepted": false,
+                                            "reason_code": result.reason_code.map(|code| serde_json::to_value(code).unwrap_or(Value::Null)).unwrap_or(serde_json::json!("not_found")),
+                                            "detail": result.detail,
+                                        })
+                                    };
+                                    emit_recording_to_owner(
+                                        &io,
+                                        &state_for_video,
+                                        &pending.socket_id,
+                                        "recording_playback_ticket_result",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording_delete_result" => {
+                    if let Some(binary_array) =
+                        data.as_array().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        if binary_array.len() > 0 {
+                            let result = match serde_json::from_slice::<RecordingDeleteResult>(
+                                binary_array.value(0),
+                            ) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(%error, "rejected malformed recording delete result");
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = result.validate() {
+                                tracing::warn!(%error, "rejected invalid recording delete result");
+                                continue;
+                            }
+                            if let Some(pending) =
+                                state_for_video.recording.take(&result.request_id)
+                            {
+                                if result.accepted {
+                                    if let Some(recording_id) = result.recording_id.as_deref() {
+                                        state_for_video.recording_access.revoke(recording_id);
+                                    }
+                                }
+                                if let Some(io) = io_for_video.lock().ok().and_then(|io| io.clone())
+                                {
+                                    emit_recording_to_owner(
+                                        &io,
+                                        &state_for_video,
+                                        &pending.socket_id,
+                                        "recording_delete_result",
+                                        serde_json::to_value(result).unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "performance_metrics" => {
+                    // Handle performance metrics from performance_monitor
+                    // Only forward if monitoring is enabled
+                    let monitoring_enabled = *state_for_video
+                        .performance_monitoring_enabled
+                        .lock()
+                        .unwrap();
 
-                                    // Deserialize SystemMetrics
-                                    match serde_json::from_slice::<SystemMetrics>(metrics_data) {
-                                        Ok(metrics) => {
-                                            tracing::trace!(
+                    if monitoring_enabled {
+                        if let Some(binary_array) =
+                            data.as_array().as_any().downcast_ref::<BinaryArray>()
+                        {
+                            if binary_array.len() > 0 {
+                                let metrics_data = binary_array.value(0);
+
+                                // Deserialize SystemMetrics
+                                match serde_json::from_slice::<SystemMetrics>(metrics_data) {
+                                    Ok(metrics) => {
+                                        tracing::trace!(
                                                 "Performance metrics - CPU: {:.1}%, Memory: {:.0}MB, FPS: {:.1}, Latency: {:.1}ms",
                                                 metrics.total_cpu_percent,
                                                 metrics.total_memory_mb,
@@ -4665,133 +4618,141 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 metrics.end_to_end_latency_ms
                                             );
 
-                                            // Forward metrics to all connected clients
-                                            if let Some(ref io) = *io_for_video.lock().unwrap() {
-                                                let _ = io.of("/").unwrap().emit(
-                                                    "performance_metrics",
-                                                    serde_json::to_value(&metrics).unwrap(),
-                                                );
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::error!(
-                                                "Failed to deserialize performance metrics: {}",
-                                                e
+                                        // Forward metrics to all connected clients
+                                        if let Some(ref io) = *io_for_video.lock().unwrap() {
+                                            let _ = io.of("/").unwrap().emit(
+                                                "performance_metrics",
+                                                serde_json::to_value(&metrics).unwrap(),
                                             );
                                         }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Failed to deserialize performance metrics: {}",
+                                            e
+                                        );
                                     }
                                 }
                             }
                         }
                     }
-                    "power_keepalive" => {
-                        tracing::trace!("Received orchestra power keepalive tick");
-                    }
-                    other => {
-                        tracing::warn!("Unhandled dora input: '{}'", other);
-                    }
-                },
-                Event::Stop(_) => {
-                    let transitions = state_for_video
-                        .media_demand_registry
-                        .lock()
-                        .ok()
-                        .map(|mut registry| registry.shutdown())
-                        .unwrap_or_default();
-                    for control in transitions
-                        .into_iter()
-                        .map(|transition| transition.targeted_control())
-                    {
-                        if let Ok(serialized) = serde_json::to_vec(&control) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node) = node_handle.lock() {
-                                let _ = node.send_output(
-                                    targeted_media_control_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
+                }
+                "power_keepalive" => {
+                    tracing::trace!("Received orchestra power keepalive tick");
+                }
+                other => {
+                    tracing::warn!("Unhandled dora input: '{}'", other);
+                }
+            },
+            Event::Stop(_) => {
+                let transitions = state_for_video
+                    .media_demand_registry
+                    .lock()
+                    .ok()
+                    .map(|mut registry| registry.shutdown())
+                    .unwrap_or_default();
+                for control in transitions
+                    .into_iter()
+                    .map(|transition| transition.targeted_control())
+                {
+                    if let Ok(serialized) = serde_json::to_vec(&control) {
+                        let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
+                        if let Ok(mut node) = node_handle.lock() {
+                            let _ = node.send_output(
+                                targeted_media_control_output.clone(),
+                                Default::default(),
+                                arrow_data,
+                            );
                         }
                     }
-                    if let Ok(ingress) = state_for_video.walkie_ingress.lock() {
-                        ingress.log_metrics("shutdown");
-                    }
-                    let stt_metrics = state_for_video.stt_bridge.metrics();
-                    tracing::info!(
-                        metric = "browser_stt_transport_total",
-                        queue_drops = stt_metrics.queue_drops,
-                        terminated_streams = stt_metrics.terminated_streams,
-                        expired_streams = stt_metrics.expired_streams,
-                        late_transcriptions = stt_metrics.late_transcriptions,
-                        status_requests = stt_metrics.status_requests,
-                        "Browser STT transport shutdown totals"
-                    );
-                    // Process-level cumulative totals survive client
-                    // disconnects, so the shutdown log now reports the
-                    // actual lifetime work the bridge performed rather
-                    // than just the work for the still-connected subset
-                    // of clients. The per-client counters remain in
-                    // `ClientState` for live per-client debugging.
-                    let cumulative = state_for_video.audio_counters.cumulative_totals();
-                    let still_connected = state_for_video
-                        .video_clients
-                        .lock()
-                        .map(|clients| clients.len())
-                        .unwrap_or(0);
-                    let per_client_sends: u64 = state_for_video
-                        .video_clients
-                        .lock()
-                        .ok()
-                        .map(|clients| {
-                            clients
-                                .iter()
-                                .filter_map(|c| c.audio_frames_sent.lock().ok().map(|v| *v))
-                                .sum()
-                        })
-                        .unwrap_or(0);
-                    let per_client_drops: u64 = state_for_video
-                        .video_clients
-                        .lock()
-                        .ok()
-                        .map(|clients| {
-                            clients
-                                .iter()
-                                .filter_map(|c| c.audio_frames_dropped.lock().ok().map(|v| *v))
-                                .sum()
-                        })
-                        .unwrap_or(0);
-                    tracing::info!(
-                        metric = "audio_pipeline_total",
-                        stage = "web_socket_emit",
-                        deliveries_emitted = cumulative.frames_sent,
-                        sequence_drops = audio_sequence_drops,
-                        client_drops = cumulative.frames_dropped,
-                        per_client_sends_still_connected = per_client_sends,
-                        per_client_drops_still_connected = per_client_drops,
-                        still_connected_clients = still_connected,
-                        lifetime_client_disconnects = cumulative.client_disconnects,
-                        input_errors = audio_errors.input,
-                        socket_id_errors = audio_errors.socket_id,
-                        socket_missing_errors = audio_errors.socket_missing,
-                        routing_errors = audio_errors.routing,
-                        emit_errors = audio_errors.emit,
-                        errors = audio_errors.total()
-                    );
-                    tracing::info!("Stop event received");
-                    break;
                 }
-                _ => {}
+                if let Ok(ingress) = state_for_video.walkie_ingress.lock() {
+                    ingress.log_metrics("shutdown");
+                }
+                let stt_metrics = state_for_video.stt_bridge.metrics();
+                tracing::info!(
+                    metric = "browser_stt_transport_total",
+                    queue_drops = stt_metrics.queue_drops,
+                    terminated_streams = stt_metrics.terminated_streams,
+                    expired_streams = stt_metrics.expired_streams,
+                    late_transcriptions = stt_metrics.late_transcriptions,
+                    status_requests = stt_metrics.status_requests,
+                    "Browser STT transport shutdown totals"
+                );
+                // Process-level cumulative totals survive client
+                // disconnects, so the shutdown log now reports the
+                // actual lifetime work the bridge performed rather
+                // than just the work for the still-connected subset
+                // of clients. The per-client counters remain in
+                // `ClientState` for live per-client debugging.
+                let cumulative = state_for_video.audio_counters.cumulative_totals();
+                let still_connected = state_for_video
+                    .video_clients
+                    .lock()
+                    .map(|clients| clients.len())
+                    .unwrap_or(0);
+                let per_client_sends: u64 = state_for_video
+                    .video_clients
+                    .lock()
+                    .ok()
+                    .map(|clients| {
+                        clients
+                            .iter()
+                            .filter_map(|c| c.audio_frames_sent.lock().ok().map(|v| *v))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                let per_client_drops: u64 = state_for_video
+                    .video_clients
+                    .lock()
+                    .ok()
+                    .map(|clients| {
+                        clients
+                            .iter()
+                            .filter_map(|c| c.audio_frames_dropped.lock().ok().map(|v| *v))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                tracing::info!(
+                    metric = "audio_pipeline_total",
+                    stage = "web_socket_emit",
+                    deliveries_emitted = cumulative.frames_sent,
+                    sequence_drops = audio_sequence_drops,
+                    client_drops = cumulative.frames_dropped,
+                    per_client_sends_still_connected = per_client_sends,
+                    per_client_drops_still_connected = per_client_drops,
+                    still_connected_clients = still_connected,
+                    lifetime_client_disconnects = cumulative.client_disconnects,
+                    input_errors = audio_errors.input,
+                    socket_id_errors = audio_errors.socket_id,
+                    socket_missing_errors = audio_errors.socket_missing,
+                    routing_errors = audio_errors.routing,
+                    emit_errors = audio_errors.emit,
+                    errors = audio_errors.total()
+                );
+                tracing::info!("Stop event received");
+                break;
             }
+            _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     // Cleanup
+    session_sweep_handle.abort();
+    idle_sweep_handle.abort();
+    recording_sweep_handle.abort();
     socketio_handle.abort();
+    recording_processor.abort();
+    schedule_processor.abort();
     arm_command_processor.abort();
     rover_command_processor.abort();
-    audio_stream_processor.abort();
     targeted_media_control_processor.abort();
+    tracking_command_processor.abort();
+    tts_command_processor.abort();
+    audio_stream_processor.abort();
+    stt_transport_processor.abort();
+    fleet_subscription_processor.abort();
+    fleet_select_processor.abort();
     tracing::info!("Web Bridge shutdown complete");
 
     Ok(())
@@ -5907,6 +5868,244 @@ mod tests {
             .await
             .expect("failed STT delivery must retry within ~100ms without a new notify");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn recording_state_notify_wakes_on_push_and_does_not_spin_when_idle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let recording = RecordingState::from_env();
+        let notify = recording.notifier();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        let handle = tokio::spawn(PollCounter {
+            inner: Box::pin({
+                let recording = recording.clone();
+                let notify = notify.clone();
+                let delivered = delivered.clone();
+                let done = done.clone();
+                async move {
+                    loop {
+                        let mut progressed = false;
+                        while recording.next_command().is_some()
+                            || recording.next_clip_query().is_some()
+                            || recording.next_playback_query().is_some()
+                            || recording.next_delete_query().is_some()
+                        {
+                            progressed = true;
+                            delivered.fetch_add(1, Ordering::SeqCst);
+                            done.notify_one();
+                        }
+                        if !progressed {
+                            notify.notified().await;
+                        }
+                    }
+                }
+            }),
+            polls: polls.clone(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+
+        recording
+            .enqueue_command(RecordingSessionCommand {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                request_id: "cmd-1".into(),
+                action: RecordingSessionAction::Stop {
+                    recording_id: "rec-1".into(),
+                },
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("enqueue_command should wake recording consumer");
+
+        recording
+            .enqueue_clip_query(RecordingClipQuery {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                request_id: "clip-1".into(),
+                entity_id: Some("rover-kiwi".into()),
+                relative_directory: None,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("enqueue_clip_query should wake recording consumer");
+
+        recording
+            .enqueue_playback_query(RecordingPlaybackTicketRequest {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                request_id: "play-1".into(),
+                recording_id: "rec-1".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("enqueue_playback_query should wake recording consumer");
+
+        recording
+            .enqueue_delete_query(RecordingDeleteRequest {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                request_id: "del-1".into(),
+                recording_id: "rec-1".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("enqueue_delete_query should wake recording consumer");
+
+        assert_eq!(delivered.load(Ordering::SeqCst), 4);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn recording_schedule_state_notify_wakes_on_command_and_query() {
+        use robo_rover_lib::{
+            AuthenticatedRecordingScheduleCommand, RecordingScheduleAction,
+            RecordingScheduleCommand, RecordingScheduleQuery, RECORDING_SCHEDULE_PROTOCOL_VERSION,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let schedule = RecordingScheduleState::from_env();
+        let notify = schedule.notifier();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        let handle = tokio::spawn(PollCounter {
+            inner: Box::pin({
+                let schedule = schedule.clone();
+                let notify = notify.clone();
+                let delivered = delivered.clone();
+                let done = done.clone();
+                async move {
+                    loop {
+                        if schedule.next_command().is_some() || schedule.next_query().is_some() {
+                            delivered.fetch_add(1, Ordering::SeqCst);
+                            done.notify_one();
+                            continue;
+                        }
+                        notify.notified().await;
+                    }
+                }
+            }),
+            polls: polls.clone(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        schedule
+            .admit(
+                "sched-cmd-1",
+                "s1",
+                recording_schedule_queues::ScheduleRequestKind::Command,
+            )
+            .unwrap();
+        schedule
+            .enqueue_command(AuthenticatedRecordingScheduleCommand {
+                command: RecordingScheduleCommand {
+                    protocol_version: RECORDING_SCHEDULE_PROTOCOL_VERSION,
+                    request_id: "sched-cmd-1".into(),
+                    action: RecordingScheduleAction::Delete {
+                        schedule_id: "sched-1".into(),
+                        expected_revision: 1,
+                    },
+                },
+                audit_actor: "admin".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("schedule.enqueue_command should wake consumer");
+
+        schedule
+            .admit(
+                "sched-qry-1",
+                "s1",
+                recording_schedule_queues::ScheduleRequestKind::Query,
+            )
+            .unwrap();
+        schedule
+            .enqueue_query(RecordingScheduleQuery {
+                protocol_version: RECORDING_SCHEDULE_PROTOCOL_VERSION,
+                request_id: "sched-qry-1".into(),
+                entity_id: "rover-kiwi".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("schedule.enqueue_query should wake consumer");
+
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stt_bridge_request_status_and_handle_control_notify_without_idle_spin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bridge = Arc::new(SttBridge::new(SttBridgeConfig {
+            queue_capacity: 16,
+            stream_idle_ttl: Duration::from_secs(30),
+            closing_ttl: Duration::from_secs(15),
+        }));
+        let notify = bridge.notifier();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        let handle = tokio::spawn(PollCounter {
+            inner: Box::pin({
+                let bridge = bridge.clone();
+                let notify = notify.clone();
+                let delivered = delivered.clone();
+                let done = done.clone();
+                async move {
+                    loop {
+                        if let Some(_msg) = bridge.pop_message() {
+                            bridge.complete_delivery();
+                            delivered.fetch_add(1, Ordering::SeqCst);
+                            done.notify_one();
+                            continue;
+                        }
+                        notify.notified().await;
+                    }
+                }
+            }),
+            polls: polls.clone(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        bridge.request_status();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("SttBridge::request_status should wake consumer");
+
+        bridge
+            .handle_control(
+                "s1",
+                VoiceCommandControl::Start {
+                    stream_id: uuid::Uuid::new_v4(),
+                    sample_rate: 48_000,
+                    channels: 1,
+                },
+                Some("rover-kiwi"),
+                true,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("SttBridge::handle_control should wake consumer");
+
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
         handle.abort();
     }
 }
