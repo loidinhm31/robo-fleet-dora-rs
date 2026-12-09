@@ -1,6 +1,7 @@
 mod audio_dump;
 mod capture_gate;
 mod signal_metrics;
+mod stream_recovery;
 
 use capture_gate::CaptureGate;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,11 +24,17 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stream_recovery::{ErrorSummaryLimiter, RebuildBackoff, StreamFaultSignal};
 use uuid::Uuid;
 
 const SILENCE_THRESHOLD: f32 = 300.0 / 32768.0;
 const PRE_FLIGHT_DURATION_MS: u32 = 1000;
 const SIGNAL_METRIC_WINDOW: Duration = Duration::from_secs(5);
+
+struct ActiveStream {
+    _stream: Stream,
+    fault: StreamFaultSignal,
+}
 
 fn main() -> Result<()> {
     let _guard = init_tracing();
@@ -78,16 +85,20 @@ fn main() -> Result<()> {
     let consumer = Arc::new(Mutex::new(consumer));
     let rejected_samples = Arc::new(AtomicU64::new(0));
 
+    let mut stream_wanted = true;
+    let mut rebuild_backoff = RebuildBackoff::new();
+    let mut error_summary = ErrorSummaryLimiter::new(Duration::from_secs(5));
+
     // Try to open the microphone — degrade gracefully if ALSA/hardware is unavailable
-    let mut stream_opt: Option<Stream> = match try_open_input_stream(
+    let mut stream_opt: Option<ActiveStream> = match try_open_input_stream(
         sample_rate,
         channels,
         producer.clone(),
         rejected_samples.clone(),
     ) {
-        Ok(stream) => {
+        Ok(active) => {
             tracing::info!("Audio stream started successfully");
-            Some(stream)
+            Some(active)
         }
         Err(e) => {
             tracing::warn!(
@@ -95,6 +106,7 @@ fn main() -> Result<()> {
                      No audio will be captured or sent.",
                 e
             );
+            rebuild_backoff.on_rebuild_failure(Instant::now());
             None
         }
     };
@@ -118,15 +130,56 @@ fn main() -> Result<()> {
         match events.recv() {
             Some(Event::Input { id, data, .. }) => match id.as_str() {
                 "tick" => {
+                    let now = Instant::now();
                     let rejected = rejected_samples.swap(0, Ordering::Relaxed);
                     if rejected > 0 {
                         samples_rejected = samples_rejected.saturating_add(rejected);
                         capture_metrics.record_drops(rejected);
                     }
+                    if stream_opt.as_ref().is_some_and(|s| s.fault.is_failed()) {
+                        let ActiveStream { _stream, fault } = stream_opt.take().unwrap();
+                        preflight_probe.log_if_pending("capture_preflight_partial");
+                        // Drop Stream first so the CPAL ALSA worker joins before reading errors.
+                        drop(_stream);
+                        let errors = fault.take_error_count();
+                        error_summary.record_first_fault(errors, now);
+                        clear_capture_buffers(&consumer, &mut audio_buffer);
+                        if stream_wanted {
+                            rebuild_backoff.schedule_after_fault(now);
+                        }
+                    } else if stream_opt.is_some() {
+                        rebuild_backoff.observe_healthy(now);
+                    }
+
+                    if let Some(errors) = error_summary.take_due(now) {
+                        tracing::warn!(
+                            error_count = errors,
+                            window_secs = 5,
+                            "Audio stream error summary"
+                        );
+                    }
+
+                    if stream_opt.is_none() && stream_wanted && rebuild_backoff.is_due(now) {
+                        open_input_stream_with_backoff(
+                            &mut stream_opt,
+                            &mut rebuild_backoff,
+                            &mut audio_buffer,
+                            &consumer,
+                            sample_rate,
+                            channels,
+                            &producer,
+                            &rejected_samples,
+                            &mut preflight_probe,
+                            now,
+                            "Audio stream rebuilt successfully",
+                            "Audio stream rebuild failed; backing off",
+                        );
+                    }
+
                     // Keep draining captured samples while playback suppression is active.
                     // This prevents speaker audio queued during the 400 ms tail from leaking
                     // into the first frame published after capture resumes.
-                    if !capture_gate.can_publish(Instant::now()) {
+                    if !capture_gate.can_publish(now) {
                         let flushed = clear_capture_buffers(&consumer, &mut audio_buffer);
                         if flushed > 0 {
                             let flushed = flushed as u64;
@@ -241,6 +294,8 @@ fn main() -> Result<()> {
                                 apply_audio_stream_action(
                                     audio_control.command,
                                     &mut stream_opt,
+                                    &mut stream_wanted,
+                                    &mut rebuild_backoff,
                                     &mut audio_buffer,
                                     &consumer,
                                     sample_rate,
@@ -274,6 +329,8 @@ fn main() -> Result<()> {
                                     apply_audio_stream_action(
                                         action,
                                         &mut stream_opt,
+                                        &mut stream_wanted,
+                                        &mut rebuild_backoff,
                                         &mut audio_buffer,
                                         &consumer,
                                         sample_rate,
@@ -403,9 +460,54 @@ fn apply_targeted_media_to_capture_gate(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn open_input_stream_with_backoff(
+    stream_opt: &mut Option<ActiveStream>,
+    rebuild_backoff: &mut RebuildBackoff,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    producer: &Arc<Mutex<ringbuf::HeapProd<f32>>>,
+    rejected_samples: &Arc<AtomicU64>,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    success_message: &'static str,
+    failure_message: &'static str,
+) {
+    clear_capture_buffers(consumer, audio_buffer);
+    match try_open_input_stream(
+        sample_rate,
+        channels,
+        producer.clone(),
+        rejected_samples.clone(),
+    ) {
+        Ok(active) => {
+            *stream_opt = Some(active);
+            rebuild_backoff.on_stream_opened(now);
+            *preflight_probe =
+                PreflightSignalProbe::new(sample_rate, channels, PRE_FLIGHT_DURATION_MS);
+            tracing::info!("{success_message}");
+        }
+        Err(e) => {
+            if rebuild_backoff.on_rebuild_failure(now) {
+                tracing::error!(
+                    error = %e,
+                    retry_secs = 30,
+                    "Audio input device unavailable after 5 rebuild attempts; continuing periodic retry"
+                );
+            } else {
+                tracing::warn!(error = %e, "{failure_message}");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_audio_stream_action(
     action: AudioAction,
-    stream_opt: &mut Option<Stream>,
+    stream_opt: &mut Option<ActiveStream>,
+    stream_wanted: &mut bool,
+    rebuild_backoff: &mut RebuildBackoff,
     audio_buffer: &mut Vec<f32>,
     consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
     sample_rate: u32,
@@ -416,44 +518,36 @@ fn apply_audio_stream_action(
 ) {
     match action {
         AudioAction::Start => {
+            *stream_wanted = true;
             if stream_opt.is_none() {
                 tracing::info!("Starting audio stream");
-                // Clear existing buffers and recreate stream
-                audio_buffer.clear();
-                if let Ok(mut cons) = consumer.lock() {
-                    // Drain any remaining samples
-                    while cons.try_pop().is_some() {}
-                }
-
-                match try_open_input_stream(
+                open_input_stream_with_backoff(
+                    stream_opt,
+                    rebuild_backoff,
+                    audio_buffer,
+                    consumer,
                     sample_rate,
                     channels,
-                    producer.clone(),
-                    rejected_samples.clone(),
-                ) {
-                    Ok(new_stream) => {
-                        *stream_opt = Some(new_stream);
-                        *preflight_probe = PreflightSignalProbe::new(
-                            sample_rate,
-                            channels,
-                            PRE_FLIGHT_DURATION_MS,
-                        );
-                        tracing::info!("Audio stream started");
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to start audio stream: {}", e);
-                    }
-                }
+                    producer,
+                    rejected_samples,
+                    preflight_probe,
+                    Instant::now(),
+                    "Audio stream started",
+                    "Failed to start audio stream",
+                );
             }
         }
         AudioAction::Stop => {
-            if let Some(_stream) = stream_opt.take() {
+            *stream_wanted = false;
+            rebuild_backoff.cancel();
+            if let Some(active) = stream_opt.take() {
                 preflight_probe.log_if_pending("capture_preflight_partial");
                 tracing::info!("Stopping audio stream");
-                // Stream is dropped here, stopping capture
-                // Clear audio buffer
-                audio_buffer.clear();
+                drop(active);
+                clear_capture_buffers(consumer, audio_buffer);
                 tracing::info!("Audio stream stopped");
+            } else {
+                clear_capture_buffers(consumer, audio_buffer);
             }
         }
     }
@@ -495,7 +589,7 @@ fn try_open_input_stream(
     channels: u16,
     producer: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     rejected_samples: Arc<AtomicU64>,
-) -> Result<Stream> {
+) -> Result<ActiveStream> {
     let host = cpal::default_host();
     let default_device_name = host
         .default_input_device()
@@ -607,24 +701,28 @@ fn try_open_input_stream(
         );
     }
 
+    let fault = StreamFaultSignal::new();
     let stream = match capture_plan.sample_format {
         SampleFormat::F32 => build_input_stream_for_format::<f32>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         SampleFormat::I16 => build_input_stream_for_format::<i16>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         SampleFormat::U16 => build_input_stream_for_format::<u16>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         sample_format => {
             return Err(eyre::eyre!(
@@ -635,7 +733,10 @@ fn try_open_input_stream(
         }
     };
     stream.play()?;
-    Ok(stream)
+    Ok(ActiveStream {
+        _stream: stream,
+        fault,
+    })
 }
 
 fn auto_select_device_index(
@@ -656,6 +757,7 @@ fn build_input_stream_for_format<T>(
     capture_plan: &InputCapturePlan,
     producer: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     rejected_samples: Arc<AtomicU64>,
+    fault_for_cb: StreamFaultSignal,
 ) -> Result<Stream>
 where
     T: Sample + SizedSample,
@@ -673,7 +775,11 @@ where
                 rejected_samples.fetch_add(transform.last_output_len as u64, Ordering::Relaxed);
             }
         },
-        |err| tracing::error!("Audio stream error: {}", err),
+        move |err| {
+            if fault_for_cb.record_error() {
+                tracing::warn!(error = %err, "Audio stream error detected; scheduling rebuild");
+            }
+        },
         None,
     )?)
 }
