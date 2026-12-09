@@ -1,6 +1,6 @@
 # Codebase Summary
 
-Snapshot date: 2026-12-09
+Snapshot date: 2026-12-10
 
 ## Scope
 
@@ -88,6 +88,17 @@ Snapshot date: 2026-12-09
 - Several `web_bridge` queue workers use `Notify` wakeups and bounded batch drains, yielding under backlog; its Dora event loop awaits `events.recv_async()`. `recording-processor-loops.rs` handles recording command/query forwarding and scheduler command/query/feedback processing, with notification-based idle waits plus expiry and retry timers.
 - Orchestra wires `web-bridge` to the one-minute `power_keepalive` Dora timer input; its event handler explicitly accepts the input. The dataflow comment describes it as disarming the Dora 1.2 finish-straggler watchdog while the scheduler is inert or absent.
 - `scripts/prune-dora-out.sh` prunes old UUID-named Dora run-log directories while keeping the newest N (default 10), preserving IDs reported as running by `dora list`, and leaving non-UUID entries and symlinks alone. It supports `--dry-run`; `make prune-dora-logs` exposes `KEEP` and `DRY_RUN`.
+
+## Standby Power Service
+
+- `common/power_service` is a workspace library crate (library-only in Phase 01: no binary target, no Zenoh/Axum wiring yet; status: Phase 01 done, Phase 02 adds Zenoh/HTTP/SSE link) supporting `Orchestra` and `Rover` roles via `POWER_ROLE`.
+  - `config`: loads and validates `PowerConfig` from `POWER_*` environment variables (plus `ENTITY_ID`, `DORA_BIN`, `DORA_COORDINATOR_PORT`).
+  - `dora_ctl`: defines the `DoraCtl` async trait and `DoraCliCtl` adapter wrapping `dora` CLI lifecycle/`param set` commands (with `--env` validation and `DoraCtlError`), plus `MockDoraCtl` for deterministic tests.
+  - `persistence`: `PowerStateStore` atomically reads/writes `power-state.json` (`PersistedPowerState`) via `<path>.tmp.<pid>` + `sync_all` + rename, quarantining corrupt/unsupported files to `.corrupt`.
+  - `pruner`: `OutPruner` trait and `ScriptOutPruner` invoke `scripts/prune-dora-out.sh` (`prune_best_effort`, `RecordingOutPruner`).
+  - `state_machine`: single-owner `PowerActor` / `PowerActorHandle` driving `RoverPowerController` and `OrchestraPowerCoordinator` FSMs with `Clock` injection (`SystemClock` / `ManualClock`), `watch` + `broadcast` snapshot events (`SnapshotPublisher`), and out-of-band `NotifyCycleDrainWaiter`.
+- `robo_rover_lib::types::power_types` defines the version-1 power management contracts (`PowerRole`, `PowerMode`, `PowerBootMode`, `PowerReason`, `PowerReasonCode`, `PowerAction`, `PowerCommandRequest`, `PowerCommandReply`, `PowerStateSnapshot`, `CycleClipDoneRequest`), bounds/defaults (`POWER_PROTOCOL_VERSION = 1`, cycle interval `300..=86_400` s, clip duration `1..=60` s, `DEFAULT_PARTITION_WAKE_SECS = 1_800`), validation helpers, and Zenoh key helpers (`power_cmd_key` -> `power/{entity}/cmd`, `power_state_key` -> `power/{entity}/state`).
+- `robo_rover_lib::types::speech_types::SttState` adds `SttState::Standby` alongside `Loading`, `Ready`, and `Error`.
 
 ## Documentation Notes
 
