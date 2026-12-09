@@ -198,6 +198,22 @@ impl RecordingScheduleState {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_with_ttl(ttl: Duration) -> Self {
+        Self {
+            commands: Arc::new(Mutex::new(VecDeque::new())),
+            queries: Arc::new(Mutex::new(VecDeque::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            capacity: DEFAULT_CAPACITY,
+            ttl,
+            ready_lease: DEFAULT_READY_LEASE,
+            enabled: true,
+            ready: Arc::new(AtomicBool::new(true)),
+            ready_until: Arc::new(Mutex::new(Some(Instant::now() + DEFAULT_READY_LEASE))),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
     pub fn expire(&self) -> Vec<(String, PendingScheduleRequest)> {
         let now = Instant::now();
         let Ok(mut pending) = self.pending.lock() else {
