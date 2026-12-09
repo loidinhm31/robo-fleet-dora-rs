@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use uuid;
+
+const QUEUE_DRAIN_BATCH_LIMIT: usize = 32;
 
 use axum::http::{HeaderValue, Method};
 use axum::{body::Body, middleware, response::Response};
@@ -226,8 +229,70 @@ fn browser_consumer_id(socket_id: &str, intent: &str) -> String {
     format!("{}{}", browser_consumer_prefix(socket_id), intent)
 }
 
+fn push_and_notify<T>(queue: &Mutex<Vec<T>>, notify: &Notify, item: T) {
+    if let Ok(mut guard) = queue.lock() {
+        guard.push(item);
+        drop(guard);
+        notify.notify_one();
+    }
+}
+
+fn drain_vec_batch<T>(queue: &Mutex<Vec<T>>, limit: usize) -> (Vec<T>, bool) {
+    let Ok(mut guard) = queue.lock() else {
+        return (Vec::new(), false);
+    };
+    let count = guard.len().min(limit);
+    if count == 0 {
+        return (Vec::new(), false);
+    }
+    let batch = guard.drain(..count).collect();
+    let has_more = !guard.is_empty();
+    (batch, has_more)
+}
+
+async fn run_notify_batch_loop<T, F>(
+    queue: Arc<Mutex<Vec<T>>>,
+    notify: Arc<Notify>,
+    mut handle_item: F,
+) where
+    F: FnMut(T),
+{
+    loop {
+        let (batch, has_more) = drain_vec_batch(&queue, QUEUE_DRAIN_BATCH_LIMIT);
+        if batch.is_empty() {
+            notify.notified().await;
+            continue;
+        }
+        let hit_limit = batch.len() == QUEUE_DRAIN_BATCH_LIMIT;
+        for item in batch {
+            handle_item(item);
+        }
+        if hit_limit || has_more {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+fn send_dora_json_output<T: Serialize>(
+    node: &Mutex<DoraNode>,
+    output: &DataId,
+    payload: &T,
+) -> bool {
+    let Ok(serialized) = serde_json::to_vec(payload) else {
+        return false;
+    };
+    let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
+    if let Ok(mut node_guard) = node.lock() {
+        let _ = node_guard.send_output(output.clone(), Default::default(), arrow_data);
+        true
+    } else {
+        false
+    }
+}
+
 fn enqueue_media_controls(
     queue: &Mutex<Vec<TargetedMediaControl>>,
+    notify: &Notify,
     controls: impl IntoIterator<Item = TargetedMediaControl>,
 ) {
     let mut controls = controls.into_iter().peekable();
@@ -236,15 +301,19 @@ fn enqueue_media_controls(
     }
     if let Ok(mut queue) = queue.lock() {
         queue.extend(controls);
+        drop(queue);
+        notify.notify_one();
     }
 }
 
 fn enqueue_media_transitions(
     queue: &Mutex<Vec<TargetedMediaControl>>,
+    notify: &Notify,
     transitions: impl IntoIterator<Item = MediaDemandTransition>,
 ) {
     enqueue_media_controls(
         queue,
+        notify,
         transitions
             .into_iter()
             .map(|transition| transition.targeted_control()),
@@ -488,7 +557,11 @@ fn apply_camera_control(
                 .unwrap_or_default()
         }
     };
-    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    enqueue_media_controls(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        controls,
+    );
     states
 }
 
@@ -623,7 +696,11 @@ fn apply_stream_control(
         states
     };
 
-    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    enqueue_media_controls(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        controls,
+    );
     states
 }
 
@@ -696,7 +773,11 @@ fn apply_audio_control(
                 .unwrap_or_default()
         }
     };
-    enqueue_media_controls(&shared_state.targeted_media_control_queue, controls);
+    enqueue_media_controls(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        controls,
+    );
     states
 }
 
@@ -724,7 +805,11 @@ fn move_browser_media_demand(
             (transitions, states)
         })
         .unwrap_or_default();
-    enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+    enqueue_media_transitions(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        transitions,
+    );
     states
 }
 
@@ -749,6 +834,7 @@ fn apply_fleet_select(
     let client = clients
         .iter_mut()
         .find(|client| client.socket_id == socket_id)?;
+    let mut queued_select = false;
     let status_clone = {
         let mut fleet_status = shared_state.fleet_status.lock().unwrap();
         if !fleet_status.fleet_roster.contains(&select_cmd.entity_id) {
@@ -761,11 +847,15 @@ fn apply_fleet_select(
         // Queue command to send to orchestra-bridge
         if let Ok(mut queue) = shared_state.fleet_select_command_queue.lock() {
             queue.push(select_cmd.clone());
+            queued_select = true;
         }
 
         // Release lock before migrating media demand and broadcasting
         fleet_status.clone()
     };
+    if queued_select {
+        shared_state.fleet_select_notify.notify_one();
+    }
 
     // Migrate only this browser's owned demand. Recorder demand stays pinned.
     let media_states = move_browser_media_demand(shared_state, socket_id, &select_cmd.entity_id);
@@ -777,6 +867,7 @@ fn release_browser_media_demand(
     video_clients: &Mutex<Vec<ClientState>>,
     media_demand_registry: &Mutex<MediaDemandRegistry>,
     targeted_media_control_queue: &Mutex<Vec<TargetedMediaControl>>,
+    targeted_media_control_notify: &Notify,
     socket_id: &str,
 ) -> Vec<EntityMediaState> {
     if let Ok(mut clients) = video_clients.lock() {
@@ -793,7 +884,11 @@ fn release_browser_media_demand(
             (transitions, states)
         })
         .unwrap_or_default();
-    enqueue_media_transitions(targeted_media_control_queue, transitions);
+    enqueue_media_transitions(
+        targeted_media_control_queue,
+        targeted_media_control_notify,
+        transitions,
+    );
     states
 }
 
@@ -805,6 +900,7 @@ fn remove_browser_media_demand(
         &shared_state.video_clients,
         &shared_state.media_demand_registry,
         &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
         socket_id,
     )
 }
@@ -1008,14 +1104,21 @@ pub struct WebFleetSubscriptionCommand {
 #[derive(Clone)]
 struct SharedState {
     pub arm_command_queue: Arc<Mutex<Vec<WebArmCommand>>>,
+    pub arm_command_notify: Arc<Notify>,
     pub rover_command_queue: Arc<Mutex<Vec<WebRoverCommand>>>,
+    pub rover_command_notify: Arc<Notify>,
     pub targeted_media_control_queue: Arc<Mutex<Vec<TargetedMediaControl>>>,
+    pub targeted_media_control_notify: Arc<Notify>,
     pub tracking_command_queue: Arc<Mutex<Vec<WebTrackingCommand>>>,
+    pub tracking_command_notify: Arc<Notify>,
     pub tts_command_queue: Arc<Mutex<Vec<TtsCommand>>>,
+    pub tts_command_notify: Arc<Notify>,
     pub walkie_ingress: Arc<Mutex<WalkieIngress>>,
     pub stt_bridge: Arc<SttBridge>,
     pub fleet_subscription_command_queue: Arc<Mutex<Vec<WebFleetSubscriptionCommand>>>,
+    pub fleet_subscription_notify: Arc<Notify>,
     pub fleet_select_command_queue: Arc<Mutex<Vec<FleetSelectCommand>>>,
+    pub fleet_select_notify: Arc<Notify>,
     pub video_clients: Arc<Mutex<Vec<ClientState>>>,
     pub media_demand_registry: Arc<Mutex<MediaDemandRegistry>>,
     pub performance_monitoring_enabled: Arc<Mutex<bool>>,
@@ -1073,14 +1176,21 @@ impl SharedState {
 
         Self {
             arm_command_queue: Arc::new(Mutex::new(Vec::new())),
+            arm_command_notify: Arc::new(Notify::new()),
             rover_command_queue: Arc::new(Mutex::new(Vec::new())),
+            rover_command_notify: Arc::new(Notify::new()),
             targeted_media_control_queue: Arc::new(Mutex::new(Vec::new())),
+            targeted_media_control_notify: Arc::new(Notify::new()),
             tracking_command_queue: Arc::new(Mutex::new(Vec::new())),
+            tracking_command_notify: Arc::new(Notify::new()),
             tts_command_queue: Arc::new(Mutex::new(Vec::new())),
+            tts_command_notify: Arc::new(Notify::new()),
             walkie_ingress: Arc::new(Mutex::new(WalkieIngress::default())),
             stt_bridge: Arc::new(SttBridge::new(stt_bridge_config())),
             fleet_subscription_command_queue: Arc::new(Mutex::new(Vec::new())),
+            fleet_subscription_notify: Arc::new(Notify::new()),
             fleet_select_command_queue: Arc::new(Mutex::new(Vec::new())),
+            fleet_select_notify: Arc::new(Notify::new()),
             video_clients: Arc::new(Mutex::new(Vec::new())),
             media_demand_registry: Arc::new(Mutex::new(MediaDemandRegistry::default())),
             performance_monitoring_enabled: Arc::new(Mutex::new(true)),
@@ -1664,11 +1774,11 @@ fn setup_socketio(
                 }
 
                 tracing::debug!("Received arm command: {:?}", web_cmd.command_type);
-                shared_state_clone
-                    .arm_command_queue
-                    .lock()
-                    .unwrap()
-                    .push(web_cmd);
+                push_and_notify(
+                    &shared_state_clone.arm_command_queue,
+                    &shared_state_clone.arm_command_notify,
+                    web_cmd,
+                );
             }
         });
 
@@ -1702,11 +1812,11 @@ fn setup_socketio(
                     }
 
                     tracing::debug!("Received rover command: {:?}", web_cmd.command_type);
-                    shared_state_clone
-                        .rover_command_queue
-                        .lock()
-                        .unwrap()
-                        .push(web_cmd);
+                    push_and_notify(
+                        &shared_state_clone.rover_command_queue,
+                        &shared_state_clone.rover_command_notify,
+                        web_cmd,
+                    );
                 }
             },
         );
@@ -1815,11 +1925,11 @@ fn setup_socketio(
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebTrackingCommand>(data) {
                     tracing::debug!("Received tracking command: {:?}", web_cmd.command_type);
-                    shared_state_clone
-                        .tracking_command_queue
-                        .lock()
-                        .unwrap()
-                        .push(web_cmd);
+                    push_and_notify(
+                        &shared_state_clone.tracking_command_queue,
+                        &shared_state_clone.tracking_command_notify,
+                        web_cmd,
+                    );
                 }
             },
         );
@@ -2008,11 +2118,11 @@ fn setup_socketio(
                                 None,
                             ),
                         );
-                        shared_state_clone
-                            .tts_command_queue
-                            .lock()
-                            .unwrap()
-                            .push(tts_command);
+                        push_and_notify(
+                            &shared_state_clone.tts_command_queue,
+                            &shared_state_clone.tts_command_notify,
+                            tts_command,
+                        );
                     }
                     Err(error) => {
                         tracing::warn!(%error, "Rejected malformed tts_command payload");
@@ -2225,9 +2335,11 @@ fn setup_socketio(
                     tracing::info!("Fleet subscription command: action={}", sub_cmd.action);
 
                     // Add to queue for processing by Dora task
-                    if let Ok(mut queue) = shared_state_clone.fleet_subscription_command_queue.lock() {
-                        queue.push(sub_cmd.clone());
-                    }
+                    push_and_notify(
+                        &shared_state_clone.fleet_subscription_command_queue,
+                        &shared_state_clone.fleet_subscription_notify,
+                        sub_cmd.clone(),
+                    );
 
                     // Update active rovers status in memory
                     let mut active_rovers = shared_state_clone.active_rovers_status.lock().unwrap();
@@ -2507,6 +2619,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sweep_clients = shared_state.video_clients.clone();
     let sweep_media_registry = shared_state.media_demand_registry.clone();
     let sweep_media_queue = shared_state.targeted_media_control_queue.clone();
+    let sweep_media_notify = shared_state.targeted_media_control_notify.clone();
     let sweep_audio_counters = shared_state.audio_counters.clone();
     let sweep_stt = shared_state.stt_bridge.clone();
     let sweep_io = io.clone();
@@ -2521,6 +2634,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &sweep_clients,
                     &sweep_media_registry,
                     &sweep_media_queue,
+                    &sweep_media_notify,
                     &socket_id,
                 );
                 for media_state in updated_media_states {
@@ -2551,6 +2665,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let idle_session_registry = shared_state.session_registry.clone();
     let idle_media_registry = shared_state.media_demand_registry.clone();
     let idle_media_queue = shared_state.targeted_media_control_queue.clone();
+    let idle_media_notify = shared_state.targeted_media_control_notify.clone();
     let idle_audio_counters = shared_state.audio_counters.clone();
     let idle_stt = shared_state.stt_bridge.clone();
     let idle_io = io.clone();
@@ -2585,6 +2700,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &idle_clients,
                     &idle_media_registry,
                     &idle_media_queue,
+                    &idle_media_notify,
                     &socket_id,
                 );
                 idle_stt.close_owner(&socket_id);
@@ -2914,140 +3030,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let arm_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_arm.arm_command_queue.lock() {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    if let Some(arm_cmd) = convert_web_command_to_arm_command(&web_cmd) {
-                        let metadata = create_metadata();
-                        let cmd_with_metadata = ArmCommandWithMetadata {
-                            command: Some(arm_cmd),
-                            metadata,
-                        };
-
-                        if let Ok(serialized) = serde_json::to_vec(&cmd_with_metadata) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_clone_arm.lock() {
-                                let _ = node_guard.send_output(
-                                    arm_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
-                        }
-                    }
-                }
+    let arm_command_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_arm.arm_command_queue.clone(),
+        state_clone_arm.arm_command_notify.clone(),
+        move |web_cmd| {
+            if let Some(arm_cmd) = convert_web_command_to_arm_command(&web_cmd) {
+                let cmd_with_metadata = ArmCommandWithMetadata {
+                    command: Some(arm_cmd),
+                    metadata: create_metadata(),
+                };
+                send_dora_json_output(&node_clone_arm, &arm_command_output, &cmd_with_metadata);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+        },
+    ));
 
     // Process rover commands
     let state_clone_rover = shared_state.clone();
-    let rover_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_rover.rover_command_queue.lock() {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    if let Some(rover_cmd) = convert_web_command_to_rover_command(&web_cmd) {
-                        let metadata = create_metadata();
-                        let cmd_with_metadata = RoverCommandWithMetadata {
-                            command: rover_cmd,
-                            metadata,
-                            target_entity_id: None, // web commands use selected rover
-                        };
-
-                        if let Ok(serialized) = serde_json::to_vec(&cmd_with_metadata) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_clone_rover.lock() {
-                                let _ = node_guard.send_output(
-                                    rover_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
-                        }
-                    }
-                }
+    let rover_command_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_rover.rover_command_queue.clone(),
+        state_clone_rover.rover_command_notify.clone(),
+        move |web_cmd| {
+            if let Some(rover_cmd) = convert_web_command_to_rover_command(&web_cmd) {
+                let cmd_with_metadata = RoverCommandWithMetadata {
+                    command: rover_cmd,
+                    metadata: create_metadata(),
+                    target_entity_id: None, // web commands use selected rover
+                };
+                send_dora_json_output(&node_clone_rover, &rover_command_output, &cmd_with_metadata);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+        },
+    ));
 
     // Target-aware media demand never relies on mutable fleet selection.
     let state_clone_targeted_media = shared_state.clone();
     let targeted_media_output_for_processor = targeted_media_control_output.clone();
-    let targeted_media_control_processor = tokio::spawn(async move {
-        loop {
-            let next = state_clone_targeted_media
-                .targeted_media_control_queue
-                .lock()
-                .ok()
-                .and_then(|mut queue| (!queue.is_empty()).then(|| queue.remove(0)));
-            if let Some(control) = next {
-                if let Ok(serialized) = serde_json::to_vec(&control) {
-                    let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                    if let Ok(mut node_guard) = node_clone_targeted_media.lock() {
-                        let _ = node_guard.send_output(
-                            targeted_media_output_for_processor.clone(),
-                            Default::default(),
-                            arrow_data,
-                        );
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+    let targeted_media_control_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_targeted_media
+            .targeted_media_control_queue
+            .clone(),
+        state_clone_targeted_media
+            .targeted_media_control_notify
+            .clone(),
+        move |control| {
+            send_dora_json_output(
+                &node_clone_targeted_media,
+                &targeted_media_output_for_processor,
+                &control,
+            );
+        },
+    ));
 
     // Process tracking commands
     let state_clone_tracking = shared_state.clone();
-    let _tracking_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_tracking.tracking_command_queue.lock() {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    if let Some(tracking_cmd) = convert_web_command_to_tracking_command(&web_cmd) {
-                        if let Ok(serialized) = serde_json::to_vec(&tracking_cmd) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_clone_tracking.lock() {
-                                let _ = node_guard.send_output(
-                                    tracking_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                            }
-                        }
-                    }
-                }
+    let _tracking_command_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_tracking.tracking_command_queue.clone(),
+        state_clone_tracking.tracking_command_notify.clone(),
+        move |web_cmd| {
+            if let Some(tracking_cmd) = convert_web_command_to_tracking_command(&web_cmd) {
+                send_dora_json_output(
+                    &node_clone_tracking,
+                    &tracking_command_output,
+                    &tracking_cmd,
+                );
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+        },
+    ));
 
     // Process TTS commands
     let state_clone_tts = shared_state.clone();
-    let _tts_command_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_tts.tts_command_queue.lock() {
-                if !queue.is_empty() {
-                    let tts_cmd = queue.remove(0);
-                    if let Ok(serialized) = serde_json::to_vec(&tts_cmd) {
-                        let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                        if let Ok(mut node_guard) = node_clone_tts.lock() {
-                            let _ = node_guard.send_output(
-                                tts_command_output.clone(),
-                                Default::default(),
-                                arrow_data,
-                            );
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+    let _tts_command_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_tts.tts_command_queue.clone(),
+        state_clone_tts.tts_command_notify.clone(),
+        move |tts_cmd| {
+            send_dora_json_output(&node_clone_tts, &tts_command_output, &tts_cmd);
+        },
+    ));
 
     // Process audio stream from Web UI microphone (walkie-talkie mode)
     let state_clone_audio_stream = shared_state.clone();
@@ -3136,97 +3193,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Process fleet subscription commands
     let state_clone_fleet_sub = shared_state.clone();
     let node_for_fleet_sub = node_clone_fleet_sub.clone();
-    let _fleet_subscription_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_fleet_sub
-                .fleet_subscription_command_queue
-                .lock()
-            {
-                if !queue.is_empty() {
-                    let web_cmd = queue.remove(0);
-                    tracing::debug!(
-                        "Processing fleet subscription command: action={}",
-                        web_cmd.action
-                    );
+    let _fleet_subscription_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_fleet_sub
+            .fleet_subscription_command_queue
+            .clone(),
+        state_clone_fleet_sub.fleet_subscription_notify.clone(),
+        move |web_cmd| {
+            tracing::debug!(
+                "Processing fleet subscription command: action={}",
+                web_cmd.action
+            );
 
-                    // Convert Web command to FleetSubscriptionCommand
-                    let fleet_cmd = match web_cmd.action.as_str() {
-                        "activate" => {
-                            if let Some(entity_id) = web_cmd.entity_id {
-                                Some(FleetSubscriptionCommand::activate_rover(entity_id))
-                            } else {
-                                None
-                            }
-                        }
-                        "deactivate" => {
-                            if let Some(entity_id) = web_cmd.entity_id {
-                                Some(FleetSubscriptionCommand::deactivate_rover(entity_id))
-                            } else {
-                                None
-                            }
-                        }
-                        "set_active" => {
-                            if let Some(entity_ids) = web_cmd.entity_ids {
-                                Some(FleetSubscriptionCommand::set_active_rovers(entity_ids))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
+            // Convert Web command to FleetSubscriptionCommand
+            let fleet_cmd = match web_cmd.action.as_str() {
+                "activate" => web_cmd
+                    .entity_id
+                    .map(FleetSubscriptionCommand::activate_rover),
+                "deactivate" => web_cmd
+                    .entity_id
+                    .map(FleetSubscriptionCommand::deactivate_rover),
+                "set_active" => web_cmd
+                    .entity_ids
+                    .map(FleetSubscriptionCommand::set_active_rovers),
+                _ => None,
+            };
 
-                    if let Some(cmd) = fleet_cmd {
-                        if let Ok(serialized) = serde_json::to_vec(&cmd) {
-                            let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                            if let Ok(mut node_guard) = node_for_fleet_sub.lock() {
-                                let _ = node_guard.send_output(
-                                    fleet_subscription_command_output.clone(),
-                                    Default::default(),
-                                    arrow_data,
-                                );
-                                tracing::info!("Sent fleet subscription command to zenoh_bridge");
-                            }
-                        }
-                    }
+            if let Some(cmd) = fleet_cmd {
+                if send_dora_json_output(
+                    &node_for_fleet_sub,
+                    &fleet_subscription_command_output,
+                    &cmd,
+                ) {
+                    tracing::info!("Sent fleet subscription command to zenoh_bridge");
                 }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+        },
+    ));
 
     // Process fleet select commands
     let state_clone_fleet_select = shared_state.clone();
     let node_clone_fleet_select = node_clone_fleet_sub.clone();
     let fleet_select_command_output_clone = fleet_select_command_output.clone();
-    let _fleet_select_processor = tokio::spawn(async move {
-        loop {
-            if let Ok(mut queue) = state_clone_fleet_select.fleet_select_command_queue.lock() {
-                if !queue.is_empty() {
-                    let cmd = queue.remove(0);
-                    tracing::debug!(
-                        "Processing fleet select command: entity_id={}",
-                        cmd.entity_id
-                    );
+    let _fleet_select_processor = tokio::spawn(run_notify_batch_loop(
+        state_clone_fleet_select.fleet_select_command_queue.clone(),
+        state_clone_fleet_select.fleet_select_notify.clone(),
+        move |cmd| {
+            tracing::debug!(
+                "Processing fleet select command: entity_id={}",
+                cmd.entity_id
+            );
 
-                    if let Ok(serialized) = serde_json::to_vec(&cmd) {
-                        let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                        if let Ok(mut node_guard) = node_clone_fleet_select.lock() {
-                            let _ = node_guard.send_output(
-                                fleet_select_command_output_clone.clone(),
-                                Default::default(),
-                                arrow_data,
-                            );
-                            tracing::info!(
-                                "Sent fleet select command to orchestra-bridge: {}",
-                                cmd.entity_id
-                            );
-                        }
-                    }
-                }
+            if send_dora_json_output(
+                &node_clone_fleet_select,
+                &fleet_select_command_output_clone,
+                &cmd,
+            ) {
+                tracing::info!(
+                    "Sent fleet select command to orchestra-bridge: {}",
+                    cmd.entity_id
+                );
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+        },
+    ));
 
     tracing::info!("Web Bridge initialized - waiting for events...");
 
@@ -5623,6 +5651,140 @@ mod tests {
         assert!(!after_s2_disconnect[0].stream_enabled);
         assert!(!after_s2_disconnect[0].audio_enabled);
     }
+
+    struct PollCounter<F> {
+        inner: std::pin::Pin<Box<F>>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<F: std::future::Future> std::future::Future for PollCounter<F> {
+        type Output = F::Output;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn command_queue_notify_wakes_promptly_preserves_pre_await_permit_and_has_zero_idle_spin()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Pre-await stored permit does not lose wakeup.
+        let pre_queue = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let pre_notify = Arc::new(Notify::new());
+        push_and_notify(&pre_queue, &pre_notify, 42);
+        let pre_seen = Arc::new(Mutex::new(Vec::new()));
+        let pre_done = Arc::new(Notify::new());
+        let pre_handle = tokio::spawn({
+            let queue = pre_queue.clone();
+            let notify = pre_notify.clone();
+            let seen = pre_seen.clone();
+            let done = pre_done.clone();
+            run_notify_batch_loop(queue, notify, move |item| {
+                seen.lock().unwrap().push(item);
+                done.notify_one();
+            })
+        });
+        tokio::time::timeout(Duration::from_millis(50), pre_done.notified())
+            .await
+            .expect("pre-await stored permit should wake consumer immediately");
+        assert_eq!(*pre_seen.lock().unwrap(), vec![42]);
+        pre_handle.abort();
+
+        // 2. Idle consumer performs 0 wakeups over 100ms, then wakes within <50ms on push+notify.
+        let queue = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let notify = Arc::new(Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        let handle = tokio::spawn(PollCounter {
+            inner: Box::pin(run_notify_batch_loop(queue.clone(), notify.clone(), {
+                let seen = seen.clone();
+                let done = done.clone();
+                move |item| {
+                    let mut guard = seen.lock().unwrap();
+                    guard.push(item);
+                    if guard.len() == 1 || guard.len() == 41 {
+                        done.notify_one();
+                    }
+                }
+            })),
+            polls: polls.clone(),
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "idle Notify consumer must not spin over 100ms"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        let started = Instant::now();
+        push_and_notify(&queue, &notify, 7);
+        tokio::time::timeout(Duration::from_millis(50), done.notified())
+            .await
+            .expect("push+notify should wake parked consumer within 50ms");
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(*seen.lock().unwrap(), vec![7]);
+
+        // 3. Burst > QUEUE_DRAIN_BATCH_LIMIT (32) drains in order without parking mid-burst.
+        for i in 100..140 {
+            push_and_notify(&queue, &notify, i);
+        }
+        tokio::time::timeout(Duration::from_millis(100), done.notified())
+            .await
+            .expect("burst >32 should drain completely");
+        let expected: Vec<usize> = std::iter::once(7).chain(100..140).collect();
+        assert_eq!(*seen.lock().unwrap(), expected);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fleet_select_and_media_controls_notify_on_push_only() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi", "rover-b"]);
+        register_test_client(&state, "s1");
+
+        // Empty controls must not store a permit on targeted_media_control_notify.
+        enqueue_media_controls(
+            &state.targeted_media_control_queue,
+            &state.targeted_media_control_notify,
+            std::iter::empty(),
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                state.targeted_media_control_notify.notified()
+            )
+            .await
+            .is_err(),
+            "empty controls must not trigger notify_one"
+        );
+
+        // apply_fleet_select must notify fleet_select_notify after releasing locks.
+        let res = apply_fleet_select(
+            &state,
+            "s1",
+            &FleetSelectCommand {
+                entity_id: "rover-b".into(),
+                timestamp: 1234,
+            },
+        );
+        assert!(res.is_some());
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            state.fleet_select_notify.notified(),
+        )
+        .await
+        .expect("apply_fleet_select should notify fleet_select_notify");
+    }
 }
 
 fn current_timestamp_ms() -> u64 {
@@ -5764,7 +5926,11 @@ fn enqueue_recording_demand(
                 })
                 .collect::<Vec<_>>()
         })?;
-    enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+    enqueue_media_transitions(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        transitions,
+    );
     Ok(())
 }
 
@@ -5784,7 +5950,11 @@ fn release_recording_demand(shared_state: &SharedState, recording_id: &str) {
         .ok()
         .map(|mut registry| registry.release_consumer(&recording_consumer_id(recording_id)))
         .unwrap_or_default();
-    enqueue_media_transitions(&shared_state.targeted_media_control_queue, transitions);
+    enqueue_media_transitions(
+        &shared_state.targeted_media_control_queue,
+        &shared_state.targeted_media_control_notify,
+        transitions,
+    );
 }
 
 fn apply_scheduled_effects(shared_state: &SharedState, effects: Vec<CoordinatorEffect>) {
