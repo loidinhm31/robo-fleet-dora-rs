@@ -63,19 +63,21 @@ impl RebuildBackoff {
         }
     }
 
-    pub(crate) fn on_rebuild_failure(&mut self, now: Instant) -> bool {
+    pub(crate) fn on_rebuild_failure(&mut self, now: Instant) -> (bool, Duration) {
         self.healthy_since = None;
         let delay = self.next_delay();
         self.consecutive_failed_rebuilds = self.consecutive_failed_rebuilds.saturating_add(1);
         self.next_attempt = Some(now + delay);
-        if self.consecutive_failed_rebuilds >= Self::UNAVAILABLE_AFTER_FAILURES
+        let became_unavailable = if self.consecutive_failed_rebuilds
+            >= Self::UNAVAILABLE_AFTER_FAILURES
             && !self.unavailable_logged
         {
             self.unavailable_logged = true;
             true
         } else {
             false
-        }
+        };
+        (became_unavailable, delay)
     }
 
     pub(crate) fn on_stream_opened(&mut self, now: Instant) {
@@ -181,6 +183,10 @@ mod tests {
         assert!(signal.is_failed());
         assert_eq!(signal.take_error_count(), 101);
         assert_eq!(signal.take_error_count(), 0);
+
+        let isolated = StreamFaultSignal::new();
+        assert!(!isolated.is_failed());
+        assert_eq!(isolated.take_error_count(), 0);
     }
 
     #[test]
@@ -190,7 +196,8 @@ mod tests {
         let expected_delays = [1, 2, 4, 8, 16, 30, 30];
 
         for (idx, &secs) in expected_delays.iter().enumerate() {
-            let became_unavailable = backoff.on_rebuild_failure(t);
+            let (became_unavailable, delay) = backoff.on_rebuild_failure(t);
+            assert_eq!(delay, Duration::from_secs(secs));
             assert_eq!(
                 became_unavailable,
                 idx + 1 == 5,
@@ -213,7 +220,8 @@ mod tests {
 
         let expected_rebuild_delays = [2, 4, 8, 16, 30, 30];
         for (idx, &secs) in expected_rebuild_delays.iter().enumerate() {
-            let became_unavailable = backoff.on_rebuild_failure(t);
+            let (became_unavailable, delay) = backoff.on_rebuild_failure(t);
+            assert_eq!(delay, Duration::from_secs(secs));
             assert_eq!(
                 became_unavailable,
                 idx + 1 == 5,
@@ -261,7 +269,8 @@ mod tests {
 
         // Unavailable alert is re-armed after a sustained healthy reset.
         for failure in 1..=5 {
-            assert_eq!(backoff.on_rebuild_failure(t), failure == 5);
+            let (became_unavailable, _) = backoff.on_rebuild_failure(t);
+            assert_eq!(became_unavailable, failure == 5);
             t += Duration::from_secs(30);
         }
     }
@@ -282,7 +291,8 @@ mod tests {
         backoff.schedule_after_fault(t);
         assert_due_after(&backoff, t, 1);
         for failure in 1..=5 {
-            assert_eq!(backoff.on_rebuild_failure(t), failure == 5);
+            let (became_unavailable, _) = backoff.on_rebuild_failure(t);
+            assert_eq!(became_unavailable, failure == 5);
         }
     }
 

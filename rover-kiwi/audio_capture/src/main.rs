@@ -101,12 +101,7 @@ fn main() -> Result<()> {
             Some(active)
         }
         Err(e) => {
-            tracing::warn!(
-                "Audio input unavailable ({}), running in silent mode. \
-                     No audio will be captured or sent.",
-                e
-            );
-            rebuild_backoff.on_rebuild_failure(Instant::now());
+            record_startup_open_failure(&mut rebuild_backoff, Instant::now(), &e);
             None
         }
     };
@@ -459,6 +454,20 @@ fn apply_targeted_media_to_capture_gate(
     Ok(Some((control.entity_id, action)))
 }
 
+fn record_startup_open_failure(
+    rebuild_backoff: &mut RebuildBackoff,
+    now: Instant,
+    error: &eyre::Report,
+) {
+    let (_, retry_delay) = rebuild_backoff.on_rebuild_failure(now);
+    tracing::warn!(
+        retry_secs = retry_delay.as_secs(),
+        "Audio input unavailable ({}), running in silent mode. \
+             No audio will be captured or sent.",
+        error
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_input_stream_with_backoff(
     stream_opt: &mut Option<ActiveStream>,
@@ -474,13 +483,46 @@ fn open_input_stream_with_backoff(
     success_message: &'static str,
     failure_message: &'static str,
 ) {
-    clear_capture_buffers(consumer, audio_buffer);
-    match try_open_input_stream(
+    open_input_stream_with(
+        stream_opt,
+        rebuild_backoff,
+        audio_buffer,
+        consumer,
         sample_rate,
         channels,
-        producer.clone(),
-        rejected_samples.clone(),
-    ) {
+        preflight_probe,
+        now,
+        success_message,
+        failure_message,
+        || {
+            try_open_input_stream(
+                sample_rate,
+                channels,
+                producer.clone(),
+                rejected_samples.clone(),
+            )
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_input_stream_with<F>(
+    stream_opt: &mut Option<ActiveStream>,
+    rebuild_backoff: &mut RebuildBackoff,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    success_message: &'static str,
+    failure_message: &'static str,
+    open_stream: F,
+) where
+    F: FnOnce() -> Result<ActiveStream>,
+{
+    clear_capture_buffers(consumer, audio_buffer);
+    match open_stream() {
         Ok(active) => {
             *stream_opt = Some(active);
             rebuild_backoff.on_stream_opened(now);
@@ -489,14 +531,19 @@ fn open_input_stream_with_backoff(
             tracing::info!("{success_message}");
         }
         Err(e) => {
-            if rebuild_backoff.on_rebuild_failure(now) {
+            let (became_unavailable, retry_delay) = rebuild_backoff.on_rebuild_failure(now);
+            if became_unavailable {
                 tracing::error!(
                     error = %e,
-                    retry_secs = 30,
+                    retry_secs = retry_delay.as_secs(),
                     "Audio input device unavailable after 5 rebuild attempts; continuing periodic retry"
                 );
             } else {
-                tracing::warn!(error = %e, "{failure_message}");
+                tracing::warn!(
+                    error = %e,
+                    retry_secs = retry_delay.as_secs(),
+                    "{failure_message}"
+                );
             }
         }
     }
@@ -516,24 +563,61 @@ fn apply_audio_stream_action(
     rejected_samples: &Arc<AtomicU64>,
     preflight_probe: &mut PreflightSignalProbe,
 ) {
+    apply_audio_stream_action_with(
+        action,
+        stream_opt,
+        stream_wanted,
+        rebuild_backoff,
+        audio_buffer,
+        consumer,
+        sample_rate,
+        channels,
+        preflight_probe,
+        Instant::now(),
+        || {
+            try_open_input_stream(
+                sample_rate,
+                channels,
+                producer.clone(),
+                rejected_samples.clone(),
+            )
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_stream_action_with<F>(
+    action: AudioAction,
+    stream_opt: &mut Option<ActiveStream>,
+    stream_wanted: &mut bool,
+    rebuild_backoff: &mut RebuildBackoff,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    open_stream: F,
+) where
+    F: FnOnce() -> Result<ActiveStream>,
+{
     match action {
         AudioAction::Start => {
             *stream_wanted = true;
             if stream_opt.is_none() {
                 tracing::info!("Starting audio stream");
-                open_input_stream_with_backoff(
+                open_input_stream_with(
                     stream_opt,
                     rebuild_backoff,
                     audio_buffer,
                     consumer,
                     sample_rate,
                     channels,
-                    producer,
-                    rejected_samples,
                     preflight_probe,
-                    Instant::now(),
+                    now,
                     "Audio stream started",
                     "Failed to start audio stream",
+                    open_stream,
                 );
             }
         }
@@ -1091,5 +1175,178 @@ mod tests {
             apply_targeted_media_to_capture_gate(&other_entity_payload, None, &mut gate).unwrap();
         assert!(matches!(applied_unfiltered, Some((_, AudioAction::Start))));
         assert!(gate.can_publish(Instant::now()));
+    }
+
+    #[test]
+    fn unavailable_logs_report_actual_scheduled_delay_across_all_paths() {
+        struct CapturedLog {
+            message: String,
+            retry_secs: Option<u64>,
+        }
+
+        #[derive(Default)]
+        struct UnavailableLogCapture {
+            entries: Arc<Mutex<Vec<CapturedLog>>>,
+        }
+
+        #[derive(Default)]
+        struct FieldVisitor {
+            message: Option<String>,
+            retry_secs: Option<u64>,
+        }
+
+        impl tracing::field::Visit for FieldVisitor {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "retry_secs" {
+                    self.retry_secs = Some(value);
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl tracing::Subscriber for UnavailableLogCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut visitor = FieldVisitor::default();
+                event.record(&mut visitor);
+                if let Some(msg) = visitor.message {
+                    if msg.contains("unavailable") {
+                        self.entries.lock().unwrap().push(CapturedLog {
+                            message: msg,
+                            retry_secs: visitor.retry_secs,
+                        });
+                    }
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = UnavailableLogCapture {
+            entries: entries.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let ring = HeapRb::<f32>::new(4);
+            let (_producer, consumer) = ring.split();
+            let consumer = Arc::new(Mutex::new(consumer));
+            let mut audio_buffer = Vec::new();
+            let mut probe = PreflightSignalProbe::new(16_000, 1, 100);
+
+            // 1. Startup path: initial failure schedules 1s, then 4 tick retries -> failure #5 schedules 16s.
+            let mut startup_backoff = RebuildBackoff::new();
+            let mut t = Instant::now();
+            record_startup_open_failure(&mut startup_backoff, t, &eyre::eyre!("no mic"));
+            assert!(startup_backoff.is_due(t + Duration::from_secs(1)));
+            t += Duration::from_secs(1);
+
+            let mut stream_opt = None;
+            for step_secs in [2u64, 4, 8, 16] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut startup_backoff,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                assert!(!startup_backoff
+                    .is_due(t + Duration::from_secs(step_secs) - Duration::from_millis(1)));
+                assert!(startup_backoff.is_due(t + Duration::from_secs(step_secs)));
+                t += Duration::from_secs(step_secs);
+            }
+
+            // 2. AudioAction::Start path: Start failure #1 schedules 1s, failure #5 schedules 16s.
+            let mut start_backoff = RebuildBackoff::new();
+            let mut stream_wanted = false;
+            let mut t_start = Instant::now();
+            apply_audio_stream_action_with(
+                AudioAction::Start,
+                &mut stream_opt,
+                &mut stream_wanted,
+                &mut start_backoff,
+                &mut audio_buffer,
+                &consumer,
+                16_000,
+                1,
+                &mut probe,
+                t_start,
+                || Err(eyre::eyre!("no mic")),
+            );
+            t_start += Duration::from_secs(1);
+            for step_secs in [2u64, 4, 8, 16] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut start_backoff,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t_start,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                t_start += Duration::from_secs(step_secs);
+            }
+
+            // 3. Post-fault path: fault consumes 1s, 5 rebuild failures -> failure #5 schedules 30s.
+            let mut fault_backoff = RebuildBackoff::new();
+            let mut t_fault = Instant::now();
+            fault_backoff.schedule_after_fault(t_fault);
+            t_fault += Duration::from_secs(1);
+            for step_secs in [2u64, 4, 8, 16, 30] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut fault_backoff,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t_fault,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                t_fault += Duration::from_secs(step_secs);
+            }
+        });
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 4);
+        assert!(logged[0].message.contains("Audio input unavailable"));
+        assert_eq!(logged[0].retry_secs, Some(1));
+        assert!(logged[1]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[1].retry_secs, Some(16));
+        assert!(logged[2]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[2].retry_secs, Some(16));
+        assert!(logged[3]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[3].retry_secs, Some(30));
     }
 }
