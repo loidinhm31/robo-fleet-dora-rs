@@ -66,8 +66,10 @@ fn every_enum_wire_name_is_stable() {
 
 #[test]
 fn invalid_values_and_external_paths_are_rejected_or_sanitized() {
-    let mut config = TtsRuntimeConfig::default();
-    config.speed = f32::NAN;
+    let config = TtsRuntimeConfig {
+        speed: f32::NAN,
+        ..Default::default()
+    };
     assert!(config.validate().is_err());
     assert!(serde_json::to_string(&config).is_err());
 

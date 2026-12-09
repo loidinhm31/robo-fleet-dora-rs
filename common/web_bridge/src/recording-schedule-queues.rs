@@ -7,6 +7,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 const DEFAULT_CAPACITY: usize = 64;
 const MAX_CAPACITY: usize = 1_024;
@@ -37,6 +38,7 @@ pub struct RecordingScheduleState {
     enabled: bool,
     ready: Arc<AtomicBool>,
     ready_until: Arc<Mutex<Option<Instant>>>,
+    notify: Arc<Notify>,
 }
 
 impl RecordingScheduleState {
@@ -66,7 +68,37 @@ impl RecordingScheduleState {
             enabled: feature_enabled(),
             ready: Arc::new(AtomicBool::new(false)),
             ready_until: Arc::new(Mutex::new(None)),
+            notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    pub fn enqueue_command(
+        &self,
+        command: AuthenticatedRecordingScheduleCommand,
+    ) -> Result<(), &'static str> {
+        let mut queue = self
+            .commands
+            .lock()
+            .map_err(|_| "schedule command queue unavailable")?;
+        queue.push_back(command);
+        drop(queue);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_query(&self, query: RecordingScheduleQuery) -> Result<(), &'static str> {
+        let mut queue = self
+            .queries
+            .lock()
+            .map_err(|_| "schedule query queue unavailable")?;
+        queue.push_back(query);
+        drop(queue);
+        self.notify.notify_one();
+        Ok(())
     }
 
     pub fn unavailable_reason(&self) -> Option<&'static str> {
@@ -166,6 +198,22 @@ impl RecordingScheduleState {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_with_ttl(ttl: Duration) -> Self {
+        Self {
+            commands: Arc::new(Mutex::new(VecDeque::new())),
+            queries: Arc::new(Mutex::new(VecDeque::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            capacity: DEFAULT_CAPACITY,
+            ttl,
+            ready_lease: DEFAULT_READY_LEASE,
+            enabled: true,
+            ready: Arc::new(AtomicBool::new(true)),
+            ready_until: Arc::new(Mutex::new(Some(Instant::now() + DEFAULT_READY_LEASE))),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
     pub fn expire(&self) -> Vec<(String, PendingScheduleRequest)> {
         let now = Instant::now();
         let Ok(mut pending) = self.pending.lock() else {
@@ -223,6 +271,7 @@ mod tests {
             enabled: true,
             ready: Arc::new(AtomicBool::new(true)),
             ready_until: Arc::new(Mutex::new(Some(Instant::now() + DEFAULT_READY_LEASE))),
+            notify: Arc::new(Notify::new()),
         };
         state
             .admit("request", "socket", ScheduleRequestKind::Query)
@@ -259,6 +308,7 @@ mod tests {
             enabled: true,
             ready: Arc::new(AtomicBool::new(false)),
             ready_until: Arc::new(Mutex::new(None)),
+            notify: Arc::new(Notify::new()),
         };
         assert_eq!(
             state.unavailable_reason(),
@@ -280,6 +330,7 @@ mod tests {
             enabled: true,
             ready: Arc::new(AtomicBool::new(true)),
             ready_until: Arc::new(Mutex::new(Some(Instant::now() - Duration::from_secs(1)))),
+            notify: Arc::new(Notify::new()),
         };
         assert_eq!(
             state.unavailable_reason(),

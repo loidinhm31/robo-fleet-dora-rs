@@ -118,6 +118,8 @@ pub struct FrameSequenceTracker {
 
 impl FrameSequenceTracker {
     /// Returns missing frame count. Duplicate/regressed IDs are errors.
+    // Public API kept as Result<u64, ()> to avoid breaking cross-crate callers
+    #[allow(clippy::result_unit_err)]
     pub fn observe(&mut self, frame_id: u64) -> Result<u64, ()> {
         let missing = match self.last_frame_id {
             None => 0,

@@ -1,6 +1,7 @@
 mod audio_dump;
 mod capture_gate;
 mod signal_metrics;
+mod stream_recovery;
 
 use capture_gate::CaptureGate;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,11 +24,22 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stream_recovery::{
+    should_switch_to_override, ErrorSummaryLimiter, OverrideRecheck, RebuildBackoff,
+    StreamFaultSignal,
+};
 use uuid::Uuid;
 
 const SILENCE_THRESHOLD: f32 = 300.0 / 32768.0;
 const PRE_FLIGHT_DURATION_MS: u32 = 1000;
 const SIGNAL_METRIC_WINDOW: Duration = Duration::from_secs(5);
+
+struct ActiveStream {
+    _stream: Stream,
+    fault: StreamFaultSignal,
+    device_name: String,
+    override_miss: Option<String>,
+}
 
 fn main() -> Result<()> {
     let _guard = init_tracing();
@@ -78,23 +90,25 @@ fn main() -> Result<()> {
     let consumer = Arc::new(Mutex::new(consumer));
     let rejected_samples = Arc::new(AtomicU64::new(0));
 
+    let mut stream_wanted = true;
+    let mut rebuild_backoff = RebuildBackoff::new();
+    let mut override_recheck = OverrideRecheck::new();
+    let mut error_summary = ErrorSummaryLimiter::new(Duration::from_secs(5));
+
     // Try to open the microphone — degrade gracefully if ALSA/hardware is unavailable
-    let mut stream_opt: Option<Stream> = match try_open_input_stream(
+    let mut stream_opt: Option<ActiveStream> = match try_open_input_stream(
         sample_rate,
         channels,
         producer.clone(),
         rejected_samples.clone(),
     ) {
-        Ok(stream) => {
+        Ok(active) => {
+            override_recheck.on_stream_opened(Instant::now(), active.override_miss.is_some());
             tracing::info!("Audio stream started successfully");
-            Some(stream)
+            Some(active)
         }
         Err(e) => {
-            tracing::warn!(
-                "Audio input unavailable ({}), running in silent mode. \
-                     No audio will be captured or sent.",
-                e
-            );
+            record_startup_open_failure(&mut rebuild_backoff, Instant::now(), &e);
             None
         }
     };
@@ -118,15 +132,97 @@ fn main() -> Result<()> {
         match events.recv() {
             Some(Event::Input { id, data, .. }) => match id.as_str() {
                 "tick" => {
+                    let now = Instant::now();
                     let rejected = rejected_samples.swap(0, Ordering::Relaxed);
                     if rejected > 0 {
                         samples_rejected = samples_rejected.saturating_add(rejected);
                         capture_metrics.record_drops(rejected);
                     }
+                    if stream_opt.as_ref().is_some_and(|s| s.fault.is_failed()) {
+                        let ActiveStream { _stream, fault, .. } = stream_opt.take().unwrap();
+                        preflight_probe.log_if_pending("capture_preflight_partial");
+                        // Drop Stream first so the CPAL ALSA worker joins before reading errors.
+                        drop(_stream);
+                        let errors = fault.take_error_count();
+                        error_summary.record_first_fault(errors, now);
+                        clear_capture_buffers(&consumer, &mut audio_buffer);
+                        override_recheck.cancel();
+                        if stream_wanted {
+                            rebuild_backoff.schedule_after_fault(now);
+                        }
+                    } else if stream_opt.is_some() {
+                        rebuild_backoff.observe_healthy(now);
+                        let switch_target = stream_opt.as_ref().and_then(|active| {
+                            active
+                                .override_miss
+                                .as_deref()
+                                .map(|target| (target, active.device_name.as_str()))
+                        });
+                        if let Some((target, previous_device)) = switch_target {
+                            if should_switch_to_override(
+                                stream_wanted,
+                                Some(target),
+                                &mut override_recheck,
+                                now,
+                                list_input_device_names,
+                            ) {
+                                tracing::info!(
+                                    override_value = %target,
+                                    previous_device = %previous_device,
+                                    "AUDIO_DEVICE override device is available again; switching"
+                                );
+                                let ActiveStream { _stream, .. } = stream_opt.take().unwrap();
+                                preflight_probe.log_if_pending("capture_preflight_partial");
+                                drop(_stream);
+                                open_input_stream_with_backoff(
+                                    &mut stream_opt,
+                                    &mut rebuild_backoff,
+                                    &mut override_recheck,
+                                    &mut audio_buffer,
+                                    &consumer,
+                                    sample_rate,
+                                    channels,
+                                    &producer,
+                                    &rejected_samples,
+                                    &mut preflight_probe,
+                                    now,
+                                    "Audio stream switched to override device",
+                                    "Audio stream switch failed; backing off",
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(errors) = error_summary.take_due(now) {
+                        tracing::warn!(
+                            error_count = errors,
+                            window_secs = 5,
+                            "Audio stream error summary"
+                        );
+                    }
+
+                    if stream_opt.is_none() && stream_wanted && rebuild_backoff.is_due(now) {
+                        open_input_stream_with_backoff(
+                            &mut stream_opt,
+                            &mut rebuild_backoff,
+                            &mut override_recheck,
+                            &mut audio_buffer,
+                            &consumer,
+                            sample_rate,
+                            channels,
+                            &producer,
+                            &rejected_samples,
+                            &mut preflight_probe,
+                            now,
+                            "Audio stream rebuilt successfully",
+                            "Audio stream rebuild failed; backing off",
+                        );
+                    }
+
                     // Keep draining captured samples while playback suppression is active.
                     // This prevents speaker audio queued during the 400 ms tail from leaking
                     // into the first frame published after capture resumes.
-                    if !capture_gate.can_publish(Instant::now()) {
+                    if !capture_gate.can_publish(now) {
                         let flushed = clear_capture_buffers(&consumer, &mut audio_buffer);
                         if flushed > 0 {
                             let flushed = flushed as u64;
@@ -241,6 +337,9 @@ fn main() -> Result<()> {
                                 apply_audio_stream_action(
                                     audio_control.command,
                                     &mut stream_opt,
+                                    &mut stream_wanted,
+                                    &mut rebuild_backoff,
+                                    &mut override_recheck,
                                     &mut audio_buffer,
                                     &consumer,
                                     sample_rate,
@@ -274,6 +373,9 @@ fn main() -> Result<()> {
                                     apply_audio_stream_action(
                                         action,
                                         &mut stream_opt,
+                                        &mut stream_wanted,
+                                        &mut rebuild_backoff,
+                                        &mut override_recheck,
                                         &mut audio_buffer,
                                         &consumer,
                                         sample_rate,
@@ -402,10 +504,114 @@ fn apply_targeted_media_to_capture_gate(
     Ok(Some((control.entity_id, action)))
 }
 
+fn record_startup_open_failure(
+    rebuild_backoff: &mut RebuildBackoff,
+    now: Instant,
+    error: &eyre::Report,
+) {
+    let (_, retry_delay) = rebuild_backoff.on_rebuild_failure(now);
+    tracing::warn!(
+        retry_secs = retry_delay.as_secs(),
+        "Audio input unavailable ({}), running in silent mode. \
+             No audio will be captured or sent.",
+        error
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_input_stream_with_backoff(
+    stream_opt: &mut Option<ActiveStream>,
+    rebuild_backoff: &mut RebuildBackoff,
+    override_recheck: &mut OverrideRecheck,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    producer: &Arc<Mutex<ringbuf::HeapProd<f32>>>,
+    rejected_samples: &Arc<AtomicU64>,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    success_message: &'static str,
+    failure_message: &'static str,
+) {
+    open_input_stream_with(
+        stream_opt,
+        rebuild_backoff,
+        override_recheck,
+        audio_buffer,
+        consumer,
+        sample_rate,
+        channels,
+        preflight_probe,
+        now,
+        success_message,
+        failure_message,
+        || {
+            try_open_input_stream(
+                sample_rate,
+                channels,
+                producer.clone(),
+                rejected_samples.clone(),
+            )
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_input_stream_with<F>(
+    stream_opt: &mut Option<ActiveStream>,
+    rebuild_backoff: &mut RebuildBackoff,
+    override_recheck: &mut OverrideRecheck,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    success_message: &'static str,
+    failure_message: &'static str,
+    open_stream: F,
+) where
+    F: FnOnce() -> Result<ActiveStream>,
+{
+    clear_capture_buffers(consumer, audio_buffer);
+    match open_stream() {
+        Ok(active) => {
+            let is_fallback = active.override_miss.is_some();
+            *stream_opt = Some(active);
+            rebuild_backoff.on_stream_opened(now);
+            override_recheck.on_stream_opened(now, is_fallback);
+            *preflight_probe =
+                PreflightSignalProbe::new(sample_rate, channels, PRE_FLIGHT_DURATION_MS);
+            tracing::info!("{success_message}");
+        }
+        Err(e) => {
+            override_recheck.cancel();
+            let (became_unavailable, retry_delay) = rebuild_backoff.on_rebuild_failure(now);
+            if became_unavailable {
+                tracing::error!(
+                    error = %e,
+                    retry_secs = retry_delay.as_secs(),
+                    "Audio input device unavailable after 5 rebuild attempts; continuing periodic retry"
+                );
+            } else {
+                tracing::warn!(
+                    error = %e,
+                    retry_secs = retry_delay.as_secs(),
+                    "{failure_message}"
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_audio_stream_action(
     action: AudioAction,
-    stream_opt: &mut Option<Stream>,
+    stream_opt: &mut Option<ActiveStream>,
+    stream_wanted: &mut bool,
+    rebuild_backoff: &mut RebuildBackoff,
+    override_recheck: &mut OverrideRecheck,
     audio_buffer: &mut Vec<f32>,
     consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
     sample_rate: u32,
@@ -414,46 +620,79 @@ fn apply_audio_stream_action(
     rejected_samples: &Arc<AtomicU64>,
     preflight_probe: &mut PreflightSignalProbe,
 ) {
+    apply_audio_stream_action_with(
+        action,
+        stream_opt,
+        stream_wanted,
+        rebuild_backoff,
+        override_recheck,
+        audio_buffer,
+        consumer,
+        sample_rate,
+        channels,
+        preflight_probe,
+        Instant::now(),
+        || {
+            try_open_input_stream(
+                sample_rate,
+                channels,
+                producer.clone(),
+                rejected_samples.clone(),
+            )
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_stream_action_with<F>(
+    action: AudioAction,
+    stream_opt: &mut Option<ActiveStream>,
+    stream_wanted: &mut bool,
+    rebuild_backoff: &mut RebuildBackoff,
+    override_recheck: &mut OverrideRecheck,
+    audio_buffer: &mut Vec<f32>,
+    consumer: &Arc<Mutex<ringbuf::HeapCons<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    preflight_probe: &mut PreflightSignalProbe,
+    now: Instant,
+    open_stream: F,
+) where
+    F: FnOnce() -> Result<ActiveStream>,
+{
     match action {
         AudioAction::Start => {
+            *stream_wanted = true;
             if stream_opt.is_none() {
                 tracing::info!("Starting audio stream");
-                // Clear existing buffers and recreate stream
-                audio_buffer.clear();
-                if let Ok(mut cons) = consumer.lock() {
-                    // Drain any remaining samples
-                    while cons.try_pop().is_some() {}
-                }
-
-                match try_open_input_stream(
+                open_input_stream_with(
+                    stream_opt,
+                    rebuild_backoff,
+                    override_recheck,
+                    audio_buffer,
+                    consumer,
                     sample_rate,
                     channels,
-                    producer.clone(),
-                    rejected_samples.clone(),
-                ) {
-                    Ok(new_stream) => {
-                        *stream_opt = Some(new_stream);
-                        *preflight_probe = PreflightSignalProbe::new(
-                            sample_rate,
-                            channels,
-                            PRE_FLIGHT_DURATION_MS,
-                        );
-                        tracing::info!("Audio stream started");
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to start audio stream: {}", e);
-                    }
-                }
+                    preflight_probe,
+                    now,
+                    "Audio stream started",
+                    "Failed to start audio stream",
+                    open_stream,
+                );
             }
         }
         AudioAction::Stop => {
-            if let Some(_stream) = stream_opt.take() {
+            *stream_wanted = false;
+            rebuild_backoff.cancel();
+            override_recheck.cancel();
+            if let Some(active) = stream_opt.take() {
                 preflight_probe.log_if_pending("capture_preflight_partial");
                 tracing::info!("Stopping audio stream");
-                // Stream is dropped here, stopping capture
-                // Clear audio buffer
-                audio_buffer.clear();
+                drop(active);
+                clear_capture_buffers(consumer, audio_buffer);
                 tracing::info!("Audio stream stopped");
+            } else {
+                clear_capture_buffers(consumer, audio_buffer);
             }
         }
     }
@@ -486,6 +725,13 @@ fn clear_capture_buffers(
     cleared
 }
 
+fn list_input_device_names() -> Vec<String> {
+    let Ok(devices) = cpal::default_host().input_devices() else {
+        return Vec::new();
+    };
+    devices.filter_map(|device| device.name().ok()).collect()
+}
+
 /// Try to open a CPAL input stream. Returns Err if no microphone / ALSA device is available.
 /// Respects AUDIO_DEVICE env var: substring-matches against device names reported by cpal.
 /// Example: AUDIO_DEVICE="USB Audio" targets the USB camera mic on systems where card 0/1
@@ -495,7 +741,7 @@ fn try_open_input_stream(
     channels: u16,
     producer: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     rejected_samples: Arc<AtomicU64>,
-) -> Result<Stream> {
+) -> Result<ActiveStream> {
     let host = cpal::default_host();
     let default_device_name = host
         .default_input_device()
@@ -522,7 +768,7 @@ fn try_open_input_stream(
         })
         .collect();
 
-    let selected_index = match env::var("AUDIO_DEVICE")
+    let (selected_index, override_miss) = match env::var("AUDIO_DEVICE")
         .ok()
         .filter(|target| !target.trim().is_empty())
     {
@@ -532,7 +778,7 @@ fn try_open_input_stream(
                 .iter()
                 .position(|(name, _)| matches_device_override(name, &target))
             {
-                index
+                (index, None)
             } else {
                 let fallback_index = auto_select_device_index(
                     &devices,
@@ -549,7 +795,7 @@ fn try_open_input_stream(
                     ),
                     "AUDIO_DEVICE override did not match any input device; falling back to auto-detect"
                 );
-                fallback_index
+                (fallback_index, Some(target))
             }
         }
         None => {
@@ -558,7 +804,12 @@ fn try_open_input_stream(
                 default_device = ?default_device_name,
                 "Discovered audio input devices for auto-detect"
             );
-            auto_select_device_index(&devices, &available_names, default_device_name.as_deref())?
+            let index = auto_select_device_index(
+                &devices,
+                &available_names,
+                default_device_name.as_deref(),
+            )?;
+            (index, None)
         }
     };
 
@@ -607,24 +858,28 @@ fn try_open_input_stream(
         );
     }
 
+    let fault = StreamFaultSignal::new();
     let stream = match capture_plan.sample_format {
         SampleFormat::F32 => build_input_stream_for_format::<f32>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         SampleFormat::I16 => build_input_stream_for_format::<i16>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         SampleFormat::U16 => build_input_stream_for_format::<u16>(
             &device,
             &capture_plan,
             producer,
             rejected_samples,
+            fault.clone(),
         )?,
         sample_format => {
             return Err(eyre::eyre!(
@@ -635,7 +890,12 @@ fn try_open_input_stream(
         }
     };
     stream.play()?;
-    Ok(stream)
+    Ok(ActiveStream {
+        _stream: stream,
+        fault,
+        device_name,
+        override_miss,
+    })
 }
 
 fn auto_select_device_index(
@@ -656,6 +916,7 @@ fn build_input_stream_for_format<T>(
     capture_plan: &InputCapturePlan,
     producer: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     rejected_samples: Arc<AtomicU64>,
+    fault_for_cb: StreamFaultSignal,
 ) -> Result<Stream>
 where
     T: Sample + SizedSample,
@@ -673,7 +934,11 @@ where
                 rejected_samples.fetch_add(transform.last_output_len as u64, Ordering::Relaxed);
             }
         },
-        |err| tracing::error!("Audio stream error: {}", err),
+        move |err| {
+            if fault_for_cb.record_error() {
+                tracing::warn!(error = %err, "Audio stream error detected; scheduling rebuild");
+            }
+        },
         None,
     )?)
 }
@@ -776,8 +1041,9 @@ struct FrameResampler {
 
 impl FrameResampler {
     fn new(channels: usize, input_rate: u32, output_rate: u32) -> Self {
-        let integer_downsample_factor = (input_rate > output_rate && input_rate % output_rate == 0)
-            .then_some((input_rate / output_rate) as usize);
+        let integer_downsample_factor = (input_rate > output_rate
+            && input_rate.is_multiple_of(output_rate))
+        .then_some((input_rate / output_rate) as usize);
         Self {
             channels,
             input_rate,
@@ -985,5 +1251,185 @@ mod tests {
             apply_targeted_media_to_capture_gate(&other_entity_payload, None, &mut gate).unwrap();
         assert!(matches!(applied_unfiltered, Some((_, AudioAction::Start))));
         assert!(gate.can_publish(Instant::now()));
+    }
+
+    #[test]
+    fn unavailable_logs_report_actual_scheduled_delay_across_all_paths() {
+        struct CapturedLog {
+            message: String,
+            retry_secs: Option<u64>,
+        }
+
+        #[derive(Default)]
+        struct UnavailableLogCapture {
+            entries: Arc<Mutex<Vec<CapturedLog>>>,
+        }
+
+        #[derive(Default)]
+        struct FieldVisitor {
+            message: Option<String>,
+            retry_secs: Option<u64>,
+        }
+
+        impl tracing::field::Visit for FieldVisitor {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "retry_secs" {
+                    self.retry_secs = Some(value);
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl tracing::Subscriber for UnavailableLogCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut visitor = FieldVisitor::default();
+                event.record(&mut visitor);
+                if let Some(msg) = visitor.message {
+                    if msg.contains("unavailable") {
+                        self.entries.lock().unwrap().push(CapturedLog {
+                            message: msg,
+                            retry_secs: visitor.retry_secs,
+                        });
+                    }
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = UnavailableLogCapture {
+            entries: entries.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let ring = HeapRb::<f32>::new(4);
+            let (_producer, consumer) = ring.split();
+            let consumer = Arc::new(Mutex::new(consumer));
+            let mut audio_buffer = Vec::new();
+            let mut probe = PreflightSignalProbe::new(16_000, 1, 100);
+
+            // 1. Startup path: initial failure schedules 1s, then 4 tick retries -> failure #5 schedules 16s.
+            let mut startup_backoff = RebuildBackoff::new();
+            let mut startup_recheck = OverrideRecheck::new();
+            let mut t = Instant::now();
+            record_startup_open_failure(&mut startup_backoff, t, &eyre::eyre!("no mic"));
+            assert!(startup_backoff.is_due(t + Duration::from_secs(1)));
+            t += Duration::from_secs(1);
+
+            let mut stream_opt = None;
+            for step_secs in [2u64, 4, 8, 16] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut startup_backoff,
+                    &mut startup_recheck,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                assert!(!startup_backoff
+                    .is_due(t + Duration::from_secs(step_secs) - Duration::from_millis(1)));
+                assert!(startup_backoff.is_due(t + Duration::from_secs(step_secs)));
+                t += Duration::from_secs(step_secs);
+            }
+
+            // 2. AudioAction::Start path: Start failure #1 schedules 1s, failure #5 schedules 16s.
+            let mut start_backoff = RebuildBackoff::new();
+            let mut start_recheck = OverrideRecheck::new();
+            let mut stream_wanted = false;
+            let mut t_start = Instant::now();
+            apply_audio_stream_action_with(
+                AudioAction::Start,
+                &mut stream_opt,
+                &mut stream_wanted,
+                &mut start_backoff,
+                &mut start_recheck,
+                &mut audio_buffer,
+                &consumer,
+                16_000,
+                1,
+                &mut probe,
+                t_start,
+                || Err(eyre::eyre!("no mic")),
+            );
+            t_start += Duration::from_secs(1);
+            for step_secs in [2u64, 4, 8, 16] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut start_backoff,
+                    &mut start_recheck,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t_start,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                t_start += Duration::from_secs(step_secs);
+            }
+
+            // 3. Post-fault path: fault consumes 1s, 5 rebuild failures -> failure #5 schedules 30s.
+            let mut fault_backoff = RebuildBackoff::new();
+            let mut fault_recheck = OverrideRecheck::new();
+            let mut t_fault = Instant::now();
+            fault_backoff.schedule_after_fault(t_fault);
+            t_fault += Duration::from_secs(1);
+            for step_secs in [2u64, 4, 8, 16, 30] {
+                open_input_stream_with(
+                    &mut stream_opt,
+                    &mut fault_backoff,
+                    &mut fault_recheck,
+                    &mut audio_buffer,
+                    &consumer,
+                    16_000,
+                    1,
+                    &mut probe,
+                    t_fault,
+                    "ok",
+                    "fail",
+                    || Err(eyre::eyre!("no mic")),
+                );
+                t_fault += Duration::from_secs(step_secs);
+            }
+        });
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 4);
+        assert!(logged[0].message.contains("Audio input unavailable"));
+        assert_eq!(logged[0].retry_secs, Some(1));
+        assert!(logged[1]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[1].retry_secs, Some(16));
+        assert!(logged[2]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[2].retry_secs, Some(16));
+        assert!(logged[3]
+            .message
+            .contains("unavailable after 5 rebuild attempts"));
+        assert_eq!(logged[3].retry_secs, Some(30));
     }
 }

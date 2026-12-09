@@ -6,8 +6,9 @@ use crate::stt_transcript_routing::route_transcription;
 pub use crate::stt_transcript_routing::TranscriptRoute;
 use robo_rover_lib::{SpeechTranscription, SttStatus};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SttBridgeConfig {
@@ -30,6 +31,7 @@ pub(crate) struct BridgeInner {
 pub struct SttBridge {
     config: SttBridgeConfig,
     inner: Mutex<BridgeInner>,
+    notify: Arc<Notify>,
 }
 
 impl SttBridge {
@@ -45,7 +47,12 @@ impl SttBridge {
                 delivery_in_flight: false,
                 metrics: SttBridgeMetrics::default(),
             }),
+            notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
     }
 
     pub fn handle_control(
@@ -55,15 +62,24 @@ impl SttBridge {
         selected_target: Option<&str>,
         target_is_active: bool,
     ) -> Result<(), String> {
-        let mut inner = self.inner.lock().map_err(|_| "STT bridge lock poisoned")?;
-        handle_control(
-            &mut inner,
-            self.config,
-            owner_socket,
-            control,
-            selected_target,
-            target_is_active,
-        )
+        let (result, grew) = {
+            let mut inner = self.inner.lock().map_err(|_| "STT bridge lock poisoned")?;
+            let before_len = inner.queue.len();
+            let result = handle_control(
+                &mut inner,
+                self.config,
+                owner_socket,
+                control,
+                selected_target,
+                target_is_active,
+            );
+            let grew = inner.queue.len() > before_len;
+            (result, grew)
+        };
+        if grew {
+            self.notify.notify_one();
+        }
+        result
     }
 
     pub fn handle_audio(
@@ -71,47 +87,71 @@ impl SttBridge {
         owner_socket: &str,
         frame: VoiceCommandAudioFrame,
     ) -> Result<(), String> {
-        let mut inner = self.inner.lock().map_err(|_| "STT bridge lock poisoned")?;
-        handle_audio(&mut inner, self.config, owner_socket, frame)
+        let (result, grew) = {
+            let mut inner = self.inner.lock().map_err(|_| "STT bridge lock poisoned")?;
+            let before_len = inner.queue.len();
+            let result = handle_audio(&mut inner, self.config, owner_socket, frame);
+            let grew = inner.queue.len() > before_len;
+            (result, grew)
+        };
+        if grew {
+            self.notify.notify_one();
+        }
+        result
     }
 
     pub fn close_owner(&self, owner_socket: &str) -> usize {
-        let Ok(mut inner) = self.inner.lock() else {
-            return 0;
+        let (count, pushed_stop) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return 0;
+            };
+            let ids =
+                inner
+                    .streams
+                    .close_owner(owner_socket, Instant::now(), self.config.closing_ttl);
+            let count = ids.len();
+            let mut pushed_stop = false;
+            for id in ids {
+                pushed_stop |= enqueue_marked_close(&mut inner, id);
+            }
+            (count, pushed_stop)
         };
-        let ids = inner
-            .streams
-            .close_owner(owner_socket, Instant::now(), self.config.closing_ttl);
-        let count = ids.len();
-        for id in ids {
-            enqueue_marked_close(&mut inner, id);
+        if pushed_stop {
+            self.notify.notify_one();
         }
         count
     }
 
     pub fn sweep(&self) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        let outcome = inner.streams.sweep(
-            Instant::now(),
-            self.config.stream_idle_ttl,
-            self.config.closing_ttl,
-        );
-        for id in outcome.stop_streams {
-            enqueue_marked_close(&mut inner, id);
-        }
-        inner.metrics.expired_streams = inner
-            .metrics
-            .expired_streams
-            .saturating_add(outcome.expired_streams as u64);
-        if outcome.expired_streams > 0 {
-            tracing::info!(
-                metric = "browser_stt_expired_owners",
-                expired = outcome.expired_streams,
-                expired_total = inner.metrics.expired_streams,
-                "Expired closing browser speech ownership"
+        let pushed_stop = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let outcome = inner.streams.sweep(
+                Instant::now(),
+                self.config.stream_idle_ttl,
+                self.config.closing_ttl,
             );
+            let mut pushed_stop = false;
+            for id in outcome.stop_streams {
+                pushed_stop |= enqueue_marked_close(&mut inner, id);
+            }
+            inner.metrics.expired_streams = inner
+                .metrics
+                .expired_streams
+                .saturating_add(outcome.expired_streams as u64);
+            if outcome.expired_streams > 0 {
+                tracing::info!(
+                    metric = "browser_stt_expired_owners",
+                    expired = outcome.expired_streams,
+                    expired_total = inner.metrics.expired_streams,
+                    "Expired closing browser speech ownership"
+                );
+            }
+            pushed_stop
+        };
+        if pushed_stop {
+            self.notify.notify_one();
         }
     }
 
@@ -147,9 +187,15 @@ impl SttBridge {
     }
 
     pub fn request_status(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+        let requested = if let Ok(mut inner) = self.inner.lock() {
             inner.status_request_pending = true;
             inner.metrics.status_requests = inner.metrics.status_requests.saturating_add(1);
+            true
+        } else {
+            false
+        };
+        if requested {
+            self.notify.notify_one();
         }
     }
 

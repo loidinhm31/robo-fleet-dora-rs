@@ -7,7 +7,8 @@
 .PHONY: help models models-reset check-models build-orchestra build-rover build-all up-orchestra up-rover \
         up-rover-direct up-mongodb down-mongodb logs-mongodb up-workstation down logs-orchestra \
         logs-rover shell-orchestra shell-rover status clean build-rover-cross format format-check \
-	        format-file validate-recording-path validate-compose validate-workstation-compose validate-edge-voice-x86
+	        format-file validate-recording-path validate-compose validate-workstation-compose validate-edge-voice-x86 \
+	        prune-dora-logs
 
 # Default target
 .DEFAULT_GOAL := help
@@ -58,6 +59,7 @@ help:
 	@echo ""
 	@echo "Cleanup:"
 	@echo "  make clean           - Remove containers, images, and volumes"
+	@echo "  make prune-dora-logs [KEEP=10] [DRY_RUN=1] - Prune old Dora out/<uuid>/ run logs"
 	@echo ""
 	@echo "Rust formatting:"
 	@echo "  make format          - Format the full Rust workspace"
@@ -220,6 +222,11 @@ clean:
 	$(WORKSTATION_COMPOSE) --profile mongodb --profile orchestra --profile rover-kiwi down --rmi local -v
 	-docker image rm -f localhost/robo-orchestra:latest localhost/robo-rover-kiwi:latest
 	@echo "Cleanup complete!"
+
+KEEP ?= 10
+DRY_RUN ?=
+prune-dora-logs:
+	@./scripts/prune-dora-out.sh --keep "$(KEEP)" $(if $(filter 1 true yes,$(DRY_RUN)),--dry-run,)
 
 # =============================================================================
 # Advanced Commands

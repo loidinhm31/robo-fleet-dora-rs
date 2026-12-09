@@ -101,7 +101,7 @@ impl CompleteJointState {
     /// Get rover wheel positions
     pub fn get_rover_positions(&self) -> [f64; 3] {
         [
-            self.positions.get(0).copied().unwrap_or(0.0),
+            self.positions.first().copied().unwrap_or(0.0),
             self.positions.get(1).copied().unwrap_or(0.0),
             self.positions.get(2).copied().unwrap_or(0.0),
         ]
@@ -110,5 +110,11 @@ impl CompleteJointState {
     /// Get arm joint positions
     pub fn get_arm_positions(&self) -> Vec<f64> {
         self.positions.iter().skip(3).copied().collect()
+    }
+}
+
+impl Default for CompleteJointState {
+    fn default() -> Self {
+        Self::new()
     }
 }

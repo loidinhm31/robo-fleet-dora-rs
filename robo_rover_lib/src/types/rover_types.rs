@@ -147,6 +147,12 @@ impl RoverTelemetry {
         }
     }
 }
+
+impl Default for RoverTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// Rover command with metadata envelope.
 ///
 /// `target_entity_id` is set by the command parser for voice-sourced commands

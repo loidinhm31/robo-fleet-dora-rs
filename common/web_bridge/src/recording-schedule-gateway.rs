@@ -80,13 +80,7 @@ fn register_command(socket: &SocketRef, socket_id: &str, state: SharedState) {
                 command,
                 audit_actor: actor,
             };
-            if state
-                .schedule
-                .commands
-                .lock()
-                .map(|mut queue| queue.push_back(wrapped))
-                .is_err()
-            {
+            if state.schedule.enqueue_command(wrapped).is_err() {
                 state.schedule.take(&request_id);
                 reject(
                     &socket,
@@ -161,13 +155,7 @@ fn register_query(socket: &SocketRef, socket_id: &str, state: SharedState) {
                 );
                 return;
             }
-            if state
-                .schedule
-                .queries
-                .lock()
-                .map(|mut queue| queue.push_back(query))
-                .is_err()
-            {
+            if state.schedule.enqueue_query(query).is_err() {
                 state.schedule.take(&request_id);
                 reject(
                     &socket,

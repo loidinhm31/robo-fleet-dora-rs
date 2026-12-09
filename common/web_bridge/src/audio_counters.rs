@@ -276,7 +276,7 @@ mod tests {
         let snapshot = shared.cumulative_totals();
         assert_eq!(snapshot.frames_sent, clients * frames_per_client);
         assert_eq!(snapshot.frames_dropped, clients * drops_per_client);
-        assert_eq!(snapshot.client_disconnects, clients as u64);
+        assert_eq!(snapshot.client_disconnects, clients);
     }
 
     #[test]
