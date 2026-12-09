@@ -12,9 +12,13 @@
 ## Overview
 
 - **Priority**: P1 (Closes documentation drift F5, documents F4 pruning tool, and executes approval-gated build/test/runtime acceptance for all 6 fixes)
-- **Status**: Pending
+- **Status**: In progress — 2026-12-09
 - **Effort**: 1.5h (`docs-priority-and-log-pruning`: 0.25h, `runtime-acceptance-verification`: 1.25h)
 - **Goal**: Fix `CLAUDE.md` priority drift + add `prune-dora-logs` docs under Monitoring & Debugging (single `CLAUDE.md` writer), then run approval-gated static checks and all 4 live workstation runtime checks.
+
+## Completion notes
+
+- `docs-priority-and-log-pruning`: Done. `runtime-acceptance-verification`: not run; phase remains In progress.
 
 ## Key Insights
 
@@ -144,7 +148,7 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:docs-priority-and-log-pruning --> Fix CLAUDE.md command priority drift and document Dora out/ log pruning
+- [x] <!-- evcrate-task:docs-priority-and-log-pruning --> Fix CLAUDE.md command priority drift and document Dora out/ log pruning
 - [ ] <!-- evcrate-task:runtime-acceptance-verification --> Run approval-gated unit, clippy, fmt, and live runtime acceptance checks for all six fixes
 
 ## Success Criteria

@@ -108,6 +108,17 @@ dora graph rover-kiwi/rover-kiwi-dataflow.yml --open  # Visualize graph
 `DORA_ZENOH_MULTICAST=off` keeps dora node zenoh sessions off the bridges' :7447 (verified Phase 04).
 dora 1.2.0; 0.x daemons are incompatible — run `dora down` before upgrading.
 
+`dora clean` removes coordinator store records but leaves the per-run logs in `rover-kiwi/out/<uuid>/` and `orchestra/out/<uuid>/`. Use `prune-dora-logs` (backed by `scripts/prune-dora-out.sh`) to retain the newest `KEEP` UUID directories per location; directories for running dataflows are also preserved.
+
+```bash
+DRY_RUN=1 make prune-dora-logs KEEP=10
+make prune-dora-logs KEEP=10
+
+# Direct script invocation:
+./scripts/prune-dora-out.sh --keep 10 --dry-run
+./scripts/prune-dora-out.sh --keep 10
+```
+
 For the current Docker verification flow, prefer `docker ps`, container
 healthchecks, `docker top`, and `docker logs`. `dora list` is not a reliable
 in-container status probe for these images.
@@ -153,13 +164,13 @@ When adding new commands/telemetry:
 
 ### Command Priority System
 
-Rover controller uses priority-based arbitration:
-- **Emergency** (0): Emergency stop
-- **Normal** (2): Manual web UI commands
-- **High** (3): Visual servo commands
+Rover controller arbitrates manual and visual-servo commands using these priorities:
+- **Emergency** (4): Emergency stop (reserved highest priority)
+- **High** (3): Visual servo commands. `SERVO_COMMAND_TIMEOUT_MS` defaults to `500` ms; expiry is checked during arbitration triggered by a command arrival, not by an independent timer. While unexpired, a High servo command outranks Normal input, including UI `Stop`.
+- **Normal** (2): Manual web UI commands, including UI `Stop`
 - **Low** (1): Voice commands
 
-Higher priority overrides lower.
+Higher numeric priority wins.
 
 ### Additional Nodes (not in main dataflows)
 

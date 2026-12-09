@@ -23,9 +23,13 @@
 ## Overview
 
 - **Priority**: P1 (Eliminates ~1,100+ idle Tokio wakeups/s and 100 idle MongoDB `find_one`/s needed for Rev 9 variant `a-alt` idle power)
-- **Status**: Pending
+- **Status**: Done — 2026-12-09
 - **Effort**: 3.5h (`web-bridge-notify-command-queues`: 1h, `web-bridge-notify-media-recording-loops`: 1.5h, `web-bridge-event-loop-recv-async`: 1h)
 - **Goal**: Replace all 11 idle 5–10 ms sleep-poll loops in `web_bridge` with `Arc<tokio::sync::Notify>` wakeups (keeping existing bounded queues/admission semantics) and replace the blocking `events.recv()` + per-event 10 ms sleep in the main Dora event loop with `events.recv_async().await`.
+
+## Completion notes
+
+- Implemented and unit/fixture tested. Live idle CPU / `pidstat` check was deferred by the user and is NOT verified.
 
 ## Key Insights
 
@@ -245,9 +249,9 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:web-bridge-notify-command-queues --> Replace 10ms sleep-poll in 7 web_bridge command queue loops with tokio::sync::Notify
-- [ ] <!-- evcrate-task:web-bridge-notify-media-recording-loops --> Convert recording, schedule, walkie audio, and STT transport loops to Notify + intervals
-- [ ] <!-- evcrate-task:web-bridge-event-loop-recv-async --> Switch web_bridge main Dora event loop to events.recv_async().await and clean up task aborts
+- [x] <!-- evcrate-task:web-bridge-notify-command-queues --> Replace 10ms sleep-poll in 7 web_bridge command queue loops with tokio::sync::Notify
+- [x] <!-- evcrate-task:web-bridge-notify-media-recording-loops --> Convert recording, schedule, walkie audio, and STT transport loops to Notify + intervals
+- [x] <!-- evcrate-task:web-bridge-event-loop-recv-async --> Switch web_bridge main Dora event loop to events.recv_async().await and clean up task aborts
 
 ## Success Criteria
 

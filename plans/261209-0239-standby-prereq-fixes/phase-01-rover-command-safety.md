@@ -98,7 +98,7 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:rover-controller-safety --> Add stale servo timeout, pure arbitration tests, and Event::Stop Stop output in rover_controller
+- [x] <!-- evcrate-task:rover-controller-safety --> Add stale servo timeout, pure arbitration tests, and Event::Stop Stop output in rover_controller
 
 ## Success Criteria
 

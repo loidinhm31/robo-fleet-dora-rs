@@ -14,9 +14,13 @@
 ## Overview
 
 - **Priority**: P1 (Prevents Dora 1.2.0 120 s finish-straggler watchdog from killing quiet Orchestra dataflows)
-- **Status**: Pending
+- **Status**: Done — 2026-12-09
 - **Effort**: 0.5h
 - **Goal**: Add a `60 s` Dora timer input `power_keepalive` to `web-bridge` in `orchestra/orchestra-dataflow.yml` and handle `"power_keepalive"` explicitly in `web-bridge` without warnings.
+
+## Completion notes
+
+- Implemented and unit/fixture tested. Live >180 s keepalive run was deferred by the user and is NOT verified.
 
 ## Key Insights
 
@@ -92,7 +96,7 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:orchestra-keepalive-timer --> Add 60s power_keepalive timer input to orchestra web-bridge and handle it without warning
+- [x] <!-- evcrate-task:orchestra-keepalive-timer --> Add 60s power_keepalive timer input to orchestra web-bridge and handle it without warning
 
 ## Success Criteria
 

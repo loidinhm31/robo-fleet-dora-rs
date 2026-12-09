@@ -13,7 +13,7 @@
 ## Overview
 
 - **Priority**: P1 (Prevents unbounded disk growth under `rover-kiwi/out` [currently 1.7 GiB / 35 runs] and `orchestra/out` [60 MiB / 34 runs] before standby cycling starts)
-- **Status**: Pending
+- **Status**: Done — 2026-12-09
 - **Effort**: 1.5h
 - **Goal**: Add safe, UUID-scoped `scripts/prune-dora-out.sh` with `--keep N`, `--dry-run`, running-dataflow protection, and realpath containment; add fixture self-test `scripts/tests/prune-dora-out-test.sh`; wire `make prune-dora-logs`.
 
@@ -129,7 +129,7 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:dora-out-log-pruning --> Add UUID-scoped Dora out/ log pruning script, self-test fixture, and Makefile target
+- [x] <!-- evcrate-task:dora-out-log-pruning --> Add UUID-scoped Dora out/ log pruning script, self-test fixture, and Makefile target
 
 ## Success Criteria
 

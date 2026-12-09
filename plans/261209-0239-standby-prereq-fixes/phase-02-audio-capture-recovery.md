@@ -12,9 +12,13 @@
 ## Overview
 
 - **Priority**: P1 (Prevents 14–18M log lines / 30s disk-fill and tight ALSA POLLERR CPU spin)
-- **Status**: Pending
+- **Status**: Done — 2026-12-09
 - **Effort**: 2h
 - **Goal**: Bound CPAL ALSA error spins to `<= 50 ms`, rate-limit error logging to first error + at most one summary per 5 s, drop and rebuild the stream with exponential backoff (`1, 2, 4, 8, 16, 30 s`), respect `AudioAction::Start`/`Stop` user intent, and keep the node alive if the microphone disappears.
+
+## Completion notes
+
+- Implemented and unit/fixture tested. Live mic fault injection was deferred by the user and is NOT verified.
 
 ## Key Insights
 
@@ -137,7 +141,7 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:audio-capture-recovery --> Bound ALSA POLLERR spin with rate-limited logging and backoff stream rebuild in audio_capture
+- [x] <!-- evcrate-task:audio-capture-recovery --> Bound ALSA POLLERR spin with rate-limited logging and backoff stream rebuild in audio_capture
 
 ## Success Criteria
 
