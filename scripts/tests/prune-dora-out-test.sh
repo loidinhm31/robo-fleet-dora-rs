@@ -64,9 +64,11 @@ SYMLINK_CHILD="$OUT_DIR/$(uuid_for 0)"
 ln -s "$TMP_DIR/outside-victim" "$SYMLINK_CHILD"
 touch -h -d '2025-12-31 00:00:00 UTC' "$SYMLINK_CHILD"
 
-# Empty dir & symlinked target
-mkdir -p "$TMP_DIR/empty-out"
+# Empty dir, symlinked target, dangling symlink, and symlink-plus-dotdot jump
+mkdir -p "$TMP_DIR/empty-out" "$TMP_DIR/jump-base"
 ln -s "$OUT_DIR" "$TMP_DIR/symlink-out"
+ln -s "$TMP_DIR/does-not-exist" "$TMP_DIR/dangling-out"
+ln -s "$OUT_DIR/keep-me-not-uuid" "$TMP_DIR/jump-base/via-link"
 
 # Stub dora binary reporting oldest UUID (0001) in UPPERCASE
 FAKE_DORA="$TMP_DIR/fake-dora"
@@ -121,19 +123,38 @@ assert_exists "$SYMLINK_CHILD"
 assert_exists "$TMP_DIR/outside-victim/marker"
 pass "newest-5 + running-UUID + non-UUID + symlink/file preservation"
 
-# 4. Empty directory exits 0 without pipefail errors
-empty_out="$(DORA_BIN="$FAKE_DORA" "$SCRIPT" --keep 5 "$TMP_DIR/empty-out")"
-printf '%s\n' "$empty_out" | grep -q 'kept=0 skipped_running=0 pruned=0 dry_run=0' \
-  || fail "unexpected empty-out summary: $empty_out"
+# 4. Empty directory (including trailing slash/dot spelling) exits 0 without pipefail errors
+for empty_target in "$TMP_DIR/empty-out" "$TMP_DIR/empty-out//" "$TMP_DIR/empty-out/."; do
+  empty_out="$(DORA_BIN="$FAKE_DORA" "$SCRIPT" --keep 5 "$empty_target")"
+  printf '%s\n' "$empty_out" | grep -q 'kept=0 skipped_running=0 pruned=0 dry_run=0' \
+    || fail "unexpected empty-out summary for '$empty_target': $empty_out"
+done
 pass "empty directory handled cleanly"
 
-# 5. Symlinked target (with and without trailing slash) and regular file target must fail safely
-for bad_target in "$TMP_DIR/symlink-out" "$TMP_DIR/symlink-out/" "$REG_UUID_FILE"; do
+# 5. Symlinked targets (all trailing slash/dot/.. spellings) and regular files must fail safely
+for bad_target in \
+  "$TMP_DIR/symlink-out" \
+  "$TMP_DIR/symlink-out/" \
+  "$TMP_DIR/symlink-out//" \
+  "$TMP_DIR/symlink-out///" \
+  "$TMP_DIR/symlink-out/." \
+  "$TMP_DIR/symlink-out/./" \
+  "$TMP_DIR/symlink-out//." \
+  "$TMP_DIR/symlink-out/.//./" \
+  "$TMP_DIR/symlink-out/keep-me-not-uuid/.." \
+  "$TMP_DIR/jump-base/via-link/.." \
+  "$TMP_DIR/dangling-out" \
+  "$TMP_DIR/dangling-out//" \
+  "$TMP_DIR/dangling-out/." \
+  "$REG_UUID_FILE" \
+  "$REG_UUID_FILE/"; do
   if DORA_BIN="$FAKE_DORA" "$SCRIPT" --keep 1 "$bad_target" >"$TMP_DIR/bad-target.log" 2>&1; then
     fail "expected non-dir/symlink target '$bad_target' to fail"
   fi
+  grep -q 'not a symlink or file' "$TMP_DIR/bad-target.log" \
+    || fail "expected symlink/file rejection for '$bad_target', got: $(cat "$TMP_DIR/bad-target.log")"
 done
-# Verify symlink target did not touch real OUT_DIR
+# Verify rejected symlink targets did not touch real OUT_DIR
 for i in 1 8 9 10 11 12; do
   assert_exists "$OUT_DIR/$(uuid_for "$i")"
 done
@@ -160,5 +181,15 @@ assert_not_exists "$FALLBACK_DIR/$(uuid_for 2)"
 assert_exists "$FALLBACK_DIR/$(uuid_for 3)"
 assert_exists "$FALLBACK_DIR/$(uuid_for 4)"
 pass "unavailable dora fallback prunes safely"
+
+# 8. Protected directories (/ and repo root) must be refused (always --dry-run)
+for protected_target in "/" "///" "/./" "$REPO_ROOT" "$REPO_ROOT/" "$REPO_ROOT//" "$REPO_ROOT/."; do
+  if DORA_BIN="$FAKE_DORA" "$SCRIPT" --keep 1 --dry-run "$protected_target" >"$TMP_DIR/protected.log" 2>&1; then
+    fail "expected protected target '$protected_target' to fail"
+  fi
+  grep -q 'refusing to prune protected directory' "$TMP_DIR/protected.log" \
+    || fail "expected protected-dir error for '$protected_target', got: $(cat "$TMP_DIR/protected.log")"
+done
+pass "protected directories (/ and repo root) refused"
 
 printf 'All %d prune-dora-out self-tests passed\n' "$passed"

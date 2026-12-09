@@ -89,21 +89,37 @@ for target in "${targets[@]}"; do
     exit 2
   fi
 
-  # Strip trailing slashes (except '/') so -L catches symlinked targets passed as 'link/'.
-  clean_target="${target%/}"
-  [[ -n "$clean_target" ]] || clean_target="/"
+  # Normalize lexically without following symlinks so trailing slashes, '/.',
+  # and 'link/sub/..' collapse to the symlink itself before -L / type checks.
+  logical_target="$(realpath -m -s -- "$target")"
 
-  if [[ ! -e "$clean_target" && ! -L "$clean_target" ]]; then
-    printf 'out_dir=%s kept=0 skipped_running=0 pruned=0 dry_run=%d status=missing\n' "$target" "$dry_run"
-    continue
-  fi
-
-  if [[ ! -d "$clean_target" || -L "$clean_target" ]]; then
+  if [[ -L "$logical_target" || ( -e "$logical_target" && ! -d "$logical_target" ) ]]; then
     printf 'Error: target must be a real directory, not a symlink or file: %s\n' "$target" >&2
     exit 1
   fi
 
-  out_real="$(realpath -e -- "$clean_target")"
+  if [[ ! -e "$target" ]]; then
+    printf 'out_dir=%s kept=0 skipped_running=0 pruned=0 dry_run=%d status=missing\n' "$target" "$dry_run"
+    continue
+  fi
+
+  if [[ ! -d "$target" ]]; then
+    printf 'Error: target must be a real directory, not a symlink or file: %s\n' "$target" >&2
+    exit 1
+  fi
+
+  out_real="$(realpath -e -- "$target")"
+  if [[ "$logical_target" != "/" ]]; then
+    parent_dir="${logical_target%/*}"
+    [[ -n "$parent_dir" ]] || parent_dir="/"
+    base_name="${logical_target##*/}"
+    parent_real="$(realpath -e -- "$parent_dir" 2>/dev/null || true)"
+    if [[ -z "$parent_real" || "$out_real" != "${parent_real%/}/$base_name" ]]; then
+      printf 'Error: target must be a real directory, not a symlink or file: %s\n' "$target" >&2
+      exit 1
+    fi
+  fi
+
   if [[ "$out_real" == "/" || "$out_real" == "$REPO_ROOT" || "$out_real" == "$REPO_ROOT_REAL" ]]; then
     printf 'Error: refusing to prune protected directory: %s\n' "$out_real" >&2
     exit 1
