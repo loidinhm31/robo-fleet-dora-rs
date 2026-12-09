@@ -119,8 +119,8 @@ pub(crate) fn handle_audio(
     Ok(())
 }
 
-pub(crate) fn enqueue_marked_close(inner: &mut BridgeInner, stream_id: Uuid) {
-    if inner
+pub(crate) fn enqueue_marked_close(inner: &mut BridgeInner, stream_id: Uuid) -> bool {
+    let pushed_stop = if inner
         .queue
         .iter()
         .any(|message| message.stream_id() == Some(stream_id) && message.is_start())
@@ -129,12 +129,15 @@ pub(crate) fn enqueue_marked_close(inner: &mut BridgeInner, stream_id: Uuid) {
             .queue
             .retain(|message| message.stream_id() != Some(stream_id));
         inner.streams.remove(stream_id);
+        false
     } else {
         inner
             .queue
             .push_back(SttDoraMessage::Control(BrowserControlOutput::Stop {
                 stream_id,
             }));
-    }
+        true
+    };
     inner.metrics.terminated_streams = inner.metrics.terminated_streams.saturating_add(1);
+    pushed_stop
 }

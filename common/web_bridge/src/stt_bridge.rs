@@ -101,41 +101,40 @@ impl SttBridge {
     }
 
     pub fn close_owner(&self, owner_socket: &str) -> usize {
-        let (count, grew) = {
+        let (count, pushed_stop) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return 0;
             };
-            let before_len = inner.queue.len();
             let ids =
                 inner
                     .streams
                     .close_owner(owner_socket, Instant::now(), self.config.closing_ttl);
             let count = ids.len();
+            let mut pushed_stop = false;
             for id in ids {
-                enqueue_marked_close(&mut inner, id);
+                pushed_stop |= enqueue_marked_close(&mut inner, id);
             }
-            let grew = inner.queue.len() > before_len;
-            (count, grew)
+            (count, pushed_stop)
         };
-        if grew {
+        if pushed_stop {
             self.notify.notify_one();
         }
         count
     }
 
     pub fn sweep(&self) {
-        let grew = {
+        let pushed_stop = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            let before_len = inner.queue.len();
             let outcome = inner.streams.sweep(
                 Instant::now(),
                 self.config.stream_idle_ttl,
                 self.config.closing_ttl,
             );
+            let mut pushed_stop = false;
             for id in outcome.stop_streams {
-                enqueue_marked_close(&mut inner, id);
+                pushed_stop |= enqueue_marked_close(&mut inner, id);
             }
             inner.metrics.expired_streams = inner
                 .metrics
@@ -149,9 +148,9 @@ impl SttBridge {
                     "Expired closing browser speech ownership"
                 );
             }
-            inner.queue.len() > before_len
+            pushed_stop
         };
-        if grew {
+        if pushed_stop {
             self.notify.notify_one();
         }
     }
