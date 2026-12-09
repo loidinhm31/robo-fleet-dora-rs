@@ -1,7 +1,7 @@
 ---
 title: "Standby Prerequisite Fixes (Step 0)"
 description: "Six prerequisite safety, reliability, keepalive, log-pruning, and idle-CPU fixes required before the Rev 9 standby power-service plan."
-status: in-progress
+status: completed
 priority: P1
 effort: 10.5h
 branch: feat/standby-prereq-fixes
@@ -16,7 +16,7 @@ created: 2026-12-09
 Prerequisite fix plan for the approved Rev 9 standby power design (`plans/reports/brainstorm-261207-2334-deep-sleep-power-mode.md` §12.1, §12.2, §15, §20; `plans/reports/agy-review-261208-2208-standby-design-simplify.md`). Implement on a dedicated feature branch off `main`; do not touch unrelated uncommitted `models/scripts/setup-models.sh` or `.env` files. **Rev 1**: red-team fixes F-1–F-8, OQ1–OQ3 (`evc-code-reviewer-261209-0251-standby-prereq-plan-review.md`). **Rev 2**: validation reduced Phase 01 to D1b–d stale-servo timeout only.
 
 <!-- evcrate-progress:start -->
-Tasks: 8/9 completed; remaining: 1.
+Tasks: 9/9 completed; remaining: 0.
 <!-- evcrate-progress:end -->
 
 ## Phases
@@ -28,7 +28,7 @@ Tasks: 8/9 completed; remaining: 1.
 | 3 | Orchestra Keepalive | F3: 60s Dora timer input on `web-bridge` + explicit match arm | Done | 0.5h | [phase-03](./phase-03-orchestra-keepalive.md) |
 | 4 | Dora Out Log Pruning | F4: `scripts/prune-dora-out.sh`, fixture self-test, Makefile target | Done | 1.5h | [phase-04](./phase-04-dora-out-log-pruning.md) |
 | 5 | Web-Bridge Event-Driven Loops | F6: Replace 11 idle sleep-poll loops with `Notify` + `events.recv_async()` | Done | 3.5h | [phase-05](./phase-05-web-bridge-event-driven-loops.md) |
-| 6 | Docs & Runtime Verification | F5 + F4 docs in `CLAUDE.md`; approval-gated runtime acceptance | In progress | 1.5h | [phase-06](./phase-06-docs-and-verification.md) |
+| 6 | Docs & Runtime Verification | F5 + F4 docs in `CLAUDE.md`; approval-gated runtime acceptance | Done | 1.5h | [phase-06](./phase-06-docs-and-verification.md) |
 
 ## Ownership & Sequencing
 
@@ -54,13 +54,13 @@ Tasks: 8/9 completed; remaining: 1.
 - **Future motor-node safety**: A stop-on-silence watchdog is needed for any future velocity-driven motor node.
 - **Branch overlap**: `feat/fleet-resources-monitoring` edits overlapping files; expect merge conflicts.
 - **Secrets**: Never read/print `.env`; no `set -x` in bash scripts.
-- **Unresolved**: (1) Confirm live `dora list --status running -q` output on target host when runtime checks are approved (verified in `dora-cli-1.2.0` source). (2) Confirm `SERVO_COMMAND_TIMEOUT_MS` default `500` ms fits live visual-servo cadence (20–30 Hz).
+- **Unresolved**: (1) F3 was observed Running for 190 s; whether a longer keepalive window is needed is unresolved. (2) Confirm `SERVO_COMMAND_TIMEOUT_MS` default `500` ms fits live visual-servo cadence (20–30 Hz).
 
 ## Validation Summary
 
 **Validated:** 2026-12-09 · **Questions asked:** 5 · **Status:** validated; revision 2 applied (Phase 01 = stale-servo timeout only) — ready
-**Plan status:** 2026-12-09 · in-progress; implementation review cycle 2 approved (9/10).
-**Acceptance:** `runtime-acceptance-verification` was not run; `clippy -D warnings` is unmet (pre-existing lints in `robo_rover_lib`, `web_bridge`, and `audio_capture`; no new diagnostics on changed lines).
+**Plan status:** 2026-12-10 · completed; 9/9 tasks complete; cycle 3 review found no critical issue (8/10; sole clippy warning fixed in `f2a787f`).
+**Acceptance:** Clippy gate met after `f2a787f`; live acceptance evidence complete. Real log pruning intentionally skipped by user decision; see Phase 06 evidence and limits.
 
 ### Confirmed Decisions
 - Emergency latch (D1a): **removed** from scope.

@@ -12,13 +12,35 @@
 ## Overview
 
 - **Priority**: P1 (Closes documentation drift F5, documents F4 pruning tool, and executes approval-gated build/test/runtime acceptance for all 6 fixes)
-- **Status**: In progress — 2026-12-09
+- **Status**: Completed — 2026-12-10
 - **Effort**: 1.5h (`docs-priority-and-log-pruning`: 0.25h, `runtime-acceptance-verification`: 1.25h)
 - **Goal**: Fix `CLAUDE.md` priority drift + add `prune-dora-logs` docs under Monitoring & Debugging (single `CLAUDE.md` writer), then run approval-gated static checks and all 4 live workstation runtime checks.
 
 ## Completion notes
 
-- `docs-priority-and-log-pruning`: Done. `runtime-acceptance-verification`: not run; phase remains In progress.
+- `docs-priority-and-log-pruning`: Done. `runtime-acceptance-verification`: complete — 2026-12-10; real prune intentionally skipped by user decision.
+
+## Phase 06 evidence
+
+- **F1 — PASS (static):** `rover_controller` 7/7 tests.
+- **F2 — PASS (static + live; `3925c7f`):** focused `audio_capture` rerun 28/28; absent-device startup and hot unplug/replug returned capture to `hw:CARD=Camera,DEV=0`; 8 event lines, post-switch 0 drops/errors, CPU 1.1–1.3% of one core.
+- **F3 — PASS (live, 190 s):** orchestra remained Running with 5 nodes; 0 `Unhandled dora input` warnings.
+- **F4 — PASS (self-test + dry run):** self-test 8/8; dry run reported 49 would-delete directories, with the running UUID absent from prune lines. Real prune intentionally skipped by user decision.
+- **F5 — PASS (static/docs):** priority and pruning docs corrected; `Emergency (0)` grep found no matches.
+- **F6 — MEASURED:** updated 46.75 vs baseline 634.57 voluntary context switches/s (~13.6x fewer); one uncontrolled pair.
+- **Static totals:** combined cargo tests: `rover_controller` 7/7, `audio_capture` 25/25 (later F2 rerun 28/28), `web_bridge` 132/132, `robo_rover_lib` 52 unit + 1 doc; 0 failures. Clippy for `rover_controller`, `audio_capture`, `web_bridge`, and `robo_rover_lib` with `--all-targets -D warnings` exited 0 after `f2a787f`; `cargo fmt --all -- --check` and bash syntax check exited 0.
+- **Review:** cycle 3 scored 8/10, no critical issues; sole clippy warning fixed in `f2a787f`.
+
+Evidence: [static and binaries](../reports/evc-tester-261209-phase06-static-and-binaries.md); [live F3/F6/F4 rerun](../reports/evc-tester-261209-phase06-live-f3-f6-f4-rerun.md); [F2 live device-return](../reports/coordinator-261210-phase06-f2-device-return-live.md); [cycle-3 review](../reports/evc-code-reviewer-261209-phase06-cycle3.md); [merge-risk assessment](../reports/merge-risk-261209-standby-prereq-fixes.md).
+
+## Known limits
+
+- F6 is one baseline/updated pair; no order control.
+- F4 `skipped_running` branch not exercised live; real prune skipped.
+- `AudioAction::Stop` live behavior untested (unit tests only).
+- `web_bridge` has a non-fatal unused `image` dependency warning.
+- Silent backoff for a persistently unopenable override remains a policy question.
+- F3 observed for 190 s only; longer window not tested.
 
 ## Key Insights
 
@@ -149,12 +171,12 @@
 ```
 
 - [x] <!-- evcrate-task:docs-priority-and-log-pruning --> Fix CLAUDE.md command priority drift and document Dora out/ log pruning
-- [ ] <!-- evcrate-task:runtime-acceptance-verification --> Run approval-gated unit, clippy, fmt, and live runtime acceptance checks for all six fixes
+- [x] <!-- evcrate-task:runtime-acceptance-verification --> Run approval-gated unit, clippy, fmt, and live runtime acceptance checks for all six fixes — completed 2026-12-10
 
 ## Success Criteria
 
 - Documentation matches implemented code and operational workflow.
-- All static checks and all 4 live runtime acceptance gates pass with recorded evidence, unlocking the downstream Rev 9 standby `power-service` implementation plan.
+- Static checks pass; F2/F3 live checks pass, F6 is measured, and F4 dry-run passes; real log pruning intentionally skipped by user decision.
 
 ## Risk Assessment & Security Considerations
 
