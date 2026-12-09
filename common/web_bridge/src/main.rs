@@ -89,7 +89,9 @@ mod voice_runtime;
 #[path = "walkie-audio.rs"]
 mod walkie_audio;
 use stt_bridge::{SttBridge, SttBridgeConfig, TranscriptRoute};
-use stt_protocol::{send_dora_message, SttOutputIds, VoiceCommandAudioFrame, VoiceCommandControl};
+use stt_protocol::{
+    send_dora_message, SttDoraMessage, SttOutputIds, VoiceCommandAudioFrame, VoiceCommandControl,
+};
 use stt_socket_delivery::{emit_authenticated, AUTHENTICATED_ROOM};
 use voice_runtime::{ConfigUpdateOutcome, VoiceRuntimeState};
 use walkie_audio::{WalkieAudioFrameMetadata, WalkieIngress};
@@ -287,6 +289,71 @@ fn send_dora_json_output<T: Serialize>(
         true
     } else {
         false
+    }
+}
+
+fn expire_schedule_requests(state: &SharedState) {
+    for (request_id, pending) in state.schedule.expire() {
+        tracing::warn!(
+            request_id,
+            socket_id = pending.socket_id,
+            kind = ?pending.kind,
+            "recording schedule request timed out"
+        );
+    }
+}
+
+async fn run_stt_transport_loop<F>(stt_bridge: Arc<SttBridge>, mut deliver: F)
+where
+    F: FnMut(&SttDoraMessage) -> Result<(), String>,
+{
+    let stt_notify = stt_bridge.notifier();
+    let mut sweep_interval = tokio::time::interval(Duration::from_secs(1));
+    sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut retry_needed = false;
+        let mut drained = 0usize;
+        while drained < QUEUE_DRAIN_BATCH_LIMIT {
+            let Some(message) = stt_bridge.pop_message() else {
+                break;
+            };
+            drained += 1;
+            match deliver(&message) {
+                Ok(()) => stt_bridge.complete_delivery(),
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "Failed to forward browser STT transport message; retrying in order"
+                    );
+                    stt_bridge.retry_delivery(message);
+                    retry_needed = true;
+                    break;
+                }
+            }
+        }
+        if retry_needed {
+            let retry_sleep = tokio::time::sleep(Duration::from_millis(100));
+            tokio::pin!(retry_sleep);
+            loop {
+                tokio::select! {
+                    _ = sweep_interval.tick() => {
+                        stt_bridge.sweep();
+                    }
+                    _ = &mut retry_sleep => break,
+                }
+            }
+            continue;
+        }
+        if drained == QUEUE_DRAIN_BATCH_LIMIT {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        tokio::select! {
+            _ = sweep_interval.tick() => {
+                stt_bridge.sweep();
+            }
+            _ = stt_notify.notified() => {}
+        }
     }
 }
 
@@ -1114,6 +1181,7 @@ struct SharedState {
     pub tts_command_queue: Arc<Mutex<Vec<TtsCommand>>>,
     pub tts_command_notify: Arc<Notify>,
     pub walkie_ingress: Arc<Mutex<WalkieIngress>>,
+    pub walkie_notify: Arc<Notify>,
     pub stt_bridge: Arc<SttBridge>,
     pub fleet_subscription_command_queue: Arc<Mutex<Vec<WebFleetSubscriptionCommand>>>,
     pub fleet_subscription_notify: Arc<Notify>,
@@ -1186,6 +1254,7 @@ impl SharedState {
             tts_command_queue: Arc::new(Mutex::new(Vec::new())),
             tts_command_notify: Arc::new(Notify::new()),
             walkie_ingress: Arc::new(Mutex::new(WalkieIngress::default())),
+            walkie_notify: Arc::new(Notify::new()),
             stt_bridge: Arc::new(SttBridge::new(stt_bridge_config())),
             fleet_subscription_command_queue: Arc::new(Mutex::new(Vec::new())),
             fleet_subscription_notify: Arc::new(Notify::new()),
@@ -1608,9 +1677,7 @@ fn setup_socketio(
                 let queued = admitted.is_ok()
                     && shared_state_clone
                         .recording
-                        .clip_queries
-                        .lock()
-                        .map(|mut queue| queue.push_back(query))
+                        .enqueue_clip_query(query)
                         .is_ok();
                 if !queued {
                     shared_state_clone.recording.take(&request_id);
@@ -1684,9 +1751,7 @@ fn setup_socketio(
                 let queued = admitted.is_ok()
                     && shared_state_clone
                         .recording
-                        .playback_queries
-                        .lock()
-                        .map(|mut queue| queue.push_back(request))
+                        .enqueue_playback_query(request)
                         .is_ok();
                 if !queued {
                     shared_state_clone.recording.take(&request_id);
@@ -1735,7 +1800,7 @@ fn setup_socketio(
                     emit_recording_event(&socket, "recording_delete_result", rejected_recording_delete(&request_id, RecordingReasonCode::ResourceLimit, reason));
                     return;
                 }
-                let queued = shared_state_clone.recording.delete_queries.lock().map(|mut queue| queue.push_back(request)).is_ok();
+                let queued = shared_state_clone.recording.enqueue_delete_query(request).is_ok();
                 if !queued {
                     shared_state_clone.recording.take(&request_id);
                     emit_recording_event(&socket, "recording_delete_result", rejected_recording_delete(&request_id, RecordingReasonCode::Internal, "recording delete queue unavailable"));
@@ -2176,6 +2241,7 @@ fn setup_socketio(
                     );
                     return;
                 }
+                shared_state_clone.walkie_notify.notify_one();
                 let selected_target = selected_target_entity(&shared_state_clone);
                 if is_target_active(&shared_state_clone, &selected_target) {
                     if let Ok(mut admission) = shared_state_clone.voice_admission.lock() {
@@ -2849,11 +2915,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state_clone_recording = shared_state.clone();
     let _recording_processor = tokio::spawn(async move {
+        let recording_notify = state_clone_recording.recording.notifier();
         loop {
-            let next = state_clone_recording
-                .recording
-                .next_command()
-                .and_then(|queued| {
+            let mut drained = 0usize;
+            while drained < QUEUE_DRAIN_BATCH_LIMIT {
+                if let Some(queued) = state_clone_recording.recording.next_command() {
+                    drained += 1;
                     if let Some(guard) = queued.scheduled_guard.as_ref() {
                         let current = state_clone_recording
                             .scheduled_coordinator
@@ -2878,59 +2945,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 generation = guard.generation,
                                 "discarded stale scheduled recorder command"
                             );
-                            return None;
+                            continue;
                         }
                     }
-                    serde_json::to_vec(&queued.command)
-                        .ok()
-                        .map(|bytes| (recording_session_command_output.clone(), bytes))
-                })
-                .or_else(|| {
-                    state_clone_recording
-                        .recording
-                        .clip_queries
-                        .lock()
-                        .ok()
-                        .and_then(|mut queue| {
-                            queue
-                                .pop_front()
-                                .and_then(|query| serde_json::to_vec(&query).ok())
-                                .map(|bytes| (recording_clip_query_output.clone(), bytes))
-                        })
-                })
-                .or_else(|| {
-                    state_clone_recording
-                        .recording
-                        .playback_queries
-                        .lock()
-                        .ok()
-                        .and_then(|mut queue| {
-                            queue
-                                .pop_front()
-                                .and_then(|request| serde_json::to_vec(&request).ok())
-                                .map(|bytes| (recording_playback_ticket_output.clone(), bytes))
-                        })
-                });
-            let next = next.or_else(|| {
-                state_clone_recording
-                    .recording
-                    .delete_queries
-                    .lock()
-                    .ok()
-                    .and_then(|mut queue| {
-                        queue
-                            .pop_front()
-                            .and_then(|request| serde_json::to_vec(&request).ok())
-                            .map(|bytes| (recording_delete_output.clone(), bytes))
-                    })
-            });
-            if let Some((output, bytes)) = next {
-                let arrow_data = BinaryArray::from_vec(vec![bytes.as_slice()]);
-                if let Ok(mut node_guard) = node_clone_recording.lock() {
-                    let _ = node_guard.send_output(output, Default::default(), arrow_data);
+                    send_dora_json_output(
+                        &node_clone_recording,
+                        &recording_session_command_output,
+                        &queued.command,
+                    );
+                    continue;
                 }
+                if let Some(query) = state_clone_recording.recording.next_clip_query() {
+                    drained += 1;
+                    send_dora_json_output(
+                        &node_clone_recording,
+                        &recording_clip_query_output,
+                        &query,
+                    );
+                    continue;
+                }
+                if let Some(request) = state_clone_recording.recording.next_playback_query() {
+                    drained += 1;
+                    send_dora_json_output(
+                        &node_clone_recording,
+                        &recording_playback_ticket_output,
+                        &request,
+                    );
+                    continue;
+                }
+                if let Some(request) = state_clone_recording.recording.next_delete_query() {
+                    drained += 1;
+                    send_dora_json_output(
+                        &node_clone_recording,
+                        &recording_delete_output,
+                        &request,
+                    );
+                    continue;
+                }
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if drained == QUEUE_DRAIN_BATCH_LIMIT
+                || state_clone_recording.recording.has_queued_work()
+            {
+                tokio::task::yield_now().await;
+            } else {
+                recording_notify.notified().await;
+            }
         }
     });
 
@@ -2942,55 +3002,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Keep a dequeued feedback item locally until Dora accepts it. This is
         // bounded to one item and prevents a transient output failure from
         // converting terminal recorder evidence into a dropped scheduler reply.
+        let schedule_notify = state_clone_schedule.schedule.notifier();
+        let spool_notify = state_clone_schedule.schedule_feedback_spool.notifier();
+        let mut expire_interval = tokio::time::interval(Duration::from_secs(1));
+        expire_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_feedback = None;
         let mut prefer_feedback = true;
         loop {
-            for (request_id, pending) in state_clone_schedule.schedule.expire() {
-                tracing::warn!(
-                    request_id,
-                    socket_id = pending.socket_id,
-                    kind = ?pending.kind,
-                    "recording schedule request timed out"
-                );
-            }
-            let mut feedback = if let Some(feedback) = pending_feedback.take() {
-                Some(feedback)
-            } else {
-                match state_clone_schedule.schedule_feedback_spool.next().await {
-                    Ok(feedback) => feedback,
-                    Err(error) => {
-                        tracing::error!(%error, "recording scheduler feedback spool unavailable; pausing schedule delivery");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
+            let mut drained = 0usize;
+            let mut needs_retry_delay = false;
+            while drained < QUEUE_DRAIN_BATCH_LIMIT {
+                let mut feedback = if let Some(feedback) = pending_feedback.take() {
+                    Some(feedback)
+                } else if state_clone_schedule.schedule_feedback_spool.take_dirty() {
+                    match state_clone_schedule.schedule_feedback_spool.next().await {
+                        Ok(Some(entry)) => {
+                            // Keep dirty set until Mongo returns Ok(None) so multi-item backlogs drain cleanly.
+                            state_clone_schedule.schedule_feedback_spool.mark_dirty();
+                            Some(entry)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            state_clone_schedule.schedule_feedback_spool.mark_dirty();
+                            tracing::error!(%error, "recording scheduler feedback spool unavailable; pausing schedule delivery");
+                            needs_retry_delay = true;
+                            break;
+                        }
                     }
-                }
-            };
-            let request = state_clone_schedule
-                .schedule
-                .next_command()
-                .and_then(|value| serde_json::to_vec(&value).ok())
-                .map(|bytes| (recording_schedule_command_output.clone(), bytes, false))
-                .or_else(|| {
-                    state_clone_schedule
-                        .schedule
-                        .next_query()
-                        .and_then(|value| serde_json::to_vec(&value).ok())
-                        .map(|bytes| (recording_schedule_query_output.clone(), bytes, false))
-                });
-            let next = if let Some(value) = feedback
-                .as_ref()
-                .filter(|_| prefer_feedback || request.is_none())
-            {
-                serde_json::to_vec(&value.feedback)
-                    .ok()
-                    .map(|bytes| (scheduler_feedback_output.clone(), bytes, true))
-            } else {
-                if feedback.is_some() {
-                    pending_feedback = feedback.take();
-                }
-                request
-            };
-            if let Some((output, bytes, is_feedback)) = next {
+                } else {
+                    None
+                };
+                let request = state_clone_schedule
+                    .schedule
+                    .next_command()
+                    .and_then(|value| serde_json::to_vec(&value).ok())
+                    .map(|bytes| (recording_schedule_command_output.clone(), bytes, false))
+                    .or_else(|| {
+                        state_clone_schedule
+                            .schedule
+                            .next_query()
+                            .and_then(|value| serde_json::to_vec(&value).ok())
+                            .map(|bytes| (recording_schedule_query_output.clone(), bytes, false))
+                    });
+                let next = if let Some(value) = feedback
+                    .as_ref()
+                    .filter(|_| prefer_feedback || request.is_none())
+                {
+                    serde_json::to_vec(&value.feedback)
+                        .ok()
+                        .map(|bytes| (scheduler_feedback_output.clone(), bytes, true))
+                } else {
+                    if feedback.is_some() {
+                        pending_feedback = feedback.take();
+                    }
+                    request
+                };
+                let Some((output, bytes, is_feedback)) = next else {
+                    if feedback.is_some() {
+                        // Serialization of a typed protocol value should not fail. Retain
+                        // it defensively rather than silently losing terminal feedback.
+                        pending_feedback = feedback;
+                    }
+                    break;
+                };
+                drained += 1;
                 let arrow_data = BinaryArray::from_vec(vec![bytes.as_slice()]);
                 let send_result = node_clone_schedule
                     .lock()
@@ -2999,34 +3074,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         node.send_output(output, Default::default(), arrow_data)
                             .map_err(|error| error.to_string())
                     });
-                let sent = send_result.is_ok();
-                if let Err(error) = send_result {
-                    tracing::warn!(%error, "failed to forward recording schedule message");
-                    if is_feedback {
-                        pending_feedback = feedback;
+                match send_result {
+                    Ok(()) => {
+                        if is_feedback {
+                            let Some(feedback) = feedback.take() else {
+                                unreachable!("feedback output requires a spool entry")
+                            };
+                            if let Err(error) = state_clone_schedule
+                                .schedule_feedback_spool
+                                .acknowledge(&feedback.id)
+                                .await
+                            {
+                                tracing::warn!(%error, "scheduler feedback delivered but spool acknowledgement failed");
+                                pending_feedback = Some(feedback);
+                                needs_retry_delay = true;
+                                break;
+                            }
+                        }
+                        prefer_feedback = !is_feedback;
                     }
-                } else if is_feedback {
-                    let Some(feedback) = feedback.take() else {
-                        unreachable!("feedback output requires a spool entry")
-                    };
-                    if let Err(error) = state_clone_schedule
-                        .schedule_feedback_spool
-                        .acknowledge(&feedback.id)
-                        .await
-                    {
-                        tracing::warn!(%error, "scheduler feedback delivered but spool acknowledgement failed");
-                        pending_feedback = Some(feedback);
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to forward recording schedule message");
+                        if is_feedback {
+                            pending_feedback = feedback;
+                            needs_retry_delay = true;
+                            break;
+                        }
                     }
                 }
-                if sent {
-                    prefer_feedback = !is_feedback;
-                }
-            } else if feedback.is_some() {
-                // Serialization of a typed protocol value should not fail. Retain
-                // it defensively rather than silently losing terminal feedback.
-                pending_feedback = feedback;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if needs_retry_delay {
+                tokio::select! {
+                    _ = schedule_notify.notified() => {}
+                    _ = spool_notify.notified() => {}
+                    _ = expire_interval.tick() => {
+                        expire_schedule_requests(&state_clone_schedule);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                continue;
+            }
+            if drained == QUEUE_DRAIN_BATCH_LIMIT
+                || state_clone_schedule.schedule.queue_depth() > 0
+                || pending_feedback.is_some()
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                _ = schedule_notify.notified() => {}
+                _ = spool_notify.notified() => {}
+                _ = expire_interval.tick() => {
+                    expire_schedule_requests(&state_clone_schedule);
+                }
+            }
         }
     });
 
@@ -3110,8 +3211,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_clone_audio_stream = shared_state.clone();
     let audio_stream_processor = tokio::spawn(async move {
         let mut metrics_interval = tokio::time::interval(Duration::from_secs(5));
+        metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         metrics_interval.tick().await;
+        let walkie_notify = state_clone_audio_stream.walkie_notify.clone();
         loop {
+            let mut drained = 0usize;
+            while drained < QUEUE_DRAIN_BATCH_LIMIT {
+                let frame = state_clone_audio_stream
+                    .walkie_ingress
+                    .lock()
+                    .ok()
+                    .and_then(|mut ingress| ingress.pop_front());
+                let Some(frame) = frame else {
+                    break;
+                };
+                drained += 1;
+                let metadata = frame.parameters();
+                let arrow_data = Float32Array::from(frame.samples);
+                let sent = node_clone_audio_stream
+                    .lock()
+                    .map_err(|_| "Dora node lock poisoned".to_string())
+                    .and_then(|mut node| {
+                        node.send_output(audio_stream_output.clone(), metadata, arrow_data)
+                            .map_err(|error| error.to_string())
+                    });
+                if let Ok(mut ingress) = state_clone_audio_stream.walkie_ingress.lock() {
+                    match sent {
+                        Ok(()) => ingress.record_forwarded(),
+                        Err(error) => {
+                            ingress.record_send_failure();
+                            tracing::warn!(%error, "Failed to forward walkie frame to Dora");
+                        }
+                    }
+                }
+            }
+            let has_more = state_clone_audio_stream
+                .walkie_ingress
+                .lock()
+                .is_ok_and(|ingress| ingress.metrics().queue_frames > 0);
+            if drained == QUEUE_DRAIN_BATCH_LIMIT || has_more {
+                tokio::task::yield_now().await;
+                continue;
+            }
             tokio::select! {
                 _ = metrics_interval.tick() => {
                     if let Ok(mut ingress) = state_clone_audio_stream.walkie_ingress.lock() {
@@ -3119,76 +3260,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ingress.log_metrics("periodic");
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    let frame = state_clone_audio_stream
-                        .walkie_ingress
-                        .lock()
-                        .ok()
-                        .and_then(|mut ingress| ingress.pop_front());
-                    if let Some(frame) = frame {
-                        let metadata = frame.parameters();
-                        let arrow_data = Float32Array::from(frame.samples);
-                        let sent = node_clone_audio_stream
-                            .lock()
-                            .map_err(|_| "Dora node lock poisoned".to_string())
-                            .and_then(|mut node| {
-                                node.send_output(
-                                    audio_stream_output.clone(),
-                                    metadata,
-                                    arrow_data,
-                                )
-                                .map_err(|error| error.to_string())
-                            });
-                        if let Ok(mut ingress) = state_clone_audio_stream.walkie_ingress.lock() {
-                            match sent {
-                                Ok(()) => ingress.record_forwarded(),
-                                Err(error) => {
-                                    ingress.record_send_failure();
-                                    tracing::warn!(%error, "Failed to forward walkie frame to Dora");
-                                }
-                            }
-                        }
-                    }
-                }
+                _ = walkie_notify.notified() => {}
             }
         }
     });
 
     // Preserve start/audio/stop ordering while keeping browser STT transport bounded.
     let state_clone_stt = shared_state.clone();
-    let _stt_transport_processor = tokio::spawn(async move {
-        let mut last_sweep = Instant::now();
-        loop {
-            if last_sweep.elapsed() >= Duration::from_secs(1) {
-                state_clone_stt.stt_bridge.sweep();
-                last_sweep = Instant::now();
-            }
-            for _ in 0..32 {
-                let Some(message) = state_clone_stt.stt_bridge.pop_message() else {
-                    break;
-                };
-                let mut delivered = false;
-                if let Ok(mut node_guard) = node_clone_stt.lock() {
-                    match send_dora_message(&mut node_guard, &stt_outputs, &message) {
-                        Ok(()) => delivered = true,
-                        Err(error) => {
-                            tracing::error!(%error, "Failed to forward browser STT transport message; retrying in order");
-                        }
-                    }
-                } else {
-                    tracing::error!("Dora node lock poisoned; retrying browser STT message");
-                }
-                if delivered {
-                    state_clone_stt.stt_bridge.complete_delivery();
-                } else {
-                    state_clone_stt.stt_bridge.retry_delivery(message);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
+    let _stt_transport_processor = tokio::spawn(run_stt_transport_loop(
+        state_clone_stt.stt_bridge.clone(),
+        move |message| {
+            let mut node_guard = node_clone_stt
+                .lock()
+                .map_err(|_| "Dora node lock poisoned".to_string())?;
+            send_dora_message(&mut node_guard, &stt_outputs, message)
+                .map_err(|error| error.to_string())
+        },
+    ));
 
     // Process fleet subscription commands
     let state_clone_fleet_sub = shared_state.clone();
@@ -5784,6 +5872,42 @@ mod tests {
         )
         .await
         .expect("apply_fleet_select should notify fleet_select_notify");
+    }
+
+    #[tokio::test]
+    async fn stt_transport_loop_retries_failed_delivery_without_new_notify() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bridge = Arc::new(SttBridge::new(SttBridgeConfig {
+            queue_capacity: 16,
+            stream_idle_ttl: Duration::from_secs(30),
+            closing_ttl: Duration::from_secs(15),
+        }));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(Notify::new());
+
+        let handle = tokio::spawn(run_stt_transport_loop(bridge.clone(), {
+            let attempts = attempts.clone();
+            let delivered = delivered.clone();
+            move |_msg| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    Err("transient dora send error".into())
+                } else {
+                    delivered.notify_one();
+                    Ok(())
+                }
+            }
+        }));
+
+        // Single request_status() produces one notification; first delivery fails and must retry
+        // within ~100ms without any additional notify_one().
+        bridge.request_status();
+        tokio::time::timeout(Duration::from_millis(250), delivered.notified())
+            .await
+            .expect("failed STT delivery must retry within ~100ms without a new notify");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        handle.abort();
     }
 }
 

@@ -1,8 +1,12 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
 use mongodb::{bson::doc, options::FindOneOptions, Collection, Database, IndexModel};
 use robo_rover_lib::RecordingCoordinatorFeedback;
@@ -15,6 +19,8 @@ const COLLECTION: &str = "recording_scheduler_feedback_spool";
 pub struct RecordingScheduleFeedbackSpool {
     records: Collection<StoredFeedback>,
     persistence_gate: Arc<Mutex<()>>,
+    notify: Arc<Notify>,
+    dirty: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,7 +42,22 @@ impl RecordingScheduleFeedbackSpool {
         Self {
             records: database.collection(COLLECTION),
             persistence_gate: Arc::new(Mutex::new(())),
+            notify: Arc::new(Notify::new()),
+            // Start dirty so crash recovery drains any pre-existing spooled records.
+            dirty: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub async fn ensure_indexes(&self) -> Result<(), mongodb::error::Error> {
@@ -68,8 +89,10 @@ impl RecordingScheduleFeedbackSpool {
                 },
                 None,
             )
-            .await
-            .map(|_| ())
+            .await?;
+        self.dirty.store(true, Ordering::Release);
+        self.notify.notify_one();
+        Ok(())
     }
 
     /// This bridge has synchronous recorder and Socket.IO callbacks. A scoped

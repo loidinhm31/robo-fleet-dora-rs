@@ -5,6 +5,7 @@ use robo_rover_lib::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const DEFAULT_QUEUE_CAPACITY: usize = 64;
 const MAX_QUEUE_CAPACITY: usize = 1_024;
@@ -54,6 +55,7 @@ pub struct RecordingState {
     pub pending: Arc<Mutex<HashMap<String, PendingRequest>>>,
     pub statuses: Arc<Mutex<HashMap<String, RecordingSessionStatus>>>,
     pub active_entities: Arc<Mutex<HashMap<String, String>>>,
+    notify: Arc<Notify>,
     capacity: usize,
     request_ttl: Duration,
 }
@@ -127,9 +129,14 @@ impl RecordingState {
             pending: Arc::new(Mutex::new(HashMap::new())),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             active_entities: Arc::new(Mutex::new(HashMap::new())),
+            notify: Arc::new(Notify::new()),
             capacity,
             request_ttl,
         }
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
     }
 
     pub fn admit(
@@ -174,6 +181,8 @@ impl RecordingState {
             command,
             scheduled_guard: None,
         });
+        drop(queue);
+        self.notify.notify_one();
         Ok(())
     }
 
@@ -193,11 +202,71 @@ impl RecordingState {
             command,
             scheduled_guard: Some(scheduled_guard),
         });
+        drop(queue);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_clip_query(&self, query: RecordingClipQuery) -> Result<(), &'static str> {
+        let mut queue = self
+            .clip_queries
+            .lock()
+            .map_err(|_| "recording clip query queue unavailable")?;
+        queue.push_back(query);
+        drop(queue);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_playback_query(
+        &self,
+        request: RecordingPlaybackTicketRequest,
+    ) -> Result<(), &'static str> {
+        let mut queue = self
+            .playback_queries
+            .lock()
+            .map_err(|_| "recording playback query queue unavailable")?;
+        queue.push_back(request);
+        drop(queue);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn enqueue_delete_query(
+        &self,
+        request: RecordingDeleteRequest,
+    ) -> Result<(), &'static str> {
+        let mut queue = self
+            .delete_queries
+            .lock()
+            .map_err(|_| "recording delete query queue unavailable")?;
+        queue.push_back(request);
+        drop(queue);
+        self.notify.notify_one();
         Ok(())
     }
 
     pub fn next_command(&self) -> Option<QueuedRecordingCommand> {
         self.commands.lock().ok()?.pop_front()
+    }
+
+    pub fn next_clip_query(&self) -> Option<RecordingClipQuery> {
+        self.clip_queries.lock().ok()?.pop_front()
+    }
+
+    pub fn next_playback_query(&self) -> Option<RecordingPlaybackTicketRequest> {
+        self.playback_queries.lock().ok()?.pop_front()
+    }
+
+    pub fn next_delete_query(&self) -> Option<RecordingDeleteRequest> {
+        self.delete_queries.lock().ok()?.pop_front()
+    }
+
+    pub fn has_queued_work(&self) -> bool {
+        self.commands.lock().is_ok_and(|q| !q.is_empty())
+            || self.clip_queries.lock().is_ok_and(|q| !q.is_empty())
+            || self.playback_queries.lock().is_ok_and(|q| !q.is_empty())
+            || self.delete_queries.lock().is_ok_and(|q| !q.is_empty())
     }
 
     pub fn expire(&self) -> Vec<(String, PendingRequest)> {
