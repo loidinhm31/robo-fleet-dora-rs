@@ -7,7 +7,30 @@ use robo_rover_lib::{
 };
 use std::collections::HashMap;
 use std::error::Error;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+/// How long a visual-servo command stays eligible for arbitration without a refresh.
+const DEFAULT_SERVO_COMMAND_TIMEOUT_MS: u64 = 500;
+
+/// Parse `SERVO_COMMAND_TIMEOUT_MS`. Missing, unparseable or zero values use the default.
+fn parse_servo_timeout_ms(raw: Option<&str>) -> Duration {
+    let default = Duration::from_millis(DEFAULT_SERVO_COMMAND_TIMEOUT_MS);
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+
+    match raw.parse::<u64>() {
+        Ok(ms) if ms > 0 => Duration::from_millis(ms),
+        _ => {
+            warn!(
+                "Invalid SERVO_COMMAND_TIMEOUT_MS '{}', using {} ms",
+                raw, DEFAULT_SERVO_COMMAND_TIMEOUT_MS
+            );
+            default
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let _guard = init_tracing();
@@ -29,7 +52,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         mecanum_config.gamma[2].to_degrees()
     );
 
-    let mut rover_controller = RoverController::new(mecanum_config);
+    let servo_timeout =
+        parse_servo_timeout_ms(std::env::var("SERVO_COMMAND_TIMEOUT_MS").ok().as_deref());
+    info!("Servo command timeout: {} ms", servo_timeout.as_millis());
+
+    let mut rover_controller = RoverController::new_with_timeout(mecanum_config, servo_timeout);
 
     info!("Rover controller initialized successfully");
     info!("Ready to process:");
@@ -71,12 +98,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             "Received {} rover command (priority {:?})",
                                             source, cmd_with_metadata.metadata.priority
                                         );
-                                        rover_controller.manual_command = Some(cmd_with_metadata);
+                                        rover_controller.on_manual(cmd_with_metadata);
 
                                         // Process arbitrated command
-                                        if let Err(e) = rover_controller
-                                            .process_arbitrated_command(&mut node, &output_id)
-                                        {
+                                        if let Err(e) = rover_controller.process_arbitrated_command(
+                                            &mut node,
+                                            &output_id,
+                                            Instant::now(),
+                                        ) {
                                             warn!("Failed to process arbitrated command: {}", e);
                                         }
                                     }
@@ -100,11 +129,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             "Received servo command (priority {:?})",
                                             cmd_with_metadata.metadata.priority
                                         );
-                                        rover_controller.servo_command = Some(cmd_with_metadata);
+                                        let now = Instant::now();
+                                        rover_controller.on_servo(cmd_with_metadata, now);
 
                                         // Process arbitrated command
                                         if let Err(e) = rover_controller
-                                            .process_arbitrated_command(&mut node, &output_id)
+                                            .process_arbitrated_command(&mut node, &output_id, now)
                                         {
                                             warn!("Failed to process arbitrated command: {}", e);
                                         }
@@ -148,6 +178,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 for (input_id, count) in &input_stats {
                     info!("      {}: {} events", input_id, count);
                 }
+                rover_controller.send_shutdown_stop(&mut node, &output_id);
                 info!("Rover controller stopping gracefully");
                 break;
             }
@@ -171,6 +202,12 @@ struct RoverCommandWithMetadata {
     metadata: CommandMetadata,
 }
 
+/// A command plus the local time it arrived, so it can expire.
+struct TimedCommand {
+    command: RoverCommandWithMetadata,
+    received_at: Instant,
+}
+
 struct RoverController {
     current_command: Option<RoverCommand>,
     current_wheel_positions: [f64; 3], // Current accumulated wheel positions
@@ -182,7 +219,8 @@ struct RoverController {
 
     // Command arbitration
     manual_command: Option<RoverCommandWithMetadata>,
-    servo_command: Option<RoverCommandWithMetadata>,
+    servo_command: Option<TimedCommand>,
+    servo_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -203,7 +241,7 @@ impl Default for SafetyLimits {
 }
 
 impl RoverController {
-    fn new(mecanum_config: MecanumConfig) -> Self {
+    fn new_with_timeout(mecanum_config: MecanumConfig, servo_timeout: Duration) -> Self {
         Self {
             current_command: None,
             current_wheel_positions: [0.0, 0.0, 0.0],
@@ -214,13 +252,40 @@ impl RoverController {
             control_rate_dt: 0.05, // 50ms = 20Hz control rate
             manual_command: None,
             servo_command: None,
+            servo_timeout,
         }
+    }
+
+    fn on_manual(&mut self, command: RoverCommandWithMetadata) {
+        self.manual_command = Some(command);
+    }
+
+    fn on_servo(&mut self, command: RoverCommandWithMetadata, now: Instant) {
+        self.servo_command = Some(TimedCommand {
+            command,
+            received_at: now,
+        });
     }
 
     /// Select the highest priority command from available sources
     /// Priority: Emergency (4) > High/Autonomous (3) > Normal/Manual (2) > Low (1)
-    fn select_command(&self) -> Option<&RoverCommandWithMetadata> {
-        match (&self.manual_command, &self.servo_command) {
+    ///
+    /// The visual servo goes silent when tracking stops (or crashes), so its last command
+    /// expires after `servo_timeout` instead of outranking manual commands forever.
+    fn select_command(&mut self, now: Instant) -> Option<&RoverCommandWithMetadata> {
+        let servo_expired = self.servo_command.as_ref().is_some_and(|timed| {
+            now.saturating_duration_since(timed.received_at) >= self.servo_timeout
+        });
+        if servo_expired {
+            info!(
+                "Servo command expired (not refreshed within {} ms)",
+                self.servo_timeout.as_millis()
+            );
+            self.servo_command = None;
+        }
+
+        let servo_command = self.servo_command.as_ref().map(|timed| &timed.command);
+        match (&self.manual_command, servo_command) {
             (Some(manual), Some(servo)) => {
                 // Compare priorities - higher priority wins
                 if servo.metadata.priority >= manual.metadata.priority {
@@ -257,23 +322,37 @@ impl RoverController {
         &mut self,
         node: &mut DoraNode,
         output_id: &DataId,
+        now: Instant,
     ) -> Result<()> {
-        if let Some(cmd_with_metadata) = self.select_command() {
-            if let Some(command) = &cmd_with_metadata.command {
-                debug!("Processing arbitrated command: {:?}", command);
+        let selected = self
+            .select_command(now)
+            .and_then(|selected| selected.command.clone());
 
-                self.process_command(command.clone())?;
+        if let Some(command) = selected {
+            debug!("Processing arbitrated command: {:?}", command);
 
-                let processed_cmd = self.get_processed_command();
-                let serialized = serde_json::to_vec(&processed_cmd)?;
-                let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-
-                node.send_output(output_id.clone(), Default::default(), arrow_data)?;
-
-                debug!("Sent processed rover command");
-            }
+            self.process_command(command)?;
+            self.send_processed_command(node, output_id)?;
         }
         Ok(())
+    }
+
+    fn send_processed_command(&self, node: &mut DoraNode, output_id: &DataId) -> Result<()> {
+        let serialized = serde_json::to_vec(&self.get_processed_command())?;
+        let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
+
+        node.send_output(output_id.clone(), Default::default(), arrow_data)?;
+
+        debug!("Sent processed rover command");
+        Ok(())
+    }
+
+    /// Best effort only: the dataflow is already stopping, so a failed send must not fail exit.
+    fn send_shutdown_stop(&mut self, node: &mut DoraNode, output_id: &DataId) {
+        self.current_command = Some(RoverCommand::new_stop());
+        if let Err(e) = self.send_processed_command(node, output_id) {
+            warn!("Failed to send stop command on shutdown: {}", e);
+        }
     }
 
     fn process_command(&mut self, command: RoverCommand) -> Result<()> {
@@ -430,7 +509,7 @@ impl RoverController {
         let command = self
             .current_command
             .clone()
-            .unwrap_or_else(|| RoverCommand::new_stop());
+            .unwrap_or_else(RoverCommand::new_stop);
 
         RoverCommandWithMetadata {
             command: Some(command),
@@ -443,6 +522,171 @@ impl RoverController {
                 source: robo_rover_lib::InputSource::RoverController,
                 priority: robo_rover_lib::CommandPriority::Normal,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_rover_lib::{CommandPriority, InputSource};
+
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn controller() -> RoverController {
+        RoverController::new_with_timeout(MecanumConfig::default(), TIMEOUT)
+    }
+
+    fn command(
+        id: &str,
+        command: RoverCommand,
+        priority: CommandPriority,
+    ) -> RoverCommandWithMetadata {
+        RoverCommandWithMetadata {
+            command: Some(command),
+            metadata: CommandMetadata {
+                command_id: id.to_string(),
+                timestamp: 0,
+                source: InputSource::WebBridge,
+                priority,
+            },
+        }
+    }
+
+    fn servo(id: &str) -> RoverCommandWithMetadata {
+        let velocity = RoverCommand::new_velocity(0.0, 0.5, 0.0);
+        command(id, velocity, CommandPriority::High)
+    }
+
+    fn manual_drive() -> RoverCommandWithMetadata {
+        let velocity = RoverCommand::new_velocity(0.0, 0.2, 0.0);
+        command("manual-drive", velocity, CommandPriority::Normal)
+    }
+
+    fn manual_stop() -> RoverCommandWithMetadata {
+        command(
+            "manual-stop",
+            RoverCommand::new_stop(),
+            CommandPriority::Normal,
+        )
+    }
+
+    fn selected_id(controller: &mut RoverController, now: Instant) -> Option<String> {
+        controller
+            .select_command(now)
+            .map(|selected| selected.metadata.command_id.clone())
+    }
+
+    #[test]
+    fn fresh_servo_beats_normal_manual() {
+        let mut controller = controller();
+        let start = Instant::now();
+        controller.on_servo(servo("servo"), start);
+        controller.on_manual(manual_drive());
+
+        let now = start + Duration::from_millis(100);
+        assert_eq!(selected_id(&mut controller, now).as_deref(), Some("servo"));
+    }
+
+    #[test]
+    fn emergency_manual_beats_fresh_servo() {
+        let mut controller = controller();
+        let start = Instant::now();
+        controller.on_servo(servo("servo"), start);
+        controller.on_manual(command(
+            "emergency",
+            RoverCommand::new_stop(),
+            CommandPriority::Emergency,
+        ));
+
+        assert_eq!(
+            selected_id(&mut controller, start).as_deref(),
+            Some("emergency")
+        );
+    }
+
+    #[test]
+    fn stale_servo_releases_manual_drive_and_stop() {
+        let mut controller = controller();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        controller.on_servo(servo("servo"), start);
+
+        controller.on_manual(manual_drive());
+        assert_eq!(
+            selected_id(&mut controller, later).as_deref(),
+            Some("manual-drive")
+        );
+        assert!(controller.servo_command.is_none());
+
+        controller.on_manual(manual_stop());
+        assert_eq!(
+            selected_id(&mut controller, later).as_deref(),
+            Some("manual-stop")
+        );
+    }
+
+    #[test]
+    fn stale_servo_without_manual_selects_nothing() {
+        let mut controller = controller();
+        let start = Instant::now();
+        controller.on_servo(servo("servo"), start);
+
+        assert_eq!(selected_id(&mut controller, start + TIMEOUT), None);
+    }
+
+    #[test]
+    fn servo_expires_exactly_at_timeout() {
+        let mut controller = controller();
+        let start = Instant::now();
+        controller.on_servo(servo("servo"), start);
+        controller.on_manual(manual_drive());
+
+        let just_before = start + Duration::from_millis(499);
+        assert_eq!(
+            selected_id(&mut controller, just_before).as_deref(),
+            Some("servo")
+        );
+        assert_eq!(
+            selected_id(&mut controller, start + TIMEOUT).as_deref(),
+            Some("manual-drive")
+        );
+    }
+
+    #[test]
+    fn fresh_servo_wins_again_after_expiry() {
+        let mut controller = controller();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        controller.on_servo(servo("old-servo"), start);
+        controller.on_manual(manual_drive());
+        assert_eq!(
+            selected_id(&mut controller, later).as_deref(),
+            Some("manual-drive")
+        );
+
+        controller.on_servo(servo("new-servo"), later);
+        assert_eq!(
+            selected_id(&mut controller, later).as_deref(),
+            Some("new-servo")
+        );
+    }
+
+    #[test]
+    fn servo_timeout_parsing_falls_back_to_default() {
+        let default = Duration::from_millis(DEFAULT_SERVO_COMMAND_TIMEOUT_MS);
+
+        assert_eq!(parse_servo_timeout_ms(None), default);
+        assert_eq!(
+            parse_servo_timeout_ms(Some("250")),
+            Duration::from_millis(250)
+        );
+        for invalid in ["", "0", "-1", "abc"] {
+            assert_eq!(
+                parse_servo_timeout_ms(Some(invalid)),
+                default,
+                "{invalid:?}"
+            );
         }
     }
 }

@@ -36,6 +36,7 @@ Snapshot date: 2026-12-06
 - `robo_rover_lib::recording_types` provides version-1, validated JSON contracts for future file-session commands/statuses, clip queries/results, and playback tickets; file-session Socket/Dora names are reserved as `recording_session_*`.
 - `kornia_capture` gates view publication plus worker frame submission; local capture continues even when ML/tracking is disabled.
 - Rover dataflows set `DETECTOR_INTRA_THREADS=2` and `REID_INTRA_THREADS=1`.
+- `rover_controller` expires its cached visual-servo command after `SERVO_COMMAND_TIMEOUT_MS` (default 500 ms; missing, empty, unparseable, or 0 falls back to 500 ms), allowing manual drive/Stop to take over. Expiry is evaluated only on command input; there is no timer or automatic Stop when servo input dies. A `Normal` Stop received while servo is fresh is outranked and not replayed. On `Event::Stop`, the node best-effort sends Stop on `processed_rover_command`. Neither rover dataflow sets `SERVO_COMMAND_TIMEOUT_MS` or actively consumes `processed_rover_command` (the main flow's simulation edge is commented out). Verified by unit tests only; no runtime run.
 - `audio_capture` auto-selects the preferred input device, assigns `stream_id`, `frame_id`, and `capture_timestamp_ms` to F32 frames, and records signal-level observability for silence detection.
 - Rover `audio_converter` converts capture F32 to S16LE while preserving capture identity.
 - Rover Zenoh publishes versioned PCM v1 packets; orchestra validates them and only accepts bounded legacy F32LE during rollout.
