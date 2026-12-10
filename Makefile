@@ -291,6 +291,7 @@ run-power-orchestra:
 	POWER_MANAGE_DAEMON=true \
 	POWER_STOP_ON_EXIT="$${POWER_STOP_ON_EXIT:-true}" \
 	POWER_SERVICE_URL=http://127.0.0.1:3031 \
+	POWER_STATE_FILE="$${POWER_STATE_FILE:-$${XDG_STATE_HOME:-$$HOME/.local/state}/robo-fleet/orchestra-power-state.json}" \
 	exec ./target/release/power_service
 
 run-power-rover:
@@ -303,4 +304,5 @@ run-power-rover:
 	POWER_ZENOH_CONNECT="$${POWER_ZENOH_CONNECT:-tcp/127.0.0.1:7449}" \
 	POWER_MANAGE_DAEMON=false \
 	POWER_STOP_ON_EXIT=false \
+	POWER_STATE_FILE="$${POWER_STATE_FILE:-$${XDG_STATE_HOME:-$$HOME/.local/state}/robo-fleet/rover-power-state.json}" \
 	exec ./target/release/power_service
