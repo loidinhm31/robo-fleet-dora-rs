@@ -50,6 +50,7 @@ COPY rover-kiwi/dispatcher_keyboard/Cargo.toml rover-kiwi/dispatcher_keyboard/
 
 # Direct-connect mode additions
 COPY common/web_bridge/Cargo.toml common/web_bridge/
+COPY common/power_service/Cargo.toml common/power_service/
 
 # Create dummy source files for dependency pre-compilation
 RUN mkdir -p robo_rover_lib/src && \
@@ -89,7 +90,10 @@ RUN mkdir -p rover-kiwi/kornia_capture/src && \
     mkdir -p rover-kiwi/dispatcher_keyboard/src && \
     echo "fn main() {}" > rover-kiwi/dispatcher_keyboard/src/main.rs && \
     mkdir -p common/web_bridge/src && \
-    echo "fn main() {}" > common/web_bridge/src/main.rs
+    echo "fn main() {}" > common/web_bridge/src/main.rs && \
+    mkdir -p common/power_service/src && \
+    echo "pub fn dummy() {}" > common/power_service/src/lib.rs && \
+    echo "fn main() {}" > common/power_service/src/main.rs
 
 # Pre-build dependencies (this layer will be cached)
 RUN cargo build --release \
@@ -120,6 +124,7 @@ RUN cargo build --release \
     -p rover_zenoh_bridge \
     -p sim_interface \
     -p web_bridge \
+    -p power_service \
     -p video_encoder
 
 # =============================================================================
@@ -143,6 +148,7 @@ FROM debian:bookworm-slim AS runtime
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
+    curl \
     libssl3 \
     libasound2 \
     libasound2-plugins \
@@ -180,6 +186,7 @@ COPY --from=builder /build/target/release/performance_monitor ./bin/
 COPY --from=builder /build/target/release/rover_zenoh_bridge ./bin/
 COPY --from=builder /build/target/release/sim_interface ./bin/
 COPY --from=builder /build/target/release/web_bridge ./bin/
+COPY --from=builder /build/target/release/power_service ./bin/
 COPY --from=builder /build/target/release/video_encoder ./bin/
 COPY --from=builder /usr/local/cargo/bin/dora ./bin/
 
@@ -193,10 +200,12 @@ COPY rover-kiwi/rover-kiwi-dataflow.yml ./dataflow/rover-kiwi-dataflow.yml
 COPY rover-kiwi/rover-kiwi-direct-dataflow.yml ./dataflow/rover-kiwi-direct-dataflow.yml
 COPY rover-kiwi/zenoh_bridge/zenoh_config.json5 ./config/zenoh_config.json5
 COPY rover-kiwi/config ./config/rover/
+COPY scripts/prune-dora-out.sh ./scripts/prune-dora-out.sh
 
-# Create model directories
-RUN mkdir -p /models/yolo /models/reid /models/sherpa-onnx && \
-    chown -R dora:dora /app /models
+# Create model directories and runtime state directory
+RUN mkdir -p /models/yolo /models/reid /models/sherpa-onnx /var/lib/robo-fleet && \
+    chmod +x /app/scripts/prune-dora-out.sh && \
+    chown -R dora:dora /app /models /var/lib/robo-fleet
 
 # Add entrypoint script
 COPY docker/scripts/entrypoint-rover.sh /entrypoint.sh

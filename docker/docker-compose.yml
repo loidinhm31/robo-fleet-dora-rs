@@ -30,10 +30,12 @@ services:
       dockerfile: docker/Dockerfile.orchestra
     container_name: robo-orchestra
     hostname: orchestra
+    init: true
     network_mode: host
     volumes:
       - ${HOST_WORKSPACE:-..}/models/.cache/sherpa-onnx:/models/sherpa-onnx:ro
       - ${HOST_WORKSPACE:-..}/orchestra/zenoh_bridge/zenoh_config.json5:/app/config/zenoh_config.json5:ro
+      - orchestra-power-state:/var/lib/robo-fleet
       - type: bind
         source: ${HOST_RECORDING_PATH:?HOST_RECORDING_PATH must point to an existing dedicated directory below /home}
         target: /recordings
@@ -95,12 +97,21 @@ services:
       RECORDING_SCHEDULE_QUEUE_CAPACITY: ${RECORDING_SCHEDULE_QUEUE_CAPACITY:-64}
       RECORDING_SCHEDULE_REQUEST_TIMEOUT_SECONDS: ${RECORDING_SCHEDULE_REQUEST_TIMEOUT_SECONDS:-15}
       RECORDING_SCHEDULER_READY_LEASE_SECONDS: ${RECORDING_SCHEDULER_READY_LEASE_SECONDS:-90}
+      DORA_COORDINATOR_PORT: "6013"
+      POWER_ROLE: orchestra
+      POWER_MANAGED_ROVERS: "${POWER_MANAGED_ROVERS:-rover-kiwi}"
+      POWER_HTTP_PORT: "3031"
+      POWER_ZENOH_LISTEN: "${ORCHESTRA_POWER_LISTEN:-tcp/0.0.0.0:7449}"
+      POWER_STATE_FILE: /var/lib/robo-fleet/power-state.json
+      POWER_PRUNE_KEEP: "10"
+      POWER_MANAGE_DAEMON: "true"
+      POWER_SERVICE_URL: "http://127.0.0.1:3031"
     restart: unless-stopped
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "test ! -e /recordings/.image-layer-recording-root-marker && test -d /recordings && test -w /recordings && test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe && ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq '[[:space:]]libx264[[:space:]]' && ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq '[[:space:]]aac[[:space:]]' && ffmpeg -hide_banner -muxers 2>/dev/null | grep -Eq '[[:space:]]E[[:space:]]mp4[[:space:]]' && ffprobe -version >/dev/null 2>&1 && available_kb=$$(df -Pk /recordings | awk 'NR==2 {print $$4}') && test \"$$available_kb\" -ge \"$$((RECORDING_MIN_FREE_BYTES / 1024))\" && probe=$$(mktemp /recordings/.healthcheck.XXXXXX) && printf ready > \"$$probe\" && sync -f \"$$probe\" && mv \"$$probe\" \"$$probe.renamed\" && test \"$$(cat \"$$probe.renamed\")\" = ready && rm -f \"$$probe.renamed\" && grep -azq '/app/bin/central_speech_recognizer' /proc/*/cmdline && grep -azq '/app/bin/command_parser' /proc/*/cmdline && grep -azq '/app/bin/media_recorder' /proc/*/cmdline && grep -azq '/app/bin/orchestra_zenoh_bridge' /proc/*/cmdline && grep -azq '/app/bin/web_bridge' /proc/*/cmdline && { test \"$$RECORDING_SCHEDULER_ENABLED\" != true || grep -azq '/app/bin/recording_scheduler' /proc/*/cmdline; }",
+          "test ! -e /recordings/.image-layer-recording-root-marker && test -d /recordings && test -w /recordings && test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe && ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq '[[:space:]]libx264[[:space:]]' && ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq '[[:space:]]aac[[:space:]]' && ffmpeg -hide_banner -muxers 2>/dev/null | grep -Eq '[[:space:]]E[[:space:]]mp4[[:space:]]' && ffprobe -version >/dev/null 2>&1 && available_kb=$$(df -Pk /recordings | awk 'NR==2 {print $$4}') && test \"$$available_kb\" -ge \"$$((RECORDING_MIN_FREE_BYTES / 1024))\" && probe=$$(mktemp /recordings/.healthcheck.XXXXXX) && printf ready > \"$$probe\" && sync -f \"$$probe\" && mv \"$$probe\" \"$$probe.renamed\" && test \"$$(cat \"$$probe.renamed\")\" = ready && rm -f \"$$probe.renamed\" && curl -fsS http://127.0.0.1:3031/health >/dev/null",
         ]
       interval: 30s
       timeout: 10s
@@ -117,6 +128,7 @@ services:
       dockerfile: docker/Dockerfile.rover-kiwi
     container_name: robo-rover-kiwi
     hostname: rover-kiwi
+    init: true
     platform: ${ROVER_PLATFORM:-linux/arm64}
     network_mode: host
     privileged: true
@@ -132,6 +144,7 @@ services:
       - ${HOST_WORKSPACE:-..}/rover-kiwi/rover-kiwi-dataflow.yml:/app/dataflow/rover-kiwi-dataflow.yml:ro
       - ${HOST_WORKSPACE:-..}/rover-kiwi/rover-kiwi-direct-dataflow.yml:/app/dataflow/rover-kiwi-direct-dataflow.yml:ro
       - /run/user/${PULSE_UID:-1000}/pulse:/run/user/${PULSE_UID:-1000}/pulse
+      - rover-power-state:/var/lib/robo-fleet
     environment:
       RUST_LOG: info
       ROVER_MODE: ${ROVER_MODE:-zenoh}
@@ -186,12 +199,19 @@ services:
       TTS_DEFAULT_SPEED: "1.0"
       LD_LIBRARY_PATH: "/usr/local/lib:/app/bin"
       ARM_CONFIG: /app/config/rover/arm_6dof.toml
+      DORA_COORDINATOR_PORT: "6014"
+      POWER_ROLE: rover
+      POWER_HTTP_PORT: "3032"
+      POWER_ZENOH_CONNECT: "${ROVER_POWER_ENDPOINT:-tcp/127.0.0.1:7449}"
+      POWER_STATE_FILE: /var/lib/robo-fleet/power-state.json
+      POWER_PRUNE_KEEP: "10"
+      POWER_MANAGE_DAEMON: "true"
     restart: unless-stopped
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "grep -azq '/app/bin/kornia_capture' /proc/*/cmdline && grep -azq '/app/bin/edge_voice' /proc/*/cmdline && grep -azq '/app/bin/audio_capture' /proc/*/cmdline && grep -azq '/app/bin/audio_playback' /proc/*/cmdline && grep -azq '/app/bin/rover_zenoh_bridge' /proc/*/cmdline",
+          "curl -fsS http://127.0.0.1:3032/health >/dev/null",
         ]
       interval: 30s
       timeout: 10s
@@ -200,3 +220,5 @@ services:
 
 volumes:
   mongodb-dev-data:
+  orchestra-power-state:
+  rover-power-state:

@@ -284,7 +284,16 @@ echo "  - ONNX Runtime: $ORT_DYLIB_PATH"
 echo ""
 
 echo ""
-echo "Starting Rover-Kiwi dataflow (mode: $ROVER_MODE)..."
+echo "Starting Rover-Kiwi power_service (mode: $ROVER_MODE)..."
 echo "==================================================================="
 
-exec dora run "$DATAFLOW_TMP"
+export DORA_ZENOH_MULTICAST=off
+export POWER_ROLE="${POWER_ROLE:-rover}"
+export POWER_DATAFLOW_NAME="${POWER_DATAFLOW_NAME:-rover-kiwi}"
+export POWER_DATAFLOW_YAML="$DATAFLOW_TMP"
+export POWER_PRUNE_SCRIPT="/app/scripts/prune-dora-out.sh"
+export POWER_DORA_OUT_DIR="/tmp/out"
+export POWER_STOP_ON_EXIT="${POWER_STOP_ON_EXIT:-true}"
+
+cd /tmp
+exec /app/bin/power_service

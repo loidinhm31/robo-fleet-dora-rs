@@ -8,7 +8,7 @@
         up-rover-direct up-mongodb down-mongodb logs-mongodb up-workstation down logs-orchestra \
         logs-rover shell-orchestra shell-rover status clean build-rover-cross format format-check \
 	        format-file validate-recording-path validate-compose validate-workstation-compose validate-edge-voice-x86 \
-	        prune-dora-logs
+	        prune-dora-logs run-power-orchestra run-power-rover
 
 # Default target
 .DEFAULT_GOAL := help
@@ -45,6 +45,10 @@ help:
 	@echo "  make up-workstation  - Start MongoDB + orchestra + rover with amd64 workstation override"
 	@echo "  make down-mongodb    - Stop only the local MongoDB container"
 	@echo "  make down            - Stop all containers"
+	@echo ""
+	@echo "Run Native Power Service (shared :6013 daemon):"
+	@echo "  make run-power-orchestra - Run native orchestra power_service"
+	@echo "  make run-power-rover     - Run native rover power_service"
 	@echo ""
 	@echo "Logs & Monitoring:"
 	@echo "  make logs-mongodb    - View MongoDB logs (follow mode)"
@@ -275,3 +279,28 @@ validate-edge-voice-x86:
 check-models:
 	@echo "Validating repo-local model and runtime artifacts..."
 	@./models/scripts/setup-models.sh check
+
+run-power-orchestra:
+	@echo "Starting native Orchestra power_service (shared :6013 daemon)..."
+	DORA_ZENOH_MULTICAST=off \
+	DORA_COORDINATOR_PORT=6013 \
+	POWER_ROLE=orchestra \
+	POWER_MANAGED_ROVERS="$${POWER_MANAGED_ROVERS:-rover-kiwi}" \
+	POWER_HTTP_PORT=3031 \
+	POWER_ZENOH_LISTEN="$${POWER_ZENOH_LISTEN:-tcp/127.0.0.1:7449}" \
+	POWER_MANAGE_DAEMON=true \
+	POWER_STOP_ON_EXIT="$${POWER_STOP_ON_EXIT:-true}" \
+	POWER_SERVICE_URL=http://127.0.0.1:3031 \
+	exec ./target/release/power_service
+
+run-power-rover:
+	@echo "Starting native Rover power_service (shared :6013 daemon)..."
+	DORA_ZENOH_MULTICAST=off \
+	DORA_COORDINATOR_PORT=6013 \
+	POWER_ROLE=rover \
+	ENTITY_ID="$${ENTITY_ID:-rover-kiwi}" \
+	POWER_HTTP_PORT=3032 \
+	POWER_ZENOH_CONNECT="$${POWER_ZENOH_CONNECT:-tcp/127.0.0.1:7449}" \
+	POWER_MANAGE_DAEMON=false \
+	POWER_STOP_ON_EXIT=false \
+	exec ./target/release/power_service

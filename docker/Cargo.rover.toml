@@ -24,6 +24,7 @@ members = [
 
     # Direct-connect mode additions
     "common/web_bridge",
+    "common/power_service",
 ]
 
 [workspace.dependencies]
