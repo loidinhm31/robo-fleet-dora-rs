@@ -999,6 +999,7 @@ async fn c1_equal_watermark_heartbeat_recovers_unreachable_and_local_error_and_n
                 active_cycle_id: None,
                 last_error: err.map(str::to_string),
                 updated_at_ms: ts,
+                boot_id: None,
             }
         };
 
@@ -1060,8 +1061,8 @@ async fn c1_equal_watermark_heartbeat_recovers_unreachable_and_local_error_and_n
         assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::LightSleep);
     }
 
-    // Part 4: CycleClip crash-restore advances Rover timestamp (> T2) so Orchestra in Unreachable
-    // reconciles to Standby even under a frozen clock.
+    // Part 4: CycleClip crash-restore starts a new Rover report sequence (new boot_id) so
+    // Orchestra in Unreachable reconciles to Standby even under a frozen clock.
     {
         let r_dir = TempDir::new().unwrap();
         let o_dir = TempDir::new().unwrap();
@@ -1123,7 +1124,7 @@ async fn c1_equal_watermark_heartbeat_recovers_unreachable_and_local_error_and_n
         );
         assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
 
-        // Rover reboots under frozen clock; restore_snapshot rewrites CycleClip -> Standby with T3 > T2.
+        // Rover reboots under frozen clock; restore_snapshot rewrites CycleClip -> Standby.
         let restarted_rover = RoverPowerController::new(
             "rover-kiwi",
             "rover-kiwi",
@@ -1167,6 +1168,7 @@ async fn w1_far_future_timestamps_neither_change_state_nor_latch_watermark() {
                     active_cycle_id: None,
                     last_error: None,
                     updated_at_ms: self.reply_ts_ms,
+                    boot_id: None,
                 }),
             })
         }
@@ -1210,6 +1212,7 @@ async fn w1_far_future_timestamps_neither_change_state_nor_latch_watermark() {
         active_cycle_id: None,
         last_error: None,
         updated_at_ms: ts,
+        boot_id: None,
     };
 
     // 2. Pubsub snapshots beyond MAX_ROVER_CLOCK_FUTURE_SKEW_MS (including u64::MAX) must NOT change

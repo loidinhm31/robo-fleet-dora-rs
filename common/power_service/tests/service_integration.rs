@@ -715,6 +715,7 @@ async fn scenario_7_cycle_scheduler_overdue_grace_hard_guard_and_sse_lag_resync(
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms.saturating_sub(5_000),
+            boot_id: None,
         });
         PowerStateStore::new(orch_dir.path().join("orch-state.json"))
             .save(&orch_persisted)
@@ -732,6 +733,7 @@ async fn scenario_7_cycle_scheduler_overdue_grace_hard_guard_and_sse_lag_resync(
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms.saturating_sub(5_000),
+            boot_id: None,
         });
         PowerStateStore::new(rover_dir.path().join("rover-state.json"))
             .save(&rover_persisted)
@@ -851,6 +853,7 @@ async fn scenario_8_http_validation_rover_404_light_sleep_restore_and_stop_on_ex
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms,
+            boot_id: None,
         });
         PowerStateStore::new(rover_dir.path().join("rover-state.json"))
             .save(&rover_persisted)
@@ -868,6 +871,7 @@ async fn scenario_8_http_validation_rover_404_light_sleep_restore_and_stop_on_ex
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms,
+            boot_id: None,
         });
         PowerStateStore::new(orch_dir.path().join("orch-state.json"))
             .save(&orch_persisted)
@@ -1149,6 +1153,7 @@ async fn scenario_10_startup_param_set_failure_serves_503_and_recovers_on_wake()
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms,
+            boot_id: None,
         });
         PowerStateStore::new(rover_dir.path().join("rover-state.json"))
             .save(&rover_persisted)
@@ -1210,6 +1215,7 @@ async fn scenario_10_startup_param_set_failure_serves_503_and_recovers_on_wake()
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms,
+            boot_id: None,
         });
         PowerStateStore::new(orch_dir.path().join("orch-state.json"))
             .save(&orch_persisted)
@@ -1227,6 +1233,7 @@ async fn scenario_10_startup_param_set_failure_serves_503_and_recovers_on_wake()
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: now_ms,
+            boot_id: None,
         });
         PowerStateStore::new(rover_dir2.path().join("rover-state.json"))
             .save(&rover_persisted2)

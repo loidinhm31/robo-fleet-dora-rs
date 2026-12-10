@@ -28,6 +28,9 @@ struct MockSinkState {
     delay: Option<Duration>,
     event_log: Option<Arc<Mutex<Vec<String>>>>,
     rover_modes: std::collections::HashMap<String, PowerMode>,
+    rover_intervals: std::collections::HashMap<String, u64>,
+    rover_boot_id: Option<String>,
+    rover_updated_at_ms: u64,
 }
 
 /// Deterministic in-memory mock for [`RoverCommandSink`].
@@ -90,6 +93,17 @@ impl MockRoverCommandSink {
     pub fn clear_calls(&self) {
         self.state.lock().expect("mock sink lock").calls.clear();
     }
+
+    pub fn set_boot_id(&self, boot_id: Option<String>) {
+        self.state.lock().expect("mock sink lock").rover_boot_id = boot_id;
+    }
+
+    pub fn set_updated_at_ms(&self, updated_at_ms: u64) {
+        self.state
+            .lock()
+            .expect("mock sink lock")
+            .rover_updated_at_ms = updated_at_ms;
+    }
 }
 
 #[async_trait]
@@ -127,6 +141,10 @@ impl RoverCommandSink for MockRoverCommandSink {
                     guard
                         .rover_modes
                         .insert(req.entity_id.clone(), resulting_mode);
+                    let cycle_interval_s = *guard
+                        .rover_intervals
+                        .get(&req.entity_id)
+                        .unwrap_or(&DEFAULT_STANDBY_CYCLE_INTERVAL_SECS);
                     return Ok(PowerCommandReply {
                         protocol_version: POWER_PROTOCOL_VERSION,
                         request_id: req.request_id.clone(),
@@ -139,11 +157,12 @@ impl RoverCommandSink for MockRoverCommandSink {
                             role: PowerRole::Rover,
                             mode: resulting_mode,
                             reason: req.reason.unwrap_or(PowerReason::Manual),
-                            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+                            cycle_interval_s,
                             next_cycle_at_ms: None,
                             active_cycle_id: None,
                             last_error: Some(detail),
-                            updated_at_ms: 0,
+                            updated_at_ms: guard.rover_updated_at_ms,
+                            boot_id: guard.rover_boot_id.clone(),
                         }),
                     });
                 }
@@ -166,6 +185,19 @@ impl RoverCommandSink for MockRoverCommandSink {
             PowerAction::SetCycleInterval { .. } | PowerAction::GetState => prev_mode,
         };
         guard.rover_modes.insert(req.entity_id.clone(), next_mode);
+        let next_interval = match &req.action {
+            PowerAction::SetCycleInterval { cycle_interval_s } => *cycle_interval_s,
+            PowerAction::SetStandby {
+                cycle_interval_s: Some(secs),
+            } => *secs,
+            _ => *guard
+                .rover_intervals
+                .get(&req.entity_id)
+                .unwrap_or(&DEFAULT_STANDBY_CYCLE_INTERVAL_SECS),
+        };
+        guard
+            .rover_intervals
+            .insert(req.entity_id.clone(), next_interval);
 
         Ok(PowerCommandReply {
             protocol_version: POWER_PROTOCOL_VERSION,
@@ -179,14 +211,15 @@ impl RoverCommandSink for MockRoverCommandSink {
                 role: PowerRole::Rover,
                 mode: next_mode,
                 reason: req.reason.unwrap_or(PowerReason::Manual),
-                cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+                cycle_interval_s: next_interval,
                 next_cycle_at_ms: None,
                 active_cycle_id: match &req.action {
                     PowerAction::StartCycleClip { cycle_id, .. } => Some(cycle_id.clone()),
                     _ => None,
                 },
                 last_error: None,
-                updated_at_ms: 0,
+                updated_at_ms: guard.rover_updated_at_ms,
+                boot_id: guard.rover_boot_id.clone(),
             }),
         })
     }

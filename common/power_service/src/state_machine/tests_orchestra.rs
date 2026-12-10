@@ -237,6 +237,7 @@ async fn f5_rover_state_reported_active_reconciles_from_all_source_modes() {
                     active_cycle_id: None,
                     last_error: None,
                     updated_at_ms: h.clock.now_ms(),
+                    boot_id: None,
                 },
             })
             .await;
@@ -1027,6 +1028,7 @@ async fn w6_and_clock_skew_reconcile_and_cycle_id_cap() {
                 active_cycle_id: None,
                 last_error: None,
                 updated_at_ms: 1_700_000_050_000 + 3_600_000,
+                boot_id: None,
             },
         })
         .await;
@@ -1068,6 +1070,7 @@ async fn w6_and_clock_skew_reconcile_and_cycle_id_cap() {
             active_cycle_id: Some("bad".into()),
             last_error: None,
             updated_at_ms: 10,
+            boot_id: None,
         },
     );
     let store = PowerStateStore::new(&state_path);

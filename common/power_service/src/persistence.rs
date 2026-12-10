@@ -223,6 +223,7 @@ mod tests {
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
         }
     }
 

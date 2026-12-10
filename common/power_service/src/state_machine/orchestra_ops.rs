@@ -100,7 +100,9 @@ impl OrchestraPowerCoordinator {
                 let reason = req.reason.unwrap_or(default_r);
                 match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
-                        let secs = interval.unwrap_or(current.cycle_interval_s);
+                        let secs = interval
+                            .or_else(|| reply.snapshot.as_ref().map(|s| s.cycle_interval_s))
+                            .unwrap_or(current.cycle_interval_s);
                         self.rovers
                             .get_mut(&req.entity_id)
                             .unwrap()

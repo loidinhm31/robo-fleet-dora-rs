@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +18,21 @@ use super::types::{
     Clock, PowerEvent, RoverCommandSink, TransitionOutcome, POWER_MODE_STANDBY_JSON,
 };
 
+/// Newest Rover report already reflected in Orchestra state.
+/// `updated_at_ms` is only comparable between reports sharing a `boot_id`.
+#[derive(Debug, Clone)]
+pub(super) struct RoverWatermark {
+    pub(super) boot_id: Option<String>,
+    pub(super) updated_at_ms: u64,
+}
+
 /// Multi-rover Orchestra FSM coordinating rover power commands, STT unload, and F5/OQ2.
 pub struct OrchestraPowerCoordinator {
     pub(super) dataflow_name: String,
     pub(super) managed_rovers: Vec<String>,
     pub(super) rovers: BTreeMap<String, PowerStateSnapshot>,
-    /// Highest Rover-originated `updated_at_ms` already reflected in Orchestra state per rover.
-    pub(super) last_rover_snapshot_ms: BTreeMap<String, u64>,
+    pub(super) rover_watermarks: BTreeMap<String, RoverWatermark>,
+    pub(super) retired_boot_ids: BTreeMap<String, VecDeque<String>>,
     pub(super) dora: Arc<dyn DoraCtl>,
     pub(super) rover_sink: Arc<dyn RoverCommandSink>,
     pub(super) store: PowerStateStore,
@@ -54,7 +62,8 @@ impl OrchestraPowerCoordinator {
             dataflow_name: dataflow_name.into(),
             managed_rovers,
             rovers,
-            last_rover_snapshot_ms: BTreeMap::new(),
+            rover_watermarks: BTreeMap::new(),
+            retired_boot_ids: BTreeMap::new(),
             dora,
             rover_sink,
             store,

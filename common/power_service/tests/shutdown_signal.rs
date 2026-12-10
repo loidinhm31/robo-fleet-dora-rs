@@ -41,6 +41,7 @@ fn seed_standby_state(state_path: &Path, role: PowerRole) -> PowerStateSnapshot 
         active_cycle_id: None,
         last_error: None,
         updated_at_ms: now,
+        boot_id: None,
     };
     let mut persisted = PersistedPowerState::new();
     persisted.set(snapshot.clone());

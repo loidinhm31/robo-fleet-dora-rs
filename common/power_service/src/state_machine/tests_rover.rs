@@ -796,6 +796,7 @@ async fn w6_restore_snapshot_normalizes_tampered_disk_state() {
             active_cycle_id: Some("stale-cyc".into()),
             last_error: None,
             updated_at_ms: 123,
+            boot_id: None,
         },
     );
     let store = PowerStateStore::new(&state_path);

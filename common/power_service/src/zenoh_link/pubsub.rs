@@ -801,6 +801,7 @@ mod tests {
                 active_cycle_id: None,
                 last_error: None,
                 updated_at_ms: clock.now_ms(),
+                boot_id: None,
             };
 
             // Wrong topic key for entity_id -> ignored.

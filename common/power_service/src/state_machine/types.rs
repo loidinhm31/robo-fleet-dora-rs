@@ -30,12 +30,11 @@ pub const POWER_MODE_STANDBY_JSON: &str = "\"standby\"";
 pub const DEFAULT_STOP_GRACE_DURATION: Duration = Duration::from_secs(20);
 /// Hard safety guard duration (seconds) for an in-flight `CycleClip`.
 pub const CYCLE_CLIP_GUARD_SECS: u64 = 60;
-/// Maximum legitimate ahead-of-Orchestra Rover clock skew accepted for pubsub/watermark updates (7 days).
+/// Maximum ahead-of-Orchestra Rover clock skew accepted for pubsub/watermark updates (24 h).
 ///
-/// Tolerates timezone misconfigurations (+/-14 h) and multi-day offline RTC drift on Rover while
-/// preventing forged `u64::MAX`, unit-mismatch, or year-scale far-future timestamps from permanently
-/// latching `last_rover_snapshot_ms`.
-pub const MAX_ROVER_CLOCK_FUTURE_SKEW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// Tolerates timezone misconfigurations (+/-14 h) while preventing forged `u64::MAX`,
+/// unit-mismatch, or far-future timestamps from latching the per-rover watermark.
+pub const MAX_ROVER_CLOCK_FUTURE_SKEW_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Wall-clock abstraction injected into the FSM for deterministic unit testing.
 pub trait Clock: Send + Sync {

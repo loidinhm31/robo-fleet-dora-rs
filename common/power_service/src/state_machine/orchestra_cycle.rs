@@ -211,8 +211,15 @@ impl OrchestraPowerCoordinator {
                         } else {
                             Some(detail.unwrap_or_else(|| "cycle clip failed".into()))
                         };
-                        let next_at =
-                            deadline_after_secs(self.clock.now_ms(), current.cycle_interval_s);
+                        let secs = reply
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.cycle_interval_s)
+                            .unwrap_or(current.cycle_interval_s);
+                        if let Some(rover) = self.rovers.get_mut(entity_id) {
+                            rover.cycle_interval_s = secs;
+                        }
+                        let next_at = deadline_after_secs(self.clock.now_ms(), secs);
                         let snap = self
                             .commit_entity(
                                 entity_id,

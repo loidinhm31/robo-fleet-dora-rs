@@ -44,7 +44,11 @@ impl RoverPowerController {
     ) -> Self {
         let entity_id = entity_id.into();
         let persisted = store.load();
-        let state = restore_snapshot(&persisted, &entity_id, PowerRole::Rover, clock.now_ms());
+        let mut state = restore_snapshot(&persisted, &entity_id, PowerRole::Rover, clock.now_ms());
+        // A new boot_id starts a new report sequence, so a saved timestamp left in the future by a
+        // since-corrected clock can safely be pulled back to now.
+        state.boot_id = Some(Uuid::new_v4().to_string());
+        state.updated_at_ms = state.updated_at_ms.min(clock.now_ms());
         Self {
             entity_id,
             dataflow_name: dataflow_name.into(),

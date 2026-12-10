@@ -146,6 +146,7 @@ pub(super) fn default_snapshot(
         active_cycle_id: None,
         last_error: None,
         updated_at_ms: now_ms,
+        boot_id: None,
     }
 }
 
@@ -383,6 +384,7 @@ mod tests {
                 active_cycle_id: Some("cyc-crash".into()),
                 last_error: None,
                 updated_at_ms: prev_ts,
+                boot_id: None,
             });
 
             // Even when clock == prev_ts (or behind prev_ts), updated_at_ms must strictly advance.

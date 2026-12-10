@@ -153,9 +153,18 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 
 ## Open Follow-ups and Deferred Acceptance (2026-12-10)
 
-- **Review W1 — reconciliation race:** In `common/power_service/src/state_machine/orchestra_reconcile.rs`, a lost `SetStandby`/`SetLightSleep` reply followed by an already-queued equal-timestamp `Active` heartbeat can move Orchestra from `Unreachable` back to `Active`; later newer `Standby`/`LightSleep` reports are ignored from `Active`. Revisit reconciliation of strictly newer stopped-state snapshots or receipt-time ordering; see the [cycle-three review](../reports/evc-code-reviewer-261210-1206-standby-phase02-03-cycle3.md).
-- **Review W2 — future clock skew:** `MAX_ROVER_CLOCK_FUTURE_SKEW_MS` currently permits a 7-day future watermark; review recommends 24 hours until snapshot ordering is strengthened.
-- **Snapshot ordering:** Wall-clock rollback needs `boot_id` plus a monotonic state sequence in the snapshot protocol.
+- **Resolved — reconciliation race (review W1/S3):** Orchestra adopts `Standby` from `Active`/`LightSleep`/`Unreachable` and re-adopts it when only the cycle interval differs. For a positive timestamp with a same-boot watermark, reports must be newer, except equal timestamps are accepted in `Unreachable` or `Error`.
+- **Resolved — interval reconciliation (review W1):** Reconciled `Active`, `LightSleep`, and `Standby` reports adopt the Rover interval; `SetStandby` without an interval and cycle finish prefer the interval in the Rover reply.
+- **Resolved — retired boots (review W2):** Reports from retired `boot_id`s are ignored; Orchestra keeps up to 16 per rover in memory. Any Rover command reply carrying a `Rover` snapshot for that `entity_id` and `boot_id` removes it from the retired list (accepted and `Error` replies also update the watermark; rejected non-`Error` replies un-retire without updating the watermark so the next heartbeat reconciles Orchestra).
+- **Resolved — Standby interval update (review W3):** An interval-only reconciliation in `Standby` no longer calls the STT power command.
+- **Resolved — `boot_id` validation (review W4):** When present, `boot_id` must be a UUID; invalid snapshots are rejected.
+- **Resolved — future clock skew (review W2):** `MAX_ROVER_CLOCK_FUTURE_SKEW_MS` is now 24 hours.
+- **Resolved — clock rollback across Rover restarts:** Snapshots carry an optional `boot_id`; timestamps are only ordered within one `boot_id`, and a restarting Rover clamps a saved future `updated_at_ms` to now. Phase 04 TypeScript types should include `boot_id?: string`.
+- **Remaining clock limitation:** If a Rover clock more than 24 hours ahead is corrected while its power service keeps running, reports stay ignored until that service restarts.
+- **Open — Standby STT recovery (review W3):** Orchestra in `Error` does not recover from a later healthy `Standby` report; recovery needs a command or an `Active` report.
+- **Open — Standby-to-LightSleep reconciliation (review S1):** Orchestra holding stale `Standby` does not adopt the Rover's `LightSleep`, so scheduled cycle clips keep being rejected.
+- **Open — Rover clock correction (review S2):** After a clock correction and Rover restart, `updated_at_ms` is clamped but `next_cycle_at_ms` can remain far in the future; likely cosmetic because Orchestra computes its own deadline.
+- **Open — delayed report from an unknown boot (review W2):** A delayed report from an older, not-yet-retired `boot_id` can be accepted and retire the live boot. Its reports are then ignored until a Rover command reply carrying that `entity_id`'s `Rover` snapshot and `boot_id` (accepted, `Error`, or rejected non-`Error`) reclaims that boot; a Rover restart uses a fresh ID, and an Orchestra restart clears the in-memory retired list.
 - **Shared actor:** One hung Rover Wake can block other rovers because commands share an actor; review isolation/bounding before multi-rover operation.
 - **Zenoh security:** Zenoh transport has no authentication; assess the trust boundary before exposing it beyond the trusted network.
 - **Deferred runtime acceptance (not verified):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker, and ARM acceptance. Keep these acceptance checks open; no live/hardware result is claimed by the Phase 02/03 approval.

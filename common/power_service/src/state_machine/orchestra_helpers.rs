@@ -9,10 +9,12 @@ use super::helpers::{
     make_reply, persist_snapshots_best_effort, reason_code_from_ctl_err,
     reason_code_from_transport_err, reject_outcome, EntityUpdate,
 };
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::{OrchestraPowerCoordinator, RoverWatermark};
 use super::types::{
     TransitionOutcome, MAX_ROVER_CLOCK_FUTURE_SKEW_MS, ORCHESTRA_STT_NODE_ID, POWER_MODE_PARAM_KEY,
 };
+
+const MAX_RETIRED_BOOT_IDS: usize = 16;
 
 impl OrchestraPowerCoordinator {
     pub(super) async fn send_rover_command(
@@ -21,11 +23,14 @@ impl OrchestraPowerCoordinator {
     ) -> eyre::Result<PowerCommandReply> {
         let reply = self.rover_sink.send_command(req).await?;
         if let Some(snap) = reply.snapshot.as_ref() {
-            if snap.role == PowerRole::Rover
-                && snap.entity_id == req.entity_id
-                && (reply.accepted || snap.mode == PowerMode::Error)
-            {
-                self.record_rover_watermark(&req.entity_id, snap.updated_at_ms);
+            if snap.role == PowerRole::Rover && snap.entity_id == req.entity_id {
+                if reply.accepted || snap.mode == PowerMode::Error {
+                    self.record_rover_watermark(snap);
+                } else {
+                    // A direct rejection still proves this boot is live, without advancing the
+                    // watermark so the next heartbeat reconciles Orchestra.
+                    self.unretire_boot_id(&snap.entity_id, snap.boot_id.as_deref());
+                }
             }
         }
         Ok(reply)
@@ -39,24 +44,72 @@ impl OrchestraPowerCoordinator {
                 .saturating_add(MAX_ROVER_CLOCK_FUTURE_SKEW_MS)
     }
 
-    pub(super) fn record_rover_watermark(&mut self, entity_id: &str, rover_updated_at_ms: u64) {
-        if rover_updated_at_ms == 0 {
+    fn unretire_boot_id(&mut self, entity_id: &str, boot_id: Option<&str>) {
+        let Some(boot_id) = boot_id else {
+            return;
+        };
+        if let Some(retired) = self.retired_boot_ids.get_mut(entity_id) {
+            retired.retain(|id| id != boot_id);
+        }
+    }
+
+    pub(super) fn is_retired_boot_id(&self, entity_id: &str, boot_id: Option<&str>) -> bool {
+        let Some(boot_id) = boot_id else {
+            return false;
+        };
+        self.retired_boot_ids
+            .get(entity_id)
+            .is_some_and(|retired| retired.iter().any(|id| id == boot_id))
+    }
+
+    pub(super) fn record_rover_watermark(&mut self, report: &PowerStateSnapshot) {
+        if report.updated_at_ms == 0 {
             return;
         }
-        if self.is_implausible_future_timestamp(rover_updated_at_ms) {
+        if self.is_implausible_future_timestamp(report.updated_at_ms) {
             warn!(
-                entity_id = %entity_id,
-                rover_updated_at_ms,
+                entity_id = %report.entity_id,
+                rover_updated_at_ms = report.updated_at_ms,
                 orchestra_now_ms = self.clock.now_ms(),
                 max_future_skew_ms = MAX_ROVER_CLOCK_FUTURE_SKEW_MS,
                 "ignoring implausibly far-future rover timestamp for watermark"
             );
             return;
         }
-        self.last_rover_snapshot_ms
-            .entry(entity_id.to_string())
-            .and_modify(|ts| *ts = (*ts).max(rover_updated_at_ms))
-            .or_insert(rover_updated_at_ms);
+        if let Some(new_boot) = report.boot_id.as_deref() {
+            // A direct command reply can reclaim a retired boot_id, proving that boot is alive.
+            self.unretire_boot_id(&report.entity_id, Some(new_boot));
+            if let Some(old_boot) = self
+                .rover_watermarks
+                .get(&report.entity_id)
+                .and_then(|mark| mark.boot_id.as_deref())
+                .filter(|old| *old != new_boot)
+            {
+                let retired = self
+                    .retired_boot_ids
+                    .entry(report.entity_id.clone())
+                    .or_default();
+                if !retired.iter().any(|id| id == old_boot) {
+                    if retired.len() >= MAX_RETIRED_BOOT_IDS {
+                        retired.pop_front();
+                    }
+                    retired.push_back(old_boot.to_string());
+                }
+            }
+        }
+        let updated_at_ms = match self.rover_watermarks.get(&report.entity_id) {
+            Some(mark) if mark.boot_id == report.boot_id => {
+                mark.updated_at_ms.max(report.updated_at_ms)
+            }
+            _ => report.updated_at_ms,
+        };
+        self.rover_watermarks.insert(
+            report.entity_id.clone(),
+            RoverWatermark {
+                boot_id: report.boot_id.clone(),
+                updated_at_ms,
+            },
+        );
     }
 
     pub(super) async fn set_stt_power_mode(&self, json_value: &str) -> eyre::Result<()> {

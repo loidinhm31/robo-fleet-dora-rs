@@ -73,4 +73,6 @@ mod tests_actor;
 #[cfg(test)]
 mod tests_orchestra;
 #[cfg(test)]
+mod tests_reconcile;
+#[cfg(test)]
 mod tests_rover;

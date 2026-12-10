@@ -39,11 +39,25 @@ impl OrchestraPowerCoordinator {
             );
             return unchanged_ok_outcome(req_id, None, current);
         }
-        // Ignore stale asynchronous pubsub snapshots older than the latest Rover-originated
-        // snapshot. While Orchestra is Unreachable or in Error, allow equal timestamps (`==`)
-        // so unchanged Rover heartbeats recover transient transport or local STT faults.
+        if self.is_retired_boot_id(&reported.entity_id, reported.boot_id.as_deref()) {
+            debug!(
+                entity_id = %reported.entity_id,
+                boot_id = ?reported.boot_id,
+                "ignoring rover state snapshot from retired boot_id"
+            );
+            return unchanged_ok_outcome(req_id, None, current);
+        }
+        // Ignore stale asynchronous pubsub snapshots older than the latest one from the same Rover
+        // process; a restarted Rover starts a new sequence. While Orchestra is Unreachable or in
+        // Error, allow equal timestamps (`==`) so unchanged Rover heartbeats recover transient
+        // transport or local STT faults.
         if reported.updated_at_ms > 0 {
-            if let Some(&last_rover_ms) = self.last_rover_snapshot_ms.get(&reported.entity_id) {
+            if let Some(last_rover_ms) = self
+                .rover_watermarks
+                .get(&reported.entity_id)
+                .filter(|mark| mark.boot_id == reported.boot_id)
+                .map(|mark| mark.updated_at_ms)
+            {
                 let is_stale = if matches!(current.mode, PowerMode::Unreachable | PowerMode::Error)
                 {
                     reported.updated_at_ms < last_rover_ms
@@ -62,54 +76,65 @@ impl OrchestraPowerCoordinator {
                 }
             }
         }
-        // F5: Partition auto-wake reconciliation on Orchestra.
-        if matches!(
-            current.mode,
-            PowerMode::Standby | PowerMode::LightSleep | PowerMode::Unreachable | PowerMode::Error
-        ) && reported.mode == PowerMode::Active
+        // F5: Partition auto-wake reconciliation on Orchestra, plus interval sync in Active.
+        let active_interval_changed = current.mode == PowerMode::Active
+            && reported.cycle_interval_s != current.cycle_interval_s;
+        if reported.mode == PowerMode::Active
+            && (active_interval_changed
+                || matches!(
+                    current.mode,
+                    PowerMode::Standby
+                        | PowerMode::LightSleep
+                        | PowerMode::Unreachable
+                        | PowerMode::Error
+                ))
         {
-            if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
-                return self
-                    .fail_ctl_to_error(&reported.entity_id, req_id, reported.reason, err, tx)
-                    .await;
+            if !active_interval_changed {
+                if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
+                    return self
+                        .fail_ctl_to_error(&reported.entity_id, req_id, reported.reason, err, tx)
+                        .await;
+                }
             }
-            self.record_rover_watermark(&reported.entity_id, reported.updated_at_ms);
             let snap = self
-                .commit_entity(
-                    &reported.entity_id,
-                    EntityUpdate {
-                        mode: PowerMode::Active,
-                        reason: reported.reason,
-                        next_cycle_at_ms: None,
-                        active_cycle_id: None,
-                        last_error: None,
-                    },
+                .commit_reconciled_state(
+                    &reported,
+                    PowerMode::Active,
+                    None,
+                    current.last_error.filter(|_| active_interval_changed),
                     tx,
                 )
                 .await;
-            return self.ok_changed(req_id, snap, None, true);
+            return self.ok_changed(req_id, snap, None, !active_interval_changed);
         }
-        if current.mode == PowerMode::Unreachable && reported.mode == PowerMode::Standby {
+        // The report passed the staleness check, so the rover is authoritative. Adopting it from
+        // settled modes too recovers a command whose reply was lost after an older heartbeat had
+        // already moved Orchestra back to the previous mode.
+        // The same applies to a lost interval change while both sides are already in Standby.
+        let interval_changed = current.mode == PowerMode::Standby
+            && reported.cycle_interval_s != current.cycle_interval_s;
+        if reported.mode == PowerMode::Standby
+            && (interval_changed
+                || matches!(
+                    current.mode,
+                    PowerMode::Active | PowerMode::LightSleep | PowerMode::Unreachable
+                ))
+        {
             // Recompute next_cycle_at_ms from Orchestra's clock to avoid rover clock skew.
-            self.record_rover_watermark(&reported.entity_id, reported.updated_at_ms);
             let next_at = Some(deadline_after_secs(
                 self.clock.now_ms(),
-                current.cycle_interval_s,
+                reported.cycle_interval_s,
             ));
             let snap = self
-                .commit_entity(
-                    &reported.entity_id,
-                    EntityUpdate {
-                        mode: PowerMode::Standby,
-                        reason: reported.reason,
-                        next_cycle_at_ms: next_at,
-                        active_cycle_id: None,
-                        last_error: None,
-                    },
+                .commit_reconciled_state(
+                    &reported,
+                    PowerMode::Standby,
+                    next_at,
+                    current.last_error.filter(|_| interval_changed),
                     tx,
                 )
                 .await;
-            if self.all_rovers_in_standby() {
+            if !interval_changed && self.all_rovers_in_standby() {
                 if let Err(err) = self.set_stt_power_mode(POWER_MODE_STANDBY_JSON).await {
                     return self
                         .fail_ctl_to_error(&reported.entity_id, req_id, reported.reason, err, tx)
@@ -118,25 +143,25 @@ impl OrchestraPowerCoordinator {
             }
             return self.ok_changed(req_id, snap, None, false);
         }
-        if current.mode == PowerMode::Unreachable && reported.mode == PowerMode::LightSleep {
-            self.record_rover_watermark(&reported.entity_id, reported.updated_at_ms);
+        let light_sleep_interval_changed = current.mode == PowerMode::LightSleep
+            && reported.cycle_interval_s != current.cycle_interval_s;
+        if reported.mode == PowerMode::LightSleep
+            && (light_sleep_interval_changed
+                || matches!(current.mode, PowerMode::Active | PowerMode::Unreachable))
+        {
             let snap = self
-                .commit_entity(
-                    &reported.entity_id,
-                    EntityUpdate {
-                        mode: PowerMode::LightSleep,
-                        reason: reported.reason,
-                        next_cycle_at_ms: None,
-                        active_cycle_id: None,
-                        last_error: None,
-                    },
+                .commit_reconciled_state(
+                    &reported,
+                    PowerMode::LightSleep,
+                    None,
+                    current.last_error.filter(|_| light_sleep_interval_changed),
                     tx,
                 )
                 .await;
             return self.ok_changed(req_id, snap, None, false);
         }
         if reported.mode == PowerMode::Error && current.mode != PowerMode::Error {
-            self.record_rover_watermark(&reported.entity_id, reported.updated_at_ms);
+            self.record_rover_watermark(&reported);
             let snap = self
                 .commit_entity(
                     &reported.entity_id,
@@ -153,9 +178,36 @@ impl OrchestraPowerCoordinator {
             return self.ok_changed(req_id, snap, None, true);
         }
         if current.mode == reported.mode {
-            self.record_rover_watermark(&reported.entity_id, reported.updated_at_ms);
+            self.record_rover_watermark(&reported);
         }
         unchanged_ok_outcome(req_id, None, current)
+    }
+
+    async fn commit_reconciled_state(
+        &mut self,
+        reported: &PowerStateSnapshot,
+        mode: PowerMode,
+        next_cycle_at_ms: Option<u64>,
+        last_error: Option<String>,
+        tx: Option<&SnapshotPublisher>,
+    ) -> PowerStateSnapshot {
+        self.record_rover_watermark(reported);
+        // Orchestra schedules the cycle clips, so it must adopt the interval the rover saved.
+        if let Some(rover) = self.rovers.get_mut(&reported.entity_id) {
+            rover.cycle_interval_s = reported.cycle_interval_s;
+        }
+        self.commit_entity(
+            &reported.entity_id,
+            EntityUpdate {
+                mode,
+                reason: reported.reason,
+                next_cycle_at_ms,
+                active_cycle_id: None,
+                last_error,
+            },
+            tx,
+        )
+        .await
     }
 
     pub(super) async fn handle_rover_unreachable(

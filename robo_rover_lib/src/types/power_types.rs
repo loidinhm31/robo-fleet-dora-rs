@@ -153,6 +153,10 @@ pub struct PowerStateSnapshot {
     pub last_error: Option<String>,
     /// Unix epoch timestamp in milliseconds when this snapshot was produced.
     pub updated_at_ms: u64,
+    /// Random ID of the Rover service process that produced this snapshot. `updated_at_ms` only
+    /// orders snapshots sharing a `boot_id`, so a restarted Rover with a wrong clock is still heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 /// Reply returned for a [`PowerCommandRequest`].
@@ -286,13 +290,16 @@ impl PowerCommandRequest {
 }
 
 impl PowerStateSnapshot {
-    /// Validate protocol version, Zenoh-safe `entity_id`, interval bounds, and optional `active_cycle_id`.
+    /// Validate protocol version, Zenoh-safe `entity_id`, interval bounds, optional `active_cycle_id`, and optional `boot_id`.
     pub fn validate(&self) -> Result<(), String> {
         validate_power_protocol_version(self.protocol_version)?;
         validate_power_entity_id(&self.entity_id)?;
         validate_cycle_interval_secs(self.cycle_interval_s)?;
         if let Some(cycle_id) = &self.active_cycle_id {
             validate_cycle_id(cycle_id)?;
+        }
+        if let Some(boot_id) = &self.boot_id {
+            validate_uuid("boot_id", boot_id)?;
         }
         Ok(())
     }
@@ -348,6 +355,7 @@ mod tests {
             active_cycle_id: None,
             last_error: None,
             updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
         }
     }
 
@@ -637,5 +645,43 @@ mod tests {
             }
         );
         req.validate().unwrap();
+    }
+
+    #[test]
+    fn boot_id_none_accepted_omitted_on_wire_and_defaults_on_deserialize() {
+        let snap = sample_snapshot();
+        assert_eq!(snap.boot_id, None);
+        snap.validate().unwrap();
+
+        let serialized = serde_json::to_value(&snap).unwrap();
+        assert!(serialized.get("boot_id").is_none());
+
+        let deserialized: PowerStateSnapshot = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized.boot_id, None);
+    }
+
+    #[test]
+    fn boot_id_valid_uuid_accepted_and_round_trips_json() {
+        let mut snap = sample_snapshot();
+        snap.boot_id = Some(sample_uuid());
+        snap.validate().unwrap();
+
+        let serialized = serde_json::to_value(&snap).unwrap();
+        assert_eq!(serialized["boot_id"], sample_uuid());
+
+        let deserialized: PowerStateSnapshot = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized, snap);
+        deserialized.validate().unwrap();
+    }
+
+    #[test]
+    fn boot_id_invalid_values_are_rejected() {
+        let long_string = "a".repeat(100 * 1024);
+        for bad_boot_id in ["", "not-a-uuid", long_string.as_str()] {
+            let mut snap = sample_snapshot();
+            snap.boot_id = Some(bad_boot_id.into());
+            let err = snap.validate().unwrap_err();
+            assert_eq!(err, "invalid boot_id");
+        }
     }
 }
