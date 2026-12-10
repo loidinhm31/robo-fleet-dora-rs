@@ -23,7 +23,7 @@
 ## Overview
 
 - **Priority**: P1 (Enables Docker and native deployment of `power_service` on this single workstation and proves dual-daemon coexistence)
-- **Status**: Pending
+- **Status**: Done (2026-12-10)
 - **Effort**: 4h (`docker-power-service-integration`: 3h, `docker-dual-daemon-coexistence-spike`: 1h)
 - **Goal**: Package `power_service` and `scripts/prune-dora-out.sh` into both Docker images, replace `exec dora run` with `exec /app/bin/power_service` in both entrypoints, add `init: true`, named state volumes, `/health` healthchecks, rover `DORA_COORDINATOR_PORT=6014`, direct `POWER_ZENOH_LISTEN`/`POWER_ZENOH_CONNECT` `127.0.0.1:7449` overrides in `docker-compose.workstation.yml` (F4), native `Makefile` helpers, and execute an approval-gated spike confirming two coordinator+daemon pairs coexist cleanly on `network_mode: host`.
 
@@ -172,8 +172,12 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:docker-power-service-integration --> Wire power_service, prune-dora-out.sh, /health checks, state volumes, DORA_COORDINATOR_PORT=6014, and workstation 127.0.0.1:7449 overrides into Docker and Makefile
-- [ ] <!-- evcrate-task:docker-dual-daemon-coexistence-spike --> Run approval-gated spike verifying two coordinator+daemon pairs coexist on network_mode: host (:6013 vs :6014)
+- [x] <!-- evcrate-task:docker-power-service-integration --> Wire power_service, prune-dora-out.sh, /health checks, state volumes, DORA_COORDINATOR_PORT=6014, and workstation 127.0.0.1:7449 overrides into Docker and Makefile
+- [x] <!-- evcrate-task:docker-dual-daemon-coexistence-spike --> Run approval-gated spike verifying two coordinator+daemon pairs coexist on network_mode: host (:6013 vs :6014)
+
+## Completion / Closure (2026-12-10)
+
+Phase 05 completed across commits `253b4b8`, `fb0f9b8`, and `ba21c08`. Owner Decision #1 selected `POWER_MANAGED_ROVERS`; Step 3a config checks passed (6/6), and the Step 3b workstation dual-daemon spike passed with clean teardown and no Fallback A/B needed. Review Cycle 2 scored 9.5/10 (0 critical, 0 warnings); six non-blocking follow-ups are tracked in Phase 06.
 
 ## Success Criteria
 

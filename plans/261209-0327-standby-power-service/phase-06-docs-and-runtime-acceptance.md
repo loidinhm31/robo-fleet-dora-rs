@@ -176,6 +176,15 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 - **Open — Deferred S3:** `robo-control-app/src/components/pages/RoboRoverControl.tsx:1226` and `TranscriptionDisplay.tsx:102` should allow stopping already-active audio in `TranscriptionDisplay` during Light Sleep / Standby.
 - **Open — Deferred S5:** `common/web_bridge/src/cycle_clip.rs:220-271` should insert `ActiveCycle` into `cycles` before spawning the first-frame replay task.
 
+### Phase 05 Non-Blocking Follow-Ups (Tracked for Phase 06)
+
+1. `docker/docker-compose.yml:114,214`: add `--max-time 5` to `curl -fsS` healthcheck probes.
+2. `docker/scripts/entrypoint-rover.sh:292`: fall back `POWER_DATAFLOW_NAME` to `${ENTITY_ID:-rover-kiwi}`.
+3. `Makefile:295,308`: optionally check for `./target/release/power_service` before execution and provide a build hint.
+4. `Makefile`, `docker/Cargo.orchestra.toml`, `docker/Dockerfile.orchestra`, `docker/Dockerfile.rover-kiwi`: normalize pre-existing mixed CRLF/LF line endings.
+5. `Makefile:49-52`: document the `POWER_STATE_FILE` override in `make help` and Phase 06 runbooks.
+6. Runtime acceptance: explicitly assert exit code `0` for `docker exec robo-rover-kiwi env DORA_COORDINATOR_PORT=6014 dora list --format json` during Standby.
+
 ## Risk Assessment
 
 - **Workstation hardware contention during live tests**: Confirm `/dev/video0` and audio device availability before Light Sleep / Cycle Clip runs.
