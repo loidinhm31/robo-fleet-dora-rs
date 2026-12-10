@@ -260,7 +260,7 @@ format-file:
 	rustfmt --edition 2021 "$(FILE)"
 
 validate-recording-path:
-	@./docker/scripts/validate-recording-path.sh
+	@bash ./docker/scripts/validate-recording-path.sh
 
 validate-compose: validate-recording-path
 	@echo "Validating docker-compose.yml..."
