@@ -317,7 +317,8 @@ impl RecordingState {
             .map(|active| {
                 active
                     .iter()
-                    .filter_map(|(rec_id, ent)| (ent == entity_id).then(|| rec_id.clone()))
+                    .filter(|&(_, ent)| ent == entity_id)
+                    .map(|(rec_id, _)| rec_id.clone())
                     .collect()
             })
             .unwrap_or_default()

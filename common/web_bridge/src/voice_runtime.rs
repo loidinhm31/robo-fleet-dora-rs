@@ -454,8 +454,10 @@ mod tests {
         assert_eq!(state.pending_replay_command("rover-a", 0), None);
 
         // Advance desired_revision to 1 with Vietnamese config.
-        let mut custom_cfg = TtsRuntimeConfig::default();
-        custom_cfg.language = TtsLanguage::Vi;
+        let custom_cfg = TtsRuntimeConfig {
+            language: TtsLanguage::Vi,
+            ..TtsRuntimeConfig::default()
+        };
         let _ = state.handle_config_update(
             TtsConfigUpdate {
                 base_revision: 0,

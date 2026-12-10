@@ -97,6 +97,7 @@ impl PowerClient {
         }
     }
 
+    #[cfg(test)]
     pub fn cmd_timeout(&self) -> Duration {
         self.cmd_timeout
     }
@@ -145,10 +146,9 @@ impl PowerClient {
         let Ok(mut guard) = self.states.write() else {
             return None;
         };
-        let previous = guard
+        guard
             .insert(snapshot.entity_id.clone(), snapshot)
-            .map(|prev| prev.mode);
-        previous
+            .map(|prev| prev.mode)
     }
 
     pub fn is_rover_command_blocked(
