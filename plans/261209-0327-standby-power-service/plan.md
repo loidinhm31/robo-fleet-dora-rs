@@ -16,7 +16,7 @@ created: 2026-12-09
 Implements approved Rev 9 variant **a-alt** (`plans/reports/brainstorm-261207-2334-deep-sleep-power-mode.md` §20; `plans/reports/agy-review-261208-2208-standby-design-simplify.md`): always-on `power_service` (`POWER_ROLE=orchestra|rover`) drives Dora solely via CLI (`DoraCtl`), stops `rover-kiwi` dataflow in Standby while keeping `orchestra` up (Socket.IO `:3030` single UI endpoint, STT unloaded via `dora param set` or `--env POWER_BOOT_MODE=standby`), idles 4 heavy rover nodes in Light Sleep via `Event::ParamUpdate`, runs periodic 10 s `cycle_clip` recordings, and enforces a 30-min partition auto-wake. No `:3031` browser endpoint, no wake ticket, no Emergency latch, no power measurement, no OS deep sleep (deferred). **Red-team triage (Rev 1)**: all findings F1–F11 and OQ1–OQ2 from `plans/reports/evc-code-reviewer-261209-0339-standby-power-service-plan-review.md` accepted and propagated across Phases 01–06; OQ3–OQ4 resolved in validation. Implement on a feature branch off `main`; never touch `.env` or uncommitted `models/scripts/setup-models.sh`.
 
 <!-- evcrate-progress:start -->
-Tasks: 13/15 completed; remaining: 2.
+Tasks: 14/15 completed; remaining: 1.
 <!-- evcrate-progress:end -->
 
 ## Phases
@@ -28,7 +28,7 @@ Tasks: 13/15 completed; remaining: 2.
 | 3 | Node ParamUpdate Handlers | Parallel `Event::ParamUpdate` (`power_mode`) + `cycle_clip`/`standby` boot on 4 rover heavy nodes (F2 `stream_wanted`) + `central-speech-recognizer` (single in-flight loader) | Done (2026-12-10) | 7.5h | [phase-03](./phase-03-node-param-update-handlers.md) |
 | 4 | Web-Bridge & UI Controls | Loopback HTTP+SSE client, `pre_stopping` + post-settle Stop re-send + recording stop before Standby, `not_selected_rover` guard, local `clip_seconds` timer + first-frame wait, `voice_status`-driven TTS replay, scheduler feedback, UI contract | Done (2026-12-10) | 8h | [phase-04](./phase-04-web-bridge-and-ui.md) |
 | 5 | Docker/Native Wrapper & Spike | Entrypoints `exec /app/bin/power_service`, `init: true`, `/health`, `DORA_COORDINATOR_PORT=6014`, workstation `POWER_ZENOH_*=127.0.0.1:7449`, state volumes, `prune-dora-out.sh`, dual-daemon spike | Done (2026-12-10) | 4h | [phase-05](./phase-05-docker-native-wrapper-and-spike.md) |
-| 6 | Docs & Runtime Acceptance | `CLAUDE.md`, `docs/codebase-summary.md`, `common/power_service/README.md`, `docker/README.md`; approval-gated workstation acceptance suite | Pending | 3h | [phase-06](./phase-06-docs-and-runtime-acceptance.md) |
+| 6 | Docs & Runtime Acceptance | `CLAUDE.md`, `docs/codebase-summary.md`, `common/power_service/README.md`, `docker/README.md`; approval-gated workstation acceptance suite | In Progress (Docs Done; Runtime Acceptance Held) | 3h | [phase-06](./phase-06-docs-and-runtime-acceptance.md) |
 
 ## Ownership & Sequencing
 
@@ -61,7 +61,7 @@ Tasks: 13/15 completed; remaining: 2.
   - **Deferred S3** (`robo-control-app/src/components/pages/RoboRoverControl.tsx:1226` and `TranscriptionDisplay.tsx:102`): Allow stopping already-active audio in `TranscriptionDisplay` during Light Sleep / Standby.
   - **Deferred S5** (`common/web_bridge/src/cycle_clip.rs:220-271`): Insert `ActiveCycle` into `cycles` before spawning the first-frame replay task.
 - **Secrets**: Never read/print `.env`; no `set -x` or env dumps in scripts.
-- **Unresolved:** Phase 06 remains pending; six non-blocking Phase 05 follow-ups are recorded below and in the Phase 06 plan.
+- **Phase 06 Task 1 closure (2026-12-11):** `docs-power-service-and-runbooks` completed across commits `784c29c`, `1218d2a`, `b5c0a30`, `056e3e1`; updated `CLAUDE.md`, `common/power_service/README.md`, `docs/codebase-summary.md` (106/800 LOC), and `docker/README.md`, including Phase 05 follow-up #5 (`POWER_STATE_FILE` override) in the runbooks. Task 2 (`runtime-acceptance-standby-suite`) remains held/pending separate owner go-ahead; Phase 04/05 follow-up lists remain untouched.
 - **Phase 05 closure:** Completed 2026-12-10 across commits `253b4b8`, `fb0f9b8`, and `ba21c08`; Owner Decision #1 selected `POWER_MANAGED_ROVERS`. Step 3a config checks passed (6/6); Step 3b workstation dual-daemon spike passed with clean teardown and no Fallback A/B needed. Review Cycle 2 scored 9.5/10 (0 critical, 0 warnings).
 - **Phase 05 non-blocking follow-ups (tracked for Phase 06):**
   1. `docker/docker-compose.yml:114,214`: add `--max-time 5` to `curl -fsS` healthcheck probes.
@@ -80,3 +80,4 @@ Tasks: 13/15 completed; remaining: 2.
 - Phase 02/03 cycle-three review completed 2026-12-10; its two warnings and two suggestions remain open as follow-ups in Phases 04/06.
 - Phase 04 completed 2026-12-10: timeout floor 185 s (`>= 180 s`), Review Cycle 2 9/10 (0 critical, 0 warnings), and `evc-tester` 395/395 backend + UI tests. Six non-blocking Phase 04 follow-ups are tracked in the Phase 04 plan and below.
 - Phase 05 completed 2026-12-10: Step 3a config checks passed (6/6); Step 3b workstation dual-daemon spike passed with clean teardown and no Fallback A/B needed; Review Cycle 2 scored 9.5/10 (0 critical, 0 warnings).
+- Phase 06 Task 1 verification: `evc-tester` Cycle 4 PASS (read-only); independent `evc-code-reviewer` Cycle 3 10/10 (0 critical, 0 warnings, 0 suggestions); Merge Risk Assessment low (`plans/reports/merge-risk-261211-phase-06-docs-and-runtime-acceptance.md`).

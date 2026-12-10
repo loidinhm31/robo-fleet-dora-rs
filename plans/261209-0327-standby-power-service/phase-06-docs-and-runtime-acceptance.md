@@ -15,7 +15,7 @@
 ## Overview
 
 - **Priority**: P2 (Finalizes operator/developer docs and proves end-to-end runtime behavior on this workstation once user approves execution)
-- **Status**: Pending
+- **Status**: In Progress (Docs Done; Runtime Acceptance Held)
 - **Effort**: 3h (`docs-power-service-and-runbooks`: 1h, `runtime-acceptance-standby-suite`: 2h)
 - **Goal**: Document native and Docker `power_service` run instructions, port plan, env vars (`--env POWER_BOOT_MODE=awake|cycle_clip|standby`), single-selected-rover limit (OQ1), and architecture in `CLAUDE.md`, `docs/codebase-summary.md`, `common/power_service/README.md`, and `docker/README.md`, then execute the approval-gated end-to-end workstation acceptance suite covering Light Sleep, Standby/Wake (including post-settle Stop with active servo and non-wedged `media_recorder`), 10 s Cycle Clip, Partition Auto-Wake + Orchestra reconciliation, Native Restart during Standby (`POWER_BOOT_MODE=standby`), Docker Restart keeping Standby, and `out/` Log Pruning (keep 10).
 
@@ -143,7 +143,7 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 ]
 ```
 
-- [ ] <!-- evcrate-task:docs-power-service-and-runbooks --> Document power_service architecture, native/Docker runbooks, ports, single-selected-rover limit, and env vars
+- [x] <!-- evcrate-task:docs-power-service-and-runbooks --> Document power_service architecture, native/Docker runbooks, ports, single-selected-rover limit, and env vars *(Completed 2026-12-11; commits `784c29c..056e3e1`, Review Cycle 3 10/10, `evc-tester` Cycle 4 PASS, Merge Risk low)*
 - [ ] <!-- evcrate-task:runtime-acceptance-standby-suite --> Run approval-gated end-to-end workstation acceptance suite (light sleep, standby/wake, cycle clip, partition reconcile, restart, Docker)
 
 ## Success Criteria
