@@ -42,6 +42,10 @@ pub struct WorkerPipelineResult {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep WorkerMessage unboxed to preserve cross-module API and avoid per-frame heap allocation"
+)]
 pub enum WorkerMessage {
     Result(WorkerPipelineResult),
     Error(WorkerError),
@@ -111,16 +115,14 @@ impl VisionWorker {
                 self.frames.wake();
                 CommandSubmitStatus::Accepted
             }
-            Err(TrySendError::Full(command)) => {
+            Err(TrySendError::Full(_)) => {
                 self.command_drops.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!("Dropping tracking command because worker command channel is full");
-                drop(command);
                 CommandSubmitStatus::Full
             }
-            Err(TrySendError::Disconnected(command)) => {
+            Err(TrySendError::Disconnected(_)) => {
                 self.command_drops.fetch_add(1, Ordering::Relaxed);
                 tracing::error!("Dropping tracking command because vision worker has stopped");
-                drop(command);
                 CommandSubmitStatus::Disconnected
             }
         }
@@ -239,11 +241,8 @@ fn drain_commands(
     _counters: &mut WorkerCounters,
 ) -> Vec<TrackingCommand> {
     let mut drained = Vec::new();
-    loop {
-        match commands.try_recv() {
-            Ok(command) => drained.push(command),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-        }
+    while let Ok(command) = commands.try_recv() {
+        drained.push(command);
     }
     drained
 }
