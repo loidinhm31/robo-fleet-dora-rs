@@ -823,3 +823,29 @@ async fn w6_restore_snapshot_normalizes_tampered_disk_state() {
     );
     snap.validate().unwrap();
 }
+
+#[tokio::test]
+async fn heavy_nodes_param_set_runs_concurrently() {
+    let mut h = RoverHarness::new();
+    h.ctl.set_delay(MockOp::ParamSet, Duration::from_millis(80));
+
+    let sleep_out = tokio::time::timeout(
+        Duration::from_millis(220),
+        h.ctrl
+            .handle_event_direct(PowerEvent::Command(req(PowerAction::SetLightSleep))),
+    )
+    .await
+    .expect("concurrent SetLightSleep param_set across 4 nodes must finish in ~1 delay");
+    assert!(sleep_out.reply.accepted);
+    assert_eq!(h.ctrl.snapshot().mode, PowerMode::LightSleep);
+
+    let wake_out = tokio::time::timeout(
+        Duration::from_millis(220),
+        h.ctrl
+            .handle_event_direct(PowerEvent::Command(req(PowerAction::Wake))),
+    )
+    .await
+    .expect("concurrent LightSleep->Wake param_set across 4 nodes must finish in ~1 delay");
+    assert!(wake_out.reply.accepted);
+    assert_eq!(h.ctrl.snapshot().mode, PowerMode::Active);
+}

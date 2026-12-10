@@ -81,4 +81,21 @@ mod tests {
         assert_eq!(status.language, "en");
         assert_eq!(status.error, None);
     }
+
+    #[test]
+    fn standby_status_construction_matches_contract() {
+        for (profile, expected_lang) in [
+            (SttProfile::EnVadOffline, "en"),
+            (SttProfile::ViVadOffline, "vi"),
+        ] {
+            let status = build_status(SttState::Standby, profile, None);
+            assert_eq!(status.state, SttState::Standby);
+            assert_eq!(status.profile, profile);
+            assert_eq!(status.language, expected_lang);
+            assert_eq!(status.error, None);
+
+            let serialized = serde_json::to_value(&status).expect("status should serialize");
+            assert_eq!(serialized["state"], "standby");
+        }
+    }
 }

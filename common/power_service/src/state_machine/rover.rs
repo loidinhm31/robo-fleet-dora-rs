@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use robo_rover_lib::types::{
-    validate_cycle_clip_seconds, PowerAction, PowerCommandRequest, PowerReason, PowerReasonCode,
-    PowerRole, PowerStateSnapshot,
+    validate_cycle_clip_seconds, PowerAction, PowerCommandRequest, PowerMode, PowerReason,
+    PowerReasonCode, PowerRole, PowerStateSnapshot,
 };
 use uuid::Uuid;
 
@@ -84,6 +84,19 @@ impl RoverPowerController {
 
     pub fn snapshot(&self) -> &PowerStateSnapshot {
         &self.state
+    }
+
+    /// Transition the rover to [`PowerMode::Error`] after a non-fatal startup fault.
+    pub async fn mark_startup_error(&mut self, detail: String) {
+        self.commit(
+            PowerMode::Error,
+            PowerReason::StartupRestore,
+            None,
+            None,
+            Some(detail),
+            None,
+        )
+        .await;
     }
 
     pub async fn handle_event_direct(&mut self, event: PowerEvent) -> TransitionOutcome {

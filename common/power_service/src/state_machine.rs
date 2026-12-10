@@ -54,14 +54,18 @@ pub use actor::{
 pub use drain::{
     CycleDrainWaiter, NoopCycleDrainWaiter, NotifyCycleDrainWaiter, DEFAULT_CYCLE_DRAIN_TIMEOUT,
 };
+pub use helpers::{
+    validate_cycle_done_fields, validate_power_command_fields, PowerValidationError,
+};
 pub use mock_sink::MockRoverCommandSink;
 pub use orchestra::OrchestraPowerCoordinator;
 pub use rover::RoverPowerController;
+pub(crate) use rover_wake_clip::set_heavy_nodes_power_with;
 pub use types::{
     Clock, ManualClock, PowerEvent, RoverCommandSink, RoverTransportError, SystemClock,
-    TransitionOutcome, CYCLE_CLIP_GUARD_SECS, DEFAULT_STOP_GRACE_DURATION, ORCHESTRA_STT_NODE_ID,
-    POWER_MODE_ACTIVE_JSON, POWER_MODE_LIGHT_JSON, POWER_MODE_PARAM_KEY, POWER_MODE_STANDBY_JSON,
-    ROVER_HEAVY_NODE_IDS,
+    TransitionOutcome, CYCLE_CLIP_GUARD_SECS, DEFAULT_STOP_GRACE_DURATION,
+    MAX_ROVER_CLOCK_FUTURE_SKEW_MS, ORCHESTRA_STT_NODE_ID, POWER_MODE_ACTIVE_JSON,
+    POWER_MODE_LIGHT_JSON, POWER_MODE_PARAM_KEY, POWER_MODE_STANDBY_JSON, ROVER_HEAVY_NODE_IDS,
 };
 
 #[cfg(test)]

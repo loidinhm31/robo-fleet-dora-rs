@@ -1026,7 +1026,7 @@ async fn w6_and_clock_skew_reconcile_and_cycle_id_cap() {
                 next_cycle_at_ms: Some(9_999_999_999_999),
                 active_cycle_id: None,
                 last_error: None,
-                updated_at_ms: 9_999_999_000_000,
+                updated_at_ms: 1_700_000_050_000 + 3_600_000,
             },
         })
         .await;

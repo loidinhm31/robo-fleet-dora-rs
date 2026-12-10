@@ -15,7 +15,7 @@
 ## Overview
 
 - **Priority**: P1 (Completes runnable `power_service` binary for both Orchestra and Rover roles)
-- **Status**: Pending
+- **Status**: Done (2026-12-10)
 - **Effort**: 6h (`power-service-zenoh-and-http`)
 - **Goal**: Wire the Zenoh `:7449` session (`power/{entity}/cmd` queryable + `power/{entity}/state` pub/sub + Orchestra heartbeat), loopback-only `axum` HTTP server (`127.0.0.1:3031` Orchestra health + internal `web_bridge` API/SSE; `127.0.0.1:3032` Rover health), Orchestra standby cycle timer (emitting SSE `CycleClip` only AFTER Rover accepts `StartCycleClip`), Orchestra startup `--env POWER_BOOT_MODE=standby` restore, inbound `RoverStateReported(Active)` partition reconciliation, Rover 30-min partition auto-wake, SIGTERM/SIGINT graceful shutdown, and end-to-end mock-`DoraCtl` integration tests.
 
@@ -158,7 +158,14 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:power-service-zenoh-and-http --> Implement power_service Zenoh :7449 link, loopback HTTP/SSE server, orchestra/rover runners, and integration tests
+- [x] <!-- evcrate-task:power-service-zenoh-and-http --> Implement power_service Zenoh :7449 link, loopback HTTP/SSE server, orchestra/rover runners, and integration tests
+
+## Completion Record (2026-12-10)
+
+- Approved 2026-12-10 (“Approve with noted issues”) after review cycle 3: 8.8/10, 0 critical, 2 warnings, 2 suggestions ([review](../reports/evc-code-reviewer-261210-1206-standby-phase02-03-cycle3.md)).
+- Reported checks: 268 passed, 0 failed, 3 ignored; formatting, clippy, and locked workspace check passed. Power-service retest also passed 30 unloaded and 30 loaded runs ([retest](../reports/evc-tester-261210-1201-standby-load-retest.md)).
+- No live Dora or hardware execution claimed. Release-mode compilation with zero warnings was not reported; Phase 06 runtime acceptance remains pending. Review warnings W1/W2 are tracked in Phase 06.
+
 
 ## Success Criteria
 

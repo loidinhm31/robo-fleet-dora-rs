@@ -18,14 +18,14 @@ use super::{
     DataflowEntry, DoraCtl, DoraCtlError,
 };
 
-pub(super) const DEFAULT_UP_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const DEFAULT_STOP_EXTRA_TIMEOUT: Duration = Duration::from_secs(25);
-pub(super) const DEFAULT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_PARAM_SET_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_CLEAN_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_PARAM_RETRY_BACKOFF: Duration = Duration::from_millis(250);
-pub(super) const DEFAULT_PARAM_RETRY_TOTAL: Duration = Duration::from_secs(5);
+pub const DEFAULT_UP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STOP_EXTRA_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DEFAULT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_PARAM_SET_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CLEAN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_PARAM_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+pub const DEFAULT_PARAM_RETRY_TOTAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommandSpec {
@@ -162,6 +162,34 @@ impl DoraCliCtl {
 
     pub fn coordinator_port(&self) -> Option<u16> {
         self.coordinator_port
+    }
+
+    pub fn up_timeout(&self) -> Duration {
+        self.up_timeout
+    }
+
+    pub fn start_timeout(&self) -> Duration {
+        self.start_timeout
+    }
+
+    pub fn stop_extra_timeout(&self) -> Duration {
+        self.stop_extra_timeout
+    }
+
+    pub fn list_timeout(&self) -> Duration {
+        self.list_timeout
+    }
+
+    pub fn param_set_timeout(&self) -> Duration {
+        self.param_set_timeout
+    }
+
+    pub fn clean_timeout(&self) -> Duration {
+        self.clean_timeout
+    }
+
+    pub fn param_retry_total(&self) -> Duration {
+        self.param_retry_total
     }
 
     fn base_env(&self) -> Vec<(String, String)> {

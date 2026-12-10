@@ -9,9 +9,7 @@ use super::helpers::{
     reject_outcome,
 };
 use super::rover::RoverPowerController;
-use super::types::{
-    TransitionOutcome, DEFAULT_STOP_GRACE_DURATION, POWER_MODE_PARAM_KEY, ROVER_HEAVY_NODE_IDS,
-};
+use super::types::{TransitionOutcome, DEFAULT_STOP_GRACE_DURATION};
 
 impl RoverPowerController {
     pub(super) async fn stop_clip_to_standby(
@@ -48,12 +46,12 @@ impl RoverPowerController {
     }
 
     pub(super) async fn set_heavy_nodes_power(&self, json_value: &str) -> eyre::Result<()> {
-        for node in ROVER_HEAVY_NODE_IDS {
-            self.dora
-                .param_set(&self.dataflow_name, node, POWER_MODE_PARAM_KEY, json_value)
-                .await?;
-        }
-        Ok(())
+        super::rover_wake_clip::set_heavy_nodes_power_with(
+            &*self.dora,
+            &self.dataflow_name,
+            json_value,
+        )
+        .await
     }
 
     pub(super) async fn start_with_boot_mode(&self, boot_mode: PowerBootMode) -> eyre::Result<()> {
@@ -66,12 +64,18 @@ impl RoverPowerController {
             .await
     }
 
+    fn next_timestamp_ms(&self) -> u64 {
+        self.clock
+            .now_ms()
+            .max(self.state.updated_at_ms.saturating_add(1))
+    }
+
     pub(super) fn publish_waking(&mut self, reason: PowerReason, tx: Option<&SnapshotPublisher>) {
         self.state.mode = PowerMode::Waking;
         self.state.reason = reason;
         self.state.next_cycle_at_ms = None;
         self.state.active_cycle_id = None;
-        self.state.updated_at_ms = self.clock.now_ms();
+        self.state.updated_at_ms = self.next_timestamp_ms();
         if let Some(tx) = tx {
             tx.publish(self.state.clone(), vec![self.state.clone()]);
         }
@@ -91,7 +95,7 @@ impl RoverPowerController {
         self.state.next_cycle_at_ms = next_cycle_at_ms;
         self.state.active_cycle_id = active_cycle_id;
         self.state.last_error = last_error;
-        self.state.updated_at_ms = self.clock.now_ms();
+        self.state.updated_at_ms = self.next_timestamp_ms();
         persist_snapshots_best_effort(&self.store, std::iter::once(self.state.clone())).await;
         if let Some(tx) = tx {
             tx.publish(self.state.clone(), vec![self.state.clone()]);

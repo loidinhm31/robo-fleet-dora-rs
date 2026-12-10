@@ -8,15 +8,24 @@ description = "Always-on power service: Standby/LightSleep/CycleClip FSM driving
 name = "power_service"
 path = "src/lib.rs"
 
+[[bin]]
+name = "power_service"
+path = "src/main.rs"
+
 [dependencies]
 robo_rover_lib = { path = "../../robo_rover_lib" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+zenoh = { workspace = true }
 tokio = { version = "1.24.2", features = ["full"] }
+futures-util = "0.3"
+axum = "0.7"
+uuid = { workspace = true }
 async-trait = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio = { version = "1.24.2", features = ["test-util"] }

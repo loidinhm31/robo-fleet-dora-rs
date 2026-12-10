@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use robo_rover_lib::types::{PowerBootMode, PowerMode, PowerRole, PowerStateSnapshot};
+use robo_rover_lib::types::{PowerBootMode, PowerMode, PowerReason, PowerRole, PowerStateSnapshot};
 
 use crate::config::PowerConfig;
 use crate::dora_ctl::DoraCtl;
@@ -13,7 +13,7 @@ use super::actor::{PowerFsm, SnapshotPublisher};
 use super::drain::{
     CycleDrainWaiter, NoopCycleDrainWaiter, NotifyCycleDrainWaiter, DEFAULT_CYCLE_DRAIN_TIMEOUT,
 };
-use super::helpers::{default_snapshot, restore_snapshot};
+use super::helpers::{default_snapshot, restore_snapshot, EntityUpdate};
 use super::types::{
     Clock, PowerEvent, RoverCommandSink, TransitionOutcome, POWER_MODE_STANDBY_JSON,
 };
@@ -23,6 +23,8 @@ pub struct OrchestraPowerCoordinator {
     pub(super) dataflow_name: String,
     pub(super) managed_rovers: Vec<String>,
     pub(super) rovers: BTreeMap<String, PowerStateSnapshot>,
+    /// Highest Rover-originated `updated_at_ms` already reflected in Orchestra state per rover.
+    pub(super) last_rover_snapshot_ms: BTreeMap<String, u64>,
     pub(super) dora: Arc<dyn DoraCtl>,
     pub(super) rover_sink: Arc<dyn RoverCommandSink>,
     pub(super) store: PowerStateStore,
@@ -52,6 +54,7 @@ impl OrchestraPowerCoordinator {
             dataflow_name: dataflow_name.into(),
             managed_rovers,
             rovers,
+            last_rover_snapshot_ms: BTreeMap::new(),
             dora,
             rover_sink,
             store,
@@ -132,6 +135,25 @@ impl OrchestraPowerCoordinator {
             self.set_stt_power_mode(POWER_MODE_STANDBY_JSON).await?;
         }
         Ok(())
+    }
+
+    /// Transition all managed rovers to [`PowerMode::Error`] after a non-fatal startup fault.
+    pub async fn mark_startup_error(&mut self, detail: String) {
+        let ids = self.managed_rovers.clone();
+        for entity_id in ids {
+            self.commit_entity(
+                &entity_id,
+                EntityUpdate {
+                    mode: PowerMode::Error,
+                    reason: PowerReason::StartupRestore,
+                    next_cycle_at_ms: None,
+                    active_cycle_id: None,
+                    last_error: Some(detail.clone()),
+                },
+                None,
+            )
+            .await;
+        }
     }
 
     pub fn snapshot(&self, entity_id: &str) -> Option<&PowerStateSnapshot> {

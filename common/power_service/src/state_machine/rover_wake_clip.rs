@@ -1,6 +1,7 @@
 use robo_rover_lib::types::{PowerBootMode, PowerMode, PowerReason, PowerReasonCode};
 use uuid::Uuid;
 
+use crate::dora_ctl::DoraCtl;
 use crate::pruner::prune_best_effort;
 
 use super::actor::SnapshotPublisher;
@@ -10,7 +11,20 @@ use super::helpers::{
 use super::rover::RoverPowerController;
 use super::types::{
     TransitionOutcome, CYCLE_CLIP_GUARD_SECS, DEFAULT_STOP_GRACE_DURATION, POWER_MODE_ACTIVE_JSON,
+    POWER_MODE_PARAM_KEY, ROVER_HEAVY_NODE_IDS,
 };
+
+pub(crate) async fn set_heavy_nodes_power_with(
+    dora: &dyn DoraCtl,
+    dataflow_name: &str,
+    json_value: &str,
+) -> eyre::Result<()> {
+    let calls = ROVER_HEAVY_NODE_IDS
+        .iter()
+        .map(|node| dora.param_set(dataflow_name, node, POWER_MODE_PARAM_KEY, json_value));
+    futures_util::future::try_join_all(calls).await?;
+    Ok(())
+}
 
 impl RoverPowerController {
     pub(super) async fn cmd_wake(
@@ -30,7 +44,13 @@ impl RoverPowerController {
             }
             PowerMode::LightSleep => {
                 let r = reason.unwrap_or(PowerReason::Manual);
-                if let Err(err) = self.set_heavy_nodes_power(POWER_MODE_ACTIVE_JSON).await {
+                if let Err(err) = set_heavy_nodes_power_with(
+                    &*self.dora,
+                    &self.dataflow_name,
+                    POWER_MODE_ACTIVE_JSON,
+                )
+                .await
+                {
                     return self.fail_to_error(req_id, r, err, tx).await;
                 }
                 self.commit(PowerMode::Active, r, None, None, None, tx)

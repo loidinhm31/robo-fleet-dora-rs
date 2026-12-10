@@ -151,6 +151,15 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 - All 4 documentation files are accurate, concise, and free of secrets.
 - Every runtime acceptance check (including F1, F3, F4, F5, F6, F8, OQ1, OQ2 proofs) passes with recorded observable evidence once user approves execution.
 
+## Open Follow-ups and Deferred Acceptance (2026-12-10)
+
+- **Review W1 — reconciliation race:** In `common/power_service/src/state_machine/orchestra_reconcile.rs`, a lost `SetStandby`/`SetLightSleep` reply followed by an already-queued equal-timestamp `Active` heartbeat can move Orchestra from `Unreachable` back to `Active`; later newer `Standby`/`LightSleep` reports are ignored from `Active`. Revisit reconciliation of strictly newer stopped-state snapshots or receipt-time ordering; see the [cycle-three review](../reports/evc-code-reviewer-261210-1206-standby-phase02-03-cycle3.md).
+- **Review W2 — future clock skew:** `MAX_ROVER_CLOCK_FUTURE_SKEW_MS` currently permits a 7-day future watermark; review recommends 24 hours until snapshot ordering is strengthened.
+- **Snapshot ordering:** Wall-clock rollback needs `boot_id` plus a monotonic state sequence in the snapshot protocol.
+- **Shared actor:** One hung Rover Wake can block other rovers because commands share an actor; review isolation/bounding before multi-rover operation.
+- **Zenoh security:** Zenoh transport has no authentication; assess the trust boundary before exposing it beyond the trusted network.
+- **Deferred runtime acceptance (not verified):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker, and ARM acceptance. Keep these acceptance checks open; no live/hardware result is claimed by the Phase 02/03 approval.
+
 ## Risk Assessment
 
 - **Workstation hardware contention during live tests**: Confirm `/dev/video0` and audio device availability before Light Sleep / Cycle Clip runs.

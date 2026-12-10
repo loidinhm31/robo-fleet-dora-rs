@@ -44,7 +44,7 @@
 1. Add `reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http1"] }` to `common/web_bridge/Cargo.toml`.
 2. Create `common/web_bridge/src/power_client.rs`:
    - `PowerClient` holding `reqwest::Client`, `base_url` (`POWER_SERVICE_URL`, default `http://127.0.0.1:3031`), `Arc<RwLock<HashMap<String, PowerStateSnapshot>>>` cache, and `Arc<RwLock<HashSet<String>>>` `pre_stopping_entities` gate (F3).
-   - `fetch_states()` (`GET /v1/power/state`, 5 s), `send_command()` (`POST /v1/power/cmd`, 50 s), `notify_cycle_done()` (`POST /v1/power/cycle-done`, 10 s), and `spawn_power_event_listener(...)` (SSE `GET /v1/power/events` with 1 s -> 10 s reconnect backoff, broadcasting `power_state` to authenticated Socket.IO clients and pushing transitions to an internal channel).
+   - `fetch_states()` (`GET /v1/power/state`, 5 s), `send_command()` (`POST /v1/power/cmd`, ≥180 s; open review follow-up, worst-case mid-cycle Wake ~168 s), `notify_cycle_done()` (`POST /v1/power/cycle-done`, 10 s), and `spawn_power_event_listener(...)` (SSE `GET /v1/power/events` with 1 s -> 10 s reconnect backoff, broadcasting `power_state` to authenticated Socket.IO clients and pushing transitions to an internal channel).
    - `set_pre_stopping(entity_id, active: bool)` / `is_pre_stopping(entity_id)`.
    - `is_rover_command_blocked(mode: PowerMode, pre_stopping: bool) -> Option<PowerReasonCode>`:
      - If `pre_stopping` -> `Some(PowerReasonCode::BusyTransition)` (or `RoverInStandby` so concurrent drive/tracking/arm commands are rejected immediately during the 600 ms settle!).

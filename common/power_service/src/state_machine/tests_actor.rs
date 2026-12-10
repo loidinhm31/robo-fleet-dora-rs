@@ -21,7 +21,7 @@ use super::drain::NotifyCycleDrainWaiter;
 use super::mock_sink::MockRoverCommandSink;
 use super::orchestra::OrchestraPowerCoordinator;
 use super::rover::RoverPowerController;
-use super::types::{ManualClock, RoverCommandSink, SystemClock};
+use super::types::{Clock, ManualClock, RoverCommandSink, SystemClock};
 
 fn req(action: PowerAction) -> PowerCommandRequest {
     PowerCommandRequest {
@@ -550,8 +550,9 @@ async fn c1_mid_cycle_wake_via_actor_cycle_done_and_drain_timeout_fallback() {
             .await
             .unwrap()
     });
-    let (wake_reply, _done_outcome) = tokio::join!(wake_task, done_task);
+    let (wake_reply, done_outcome) = tokio::join!(wake_task, done_task);
     assert!(wake_reply.unwrap().accepted);
+    assert!(done_outcome.unwrap().reply.accepted);
     assert_eq!(sink.calls().len(), 1);
     assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Active);
 
@@ -613,4 +614,638 @@ async fn c1_mid_cycle_wake_via_actor_cycle_done_and_drain_timeout_fallback() {
     assert_eq!(sink.calls().len(), 1);
     assert!(matches!(sink.calls()[0].action, PowerAction::StopToStandby));
     assert_eq!(actor.latest_snapshot().mode, PowerMode::Standby);
+}
+
+#[tokio::test]
+async fn stale_rover_state_snapshots_are_ignored_without_blocking_f5_reconciliation() {
+    let r_dir = TempDir::new().unwrap();
+    let o_dir = TempDir::new().unwrap();
+    let rover_ctl = Arc::new(MockDoraCtl::new());
+    let orch_ctl = Arc::new(MockDoraCtl::new());
+    // Frozen ManualClock proves same-millisecond Rover transitions remain strictly ordered.
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let rover = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        rover_ctl.clone(),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(r_dir.path().join("rover-state.json")),
+        clock.clone(),
+    );
+    let rover_actor = PowerActor::spawn(rover);
+
+    let orch = OrchestraPowerCoordinator::new(
+        "orchestra",
+        vec!["rover-kiwi".into()],
+        orch_ctl.clone(),
+        Arc::new(RoverActorSink(rover_actor.clone())),
+        PowerStateStore::new(o_dir.path().join("orch-state.json")),
+        clock.clone(),
+    );
+    let orch_actor = PowerActor::spawn(orch);
+
+    // 1. Capture pre-Standby Active snapshots (initial + SetCycleInterval, matching wait_zenoh_ready).
+    let stale_initial_active = rover_actor.latest_snapshot();
+    assert!(
+        orch_actor
+            .command(req(PowerAction::SetCycleInterval {
+                cycle_interval_s: 900,
+            }))
+            .await
+            .unwrap()
+            .accepted
+    );
+    let stale_interval_active = rover_actor.latest_snapshot();
+
+    // Transition to Standby, then deliver both stale Active snapshots -> must be ignored.
+    assert!(
+        orch_actor
+            .command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(300),
+            }))
+            .await
+            .unwrap()
+            .accepted
+    );
+    let r_stale_1 = orch_actor
+        .report_rover_state(stale_initial_active)
+        .await
+        .unwrap();
+    assert!(!r_stale_1.state_changed);
+    let r_stale_2 = orch_actor
+        .report_rover_state(stale_interval_active)
+        .await
+        .unwrap();
+    assert!(!r_stale_2.state_changed);
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Standby);
+
+    // Immediate StartCycleClip after SetStandby must succeed, not fail with "cycle clip requires standby".
+    let clip_reply = orch_actor
+        .command(req(PowerAction::StartCycleClip {
+            cycle_id: "cyc-no-stale-flip".into(),
+            clip_seconds: 10,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        clip_reply.accepted,
+        "StartCycleClip rejected: {clip_reply:?}"
+    );
+    assert!(
+        orch_actor
+            .cycle_done("rover-kiwi", "cyc-no-stale-flip", true, None)
+            .await
+            .unwrap()
+            .reply
+            .accepted
+    );
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Standby);
+
+    // 2. PartitionAutoWake followed by a rejected StartCycleClip must STILL reconcile via F5.
+    let wake_snap = rover_actor
+        .partition_auto_wake("rover-kiwi")
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(wake_snap.mode, PowerMode::Active);
+    assert_eq!(wake_snap.reason, PowerReason::PartitionAutoWake);
+
+    let rejected_clip = orch_actor
+        .command(req(PowerAction::StartCycleClip {
+            cycle_id: "cyc-after-autowake".into(),
+            clip_seconds: 10,
+        }))
+        .await
+        .unwrap();
+    assert!(!rejected_clip.accepted);
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Standby);
+
+    let reconciled = orch_actor.report_rover_state(wake_snap).await.unwrap();
+    assert!(reconciled.state_changed);
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Active);
+    assert_eq!(
+        orch_actor.latest_snapshot().reason,
+        PowerReason::PartitionAutoWake
+    );
+
+    // 3. Stale Active snapshot delivered after SetLightSleep must NOT flip Orchestra back to Active.
+    let stale_before_light = rover_actor.latest_snapshot();
+    assert!(
+        orch_actor
+            .command(req(PowerAction::SetLightSleep))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert!(
+        !orch_actor
+            .report_rover_state(stale_before_light)
+            .await
+            .unwrap()
+            .state_changed
+    );
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::LightSleep);
+
+    // 4. Stale Error snapshot delivered after Wake error recovery must NOT flip Orchestra back to Error.
+    rover_ctl.fail_next(MockOp::ParamSet, MockFailureKind::Cli("boom".into()));
+    assert!(
+        !orch_actor
+            .command(req(PowerAction::Wake))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Error);
+    let stale_error = rover_actor.latest_snapshot();
+    assert_eq!(stale_error.mode, PowerMode::Error);
+
+    assert!(
+        orch_actor
+            .command(req(PowerAction::Wake))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Active);
+    assert!(
+        !orch_actor
+            .report_rover_state(stale_error)
+            .await
+            .unwrap()
+            .state_changed
+    );
+    assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Active);
+}
+
+#[tokio::test]
+async fn c1_equal_watermark_heartbeat_recovers_unreachable_and_local_error_and_newer_snapshots_pass(
+) {
+    struct FlakyTransportSink {
+        inner: RoverActorSink,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RoverCommandSink for FlakyTransportSink {
+        async fn send_command(&self, req: &PowerCommandRequest) -> eyre::Result<PowerCommandReply> {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(eyre::Report::new(
+                    super::types::RoverTransportError::Unreachable("transient blip".into()),
+                ));
+            }
+            self.inner.send_command(req).await
+        }
+    }
+
+    // Part 1: command(T1) -> transport failure -> heartbeat(T1) recovers for Standby, LightSleep, Active;
+    // strictly older (< T1) stays rejected.
+    for target_mode in [PowerMode::Standby, PowerMode::LightSleep, PowerMode::Active] {
+        let r_dir = TempDir::new().unwrap();
+        let o_dir = TempDir::new().unwrap();
+        let rover_ctl = Arc::new(MockDoraCtl::new());
+        let orch_ctl = Arc::new(MockDoraCtl::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+        let rover = RoverPowerController::new(
+            "rover-kiwi",
+            "rover-kiwi",
+            "rover-kiwi/rover-kiwi-dataflow.yml",
+            rover_ctl,
+            Arc::new(RecordingOutPruner::new()),
+            PowerStateStore::new(r_dir.path().join("rover-state.json")),
+            clock.clone(),
+        );
+        let rover_actor = PowerActor::spawn(rover);
+        let sink = Arc::new(FlakyTransportSink {
+            inner: RoverActorSink(rover_actor.clone()),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let orch = OrchestraPowerCoordinator::new(
+            "orchestra",
+            vec!["rover-kiwi".into()],
+            orch_ctl,
+            sink.clone(),
+            PowerStateStore::new(o_dir.path().join("orch-state.json")),
+            clock.clone(),
+        );
+        let orch_actor = PowerActor::spawn(orch);
+
+        // Capture a strictly older snapshot (< T1) from Rover before transitioning to target_mode @ T1.
+        let older_snap = rover_actor.latest_snapshot();
+        match target_mode {
+            PowerMode::Standby => {
+                assert!(
+                    orch_actor
+                        .command(req(PowerAction::SetStandby {
+                            cycle_interval_s: Some(300),
+                        }))
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+            PowerMode::LightSleep => {
+                assert!(
+                    orch_actor
+                        .command(req(PowerAction::SetLightSleep))
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+            PowerMode::Active => {
+                // Transition Standby -> Wake so last_rover_snapshot_ms = T1 is recorded on Active.
+                assert!(
+                    orch_actor
+                        .command(req(PowerAction::SetStandby {
+                            cycle_interval_s: Some(300),
+                        }))
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+                assert!(
+                    orch_actor
+                        .command(req(PowerAction::Wake))
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+            _ => unreachable!(),
+        }
+        let hb_t1 = rover_actor.latest_snapshot();
+        assert_eq!(hb_t1.mode, target_mode);
+        assert!(older_snap.updated_at_ms < hb_t1.updated_at_ms);
+
+        // Next command fails transport -> Orchestra enters Unreachable while Rover remains at T1.
+        sink.fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let next_cmd = match target_mode {
+            PowerMode::Standby => PowerAction::Wake,
+            PowerMode::LightSleep | PowerMode::Active => PowerAction::SetStandby {
+                cycle_interval_s: None,
+            },
+            _ => unreachable!(),
+        };
+        let failed = orch_actor.command(req(next_cmd)).await.unwrap();
+        assert!(!failed.accepted);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
+
+        // Strictly older snapshot (< T1) must stay rejected even while Unreachable.
+        let old_outcome = orch_actor.report_rover_state(older_snap).await.unwrap();
+        assert!(!old_outcome.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
+
+        // Equal-timestamp heartbeat (T1 == watermark) must recover Orchestra to target_mode.
+        let recovered = orch_actor.report_rover_state(hb_t1).await.unwrap();
+        assert!(
+            recovered.state_changed,
+            "heartbeat(T1) failed to recover Unreachable -> {target_mode:?}"
+        );
+        assert_eq!(orch_actor.latest_snapshot().mode, target_mode);
+    }
+
+    // Part 2: Orchestra local Error (STT param_set fails after Wake succeeded on Rover @ T1)
+    // retries reconciliation on the next Rover Active @ T1 heartbeat.
+    {
+        let r_dir = TempDir::new().unwrap();
+        let o_dir = TempDir::new().unwrap();
+        let rover_ctl = Arc::new(MockDoraCtl::new());
+        let orch_ctl = Arc::new(MockDoraCtl::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let rover = RoverPowerController::new(
+            "rover-kiwi",
+            "rover-kiwi",
+            "rover-kiwi/rover-kiwi-dataflow.yml",
+            rover_ctl,
+            Arc::new(RecordingOutPruner::new()),
+            PowerStateStore::new(r_dir.path().join("rover-state.json")),
+            clock.clone(),
+        );
+        let rover_actor = PowerActor::spawn(rover);
+        let orch = OrchestraPowerCoordinator::new(
+            "orchestra",
+            vec!["rover-kiwi".into()],
+            orch_ctl.clone(),
+            Arc::new(RoverActorSink(rover_actor.clone())),
+            PowerStateStore::new(o_dir.path().join("orch-state.json")),
+            clock,
+        );
+        let orch_actor = PowerActor::spawn(orch);
+
+        assert!(
+            orch_actor
+                .command(req(PowerAction::SetStandby {
+                    cycle_interval_s: Some(300),
+                }))
+                .await
+                .unwrap()
+                .accepted
+        );
+        // Fail STT param_set locally on Orchestra after Rover Wake succeeds at T1.
+        orch_ctl.fail_next(
+            MockOp::ParamSet,
+            MockFailureKind::Cli("stt transient".into()),
+        );
+        let wake_fail = orch_actor.command(req(PowerAction::Wake)).await.unwrap();
+        assert!(!wake_fail.accepted);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Error);
+        let rover_active_t1 = rover_actor.latest_snapshot();
+        assert_eq!(rover_active_t1.mode, PowerMode::Active);
+
+        // Next unchanged Active @ T1 heartbeat retries STT param_set and recovers Orchestra.
+        let recovered = orch_actor
+            .report_rover_state(rover_active_t1)
+            .await
+            .unwrap();
+        assert!(recovered.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Active);
+    }
+
+    // Part 3: Newer (> T1) Rover Error, Standby, and LightSleep snapshots pass the watermark.
+    {
+        let o_dir = TempDir::new().unwrap();
+        let orch_ctl = Arc::new(MockDoraCtl::new());
+        let sink = Arc::new(MockRoverCommandSink::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let orch = OrchestraPowerCoordinator::new(
+            "orchestra",
+            vec!["rover-kiwi".into()],
+            orch_ctl,
+            sink.clone(),
+            PowerStateStore::new(o_dir.path().join("orch-state.json")),
+            clock.clone(),
+        );
+        let orch_actor = PowerActor::spawn(orch);
+
+        // Seed watermark via an Error snapshot at T1.
+        let mut t = clock.now_ms();
+        let mk_snap = |mode: PowerMode, ts: u64, err: Option<&str>| {
+            robo_rover_lib::types::PowerStateSnapshot {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                role: robo_rover_lib::types::PowerRole::Rover,
+                mode,
+                reason: PowerReason::Manual,
+                cycle_interval_s: 300,
+                next_cycle_at_ms: None,
+                active_cycle_id: None,
+                last_error: err.map(str::to_string),
+                updated_at_ms: ts,
+            }
+        };
+
+        t += 100;
+        let err_out = orch_actor
+            .report_rover_state(mk_snap(PowerMode::Error, t, Some("rover boom")))
+            .await
+            .unwrap();
+        assert!(err_out.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Error);
+
+        // Unreachable -> newer Standby (> T) passes watermark and recovers.
+        assert!(
+            orch_actor
+                .command(req(PowerAction::Wake))
+                .await
+                .unwrap()
+                .accepted
+        );
+        sink.fail_next(super::types::RoverTransportError::Unreachable(
+            "blip".into(),
+        ));
+        assert!(
+            !orch_actor
+                .command(req(PowerAction::SetLightSleep))
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
+
+        t += 100;
+        let standby_out = orch_actor
+            .report_rover_state(mk_snap(PowerMode::Standby, t, None))
+            .await
+            .unwrap();
+        assert!(standby_out.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Standby);
+
+        // Unreachable -> newer LightSleep (> T) passes watermark and recovers.
+        sink.fail_next(super::types::RoverTransportError::Unreachable(
+            "blip".into(),
+        ));
+        assert!(
+            !orch_actor
+                .command(req(PowerAction::Wake))
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
+
+        t += 100;
+        let light_out = orch_actor
+            .report_rover_state(mk_snap(PowerMode::LightSleep, t, None))
+            .await
+            .unwrap();
+        assert!(light_out.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::LightSleep);
+    }
+
+    // Part 4: CycleClip crash-restore advances Rover timestamp (> T2) so Orchestra in Unreachable
+    // reconciles to Standby even under a frozen clock.
+    {
+        let r_dir = TempDir::new().unwrap();
+        let o_dir = TempDir::new().unwrap();
+        let rover_state_path = r_dir.path().join("rover-state.json");
+        let rover_ctl = Arc::new(MockDoraCtl::new());
+        let orch_ctl = Arc::new(MockDoraCtl::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+        let rover = RoverPowerController::new(
+            "rover-kiwi",
+            "rover-kiwi",
+            "rover-kiwi/rover-kiwi-dataflow.yml",
+            rover_ctl.clone(),
+            Arc::new(RecordingOutPruner::new()),
+            PowerStateStore::new(&rover_state_path),
+            clock.clone(),
+        );
+        let rover_actor = PowerActor::spawn(rover);
+        let sink = Arc::new(FlakyTransportSink {
+            inner: RoverActorSink(rover_actor.clone()),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let orch = OrchestraPowerCoordinator::new(
+            "orchestra",
+            vec!["rover-kiwi".into()],
+            orch_ctl,
+            sink.clone(),
+            PowerStateStore::new(o_dir.path().join("orch-state.json")),
+            clock.clone(),
+        );
+        let orch_actor = PowerActor::spawn(orch);
+
+        assert!(
+            orch_actor
+                .command(req(PowerAction::SetStandby {
+                    cycle_interval_s: Some(300),
+                }))
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            orch_actor
+                .cycle_tick("rover-kiwi", "cyc-crash", 10)
+                .await
+                .unwrap()
+                .reply
+                .accepted
+        );
+        // Transport fails on StopToStandby -> Orchestra becomes Unreachable while Rover persisted CycleClip @ T2.
+        sink.fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !orch_actor
+                .command(req(PowerAction::StopToStandby))
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Unreachable);
+
+        // Rover reboots under frozen clock; restore_snapshot rewrites CycleClip -> Standby with T3 > T2.
+        let restarted_rover = RoverPowerController::new(
+            "rover-kiwi",
+            "rover-kiwi",
+            "rover-kiwi/rover-kiwi-dataflow.yml",
+            rover_ctl,
+            Arc::new(RecordingOutPruner::new()),
+            PowerStateStore::new(&rover_state_path),
+            clock,
+        );
+        let restored_snap = restarted_rover.snapshot().clone();
+        assert_eq!(restored_snap.mode, PowerMode::Standby);
+        let recovered = orch_actor.report_rover_state(restored_snap).await.unwrap();
+        assert!(recovered.state_changed);
+        assert_eq!(orch_actor.latest_snapshot().mode, PowerMode::Standby);
+    }
+}
+
+#[tokio::test]
+async fn w1_far_future_timestamps_neither_change_state_nor_latch_watermark() {
+    struct FutureReplySink {
+        reply_ts_ms: u64,
+    }
+
+    #[async_trait]
+    impl RoverCommandSink for FutureReplySink {
+        async fn send_command(&self, req: &PowerCommandRequest) -> eyre::Result<PowerCommandReply> {
+            Ok(PowerCommandReply {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: req.request_id.clone(),
+                accepted: true,
+                reason_code: None,
+                detail: None,
+                snapshot: Some(robo_rover_lib::types::PowerStateSnapshot {
+                    protocol_version: POWER_PROTOCOL_VERSION,
+                    entity_id: req.entity_id.clone(),
+                    role: robo_rover_lib::types::PowerRole::Rover,
+                    mode: PowerMode::Standby,
+                    reason: PowerReason::Manual,
+                    cycle_interval_s: 300,
+                    next_cycle_at_ms: None,
+                    active_cycle_id: None,
+                    last_error: None,
+                    updated_at_ms: self.reply_ts_ms,
+                }),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let far_future_ts = clock.now_ms() + super::types::MAX_ROVER_CLOCK_FUTURE_SKEW_MS + 1;
+    let orch = OrchestraPowerCoordinator::new(
+        "orchestra",
+        vec!["rover-kiwi".into()],
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(FutureReplySink {
+            reply_ts_ms: far_future_ts,
+        }),
+        PowerStateStore::new(dir.path().join("orch-state.json")),
+        clock.clone(),
+    );
+    let actor = PowerActor::spawn(orch);
+
+    // 1. Command reply with far-future updated_at_ms succeeds, but must NOT latch watermark.
+    assert!(
+        actor
+            .command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(300),
+            }))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(actor.latest_snapshot().mode, PowerMode::Standby);
+
+    let mk_snap = |mode: PowerMode, ts: u64| robo_rover_lib::types::PowerStateSnapshot {
+        protocol_version: POWER_PROTOCOL_VERSION,
+        entity_id: "rover-kiwi".into(),
+        role: robo_rover_lib::types::PowerRole::Rover,
+        mode,
+        reason: PowerReason::PartitionAutoWake,
+        cycle_interval_s: 300,
+        next_cycle_at_ms: None,
+        active_cycle_id: None,
+        last_error: None,
+        updated_at_ms: ts,
+    };
+
+    // 2. Pubsub snapshots beyond MAX_ROVER_CLOCK_FUTURE_SKEW_MS (including u64::MAX) must NOT change
+    // state or latch watermark.
+    for bogus_ts in [far_future_ts, u64::MAX] {
+        let out = actor
+            .report_rover_state(mk_snap(PowerMode::Active, bogus_ts))
+            .await
+            .unwrap();
+        assert!(!out.state_changed);
+        assert_eq!(actor.latest_snapshot().mode, PowerMode::Standby);
+    }
+
+    // 3. Normal PartitionAutoWake at now + 1 still reconciles (proving watermark was not latched).
+    let valid_out = actor
+        .report_rover_state(mk_snap(PowerMode::Active, clock.now_ms() + 1))
+        .await
+        .unwrap();
+    assert!(valid_out.state_changed);
+    assert_eq!(actor.latest_snapshot().mode, PowerMode::Active);
+
+    // 4. Legitimate clock skew up to MAX_ROVER_CLOCK_FUTURE_SKEW_MS is accepted.
+    assert!(
+        actor
+            .command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(300),
+            }))
+            .await
+            .unwrap()
+            .accepted
+    );
+    let max_skew_ts = clock.now_ms() + super::types::MAX_ROVER_CLOCK_FUTURE_SKEW_MS;
+    let skew_out = actor
+        .report_rover_state(mk_snap(PowerMode::Active, max_skew_ts))
+        .await
+        .unwrap();
+    assert!(skew_out.state_changed);
+    assert_eq!(actor.latest_snapshot().mode, PowerMode::Active);
 }

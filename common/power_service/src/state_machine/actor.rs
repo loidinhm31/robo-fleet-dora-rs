@@ -3,12 +3,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::eyre;
 use robo_rover_lib::types::{
-    PowerCommandReply, PowerCommandRequest, PowerRole, PowerStateSnapshot,
+    PowerCommandReply, PowerCommandRequest, PowerMode, PowerRole, PowerStateSnapshot,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use super::drain::NotifyCycleDrainWaiter;
+use super::helpers::unchanged_ok_outcome;
 use super::types::{PowerEvent, TransitionOutcome};
 
 /// Default bounded mailbox capacity for [`PowerActor`].
@@ -109,7 +111,18 @@ impl PowerActorHandle {
         .await
     }
 
+    fn waking_snapshot(&self, entity_id: &str) -> Option<PowerStateSnapshot> {
+        self.all_rx
+            .borrow()
+            .iter()
+            .find(|s| s.entity_id == entity_id && s.mode == PowerMode::Waking)
+            .cloned()
+    }
+
     /// Signal cycle drain out-of-band and enqueue [`PowerEvent::CycleDone`].
+    ///
+    /// When `entity_id` is currently in [`PowerMode::Waking`], returns immediately with
+    /// `accepted: true` after waking any active drain waiter instead of queueing behind `Wake`.
     pub async fn cycle_done(
         &self,
         entity_id: impl Into<String>,
@@ -119,7 +132,17 @@ impl PowerActorHandle {
     ) -> eyre::Result<TransitionOutcome> {
         let entity_id = entity_id.into();
         let cycle_id = cycle_id.into();
+        // Snapshot Waking BEFORE notify_cycle_done so a fast Wake finishing on another worker
+        // thread cannot race ahead to Active before we inspect all_rx.
+        let waking_before = (!self.tx.is_closed())
+            .then(|| self.waking_snapshot(&entity_id))
+            .flatten();
         self.drain_handle.notify_cycle_done(&entity_id, &cycle_id);
+        if !self.tx.is_closed() {
+            if let Some(snap) = waking_before.or_else(|| self.waking_snapshot(&entity_id)) {
+                return Ok(unchanged_ok_outcome(Uuid::new_v4().to_string(), None, snap));
+            }
+        }
         self.send(PowerEvent::CycleDone {
             entity_id,
             cycle_id,

@@ -29,7 +29,7 @@ impl OrchestraPowerCoordinator {
             ),
             PowerMode::LightSleep => {
                 let reason = req.reason.unwrap_or(PowerReason::Manual);
-                match self.rover_sink.send_command(&req).await {
+                match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
                         let snap = self
                             .commit_entity(
@@ -84,7 +84,7 @@ impl OrchestraPowerCoordinator {
                         );
                     }
                 }
-                match self.rover_sink.send_command(&req).await {
+                match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
                         if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
                             return self

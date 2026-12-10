@@ -17,7 +17,7 @@ impl OrchestraPowerCoordinator {
         match current.mode {
             PowerMode::Active => {
                 let reason = req.reason.unwrap_or(PowerReason::Manual);
-                match self.rover_sink.send_command(&req).await {
+                match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
                         let snap = self
                             .commit_entity(
@@ -98,7 +98,7 @@ impl OrchestraPowerCoordinator {
                     PowerReason::Manual
                 };
                 let reason = req.reason.unwrap_or(default_r);
-                match self.rover_sink.send_command(&req).await {
+                match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
                         let secs = interval.unwrap_or(current.cycle_interval_s);
                         self.rovers
@@ -149,7 +149,7 @@ impl OrchestraPowerCoordinator {
                 if let Some(secs) = interval {
                     let prev_reason = current.reason;
                     let prev_error = current.last_error.clone();
-                    return match self.rover_sink.send_command(&req).await {
+                    return match self.send_rover_command(&req).await {
                         Ok(reply) if reply.accepted => {
                             self.rovers
                                 .get_mut(&req.entity_id)

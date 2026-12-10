@@ -18,7 +18,7 @@ impl OrchestraPowerCoordinator {
         };
         match current.mode {
             PowerMode::Active | PowerMode::LightSleep | PowerMode::Standby => {
-                match self.rover_sink.send_command(&req).await {
+                match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
                         self.rovers
                             .get_mut(&req.entity_id)

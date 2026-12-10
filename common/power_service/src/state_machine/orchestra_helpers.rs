@@ -1,4 +1,8 @@
-use robo_rover_lib::types::{PowerMode, PowerReason, PowerReasonCode, PowerStateSnapshot};
+use robo_rover_lib::types::{
+    PowerCommandReply, PowerCommandRequest, PowerMode, PowerReason, PowerReasonCode, PowerRole,
+    PowerStateSnapshot,
+};
+use tracing::warn;
 
 use super::actor::SnapshotPublisher;
 use super::helpers::{
@@ -6,9 +10,55 @@ use super::helpers::{
     reason_code_from_transport_err, reject_outcome, EntityUpdate,
 };
 use super::orchestra::OrchestraPowerCoordinator;
-use super::types::{TransitionOutcome, ORCHESTRA_STT_NODE_ID, POWER_MODE_PARAM_KEY};
+use super::types::{
+    TransitionOutcome, MAX_ROVER_CLOCK_FUTURE_SKEW_MS, ORCHESTRA_STT_NODE_ID, POWER_MODE_PARAM_KEY,
+};
 
 impl OrchestraPowerCoordinator {
+    pub(super) async fn send_rover_command(
+        &mut self,
+        req: &PowerCommandRequest,
+    ) -> eyre::Result<PowerCommandReply> {
+        let reply = self.rover_sink.send_command(req).await?;
+        if let Some(snap) = reply.snapshot.as_ref() {
+            if snap.role == PowerRole::Rover
+                && snap.entity_id == req.entity_id
+                && (reply.accepted || snap.mode == PowerMode::Error)
+            {
+                self.record_rover_watermark(&req.entity_id, snap.updated_at_ms);
+            }
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn is_implausible_future_timestamp(&self, rover_updated_at_ms: u64) -> bool {
+        rover_updated_at_ms
+            > self
+                .clock
+                .now_ms()
+                .saturating_add(MAX_ROVER_CLOCK_FUTURE_SKEW_MS)
+    }
+
+    pub(super) fn record_rover_watermark(&mut self, entity_id: &str, rover_updated_at_ms: u64) {
+        if rover_updated_at_ms == 0 {
+            return;
+        }
+        if self.is_implausible_future_timestamp(rover_updated_at_ms) {
+            warn!(
+                entity_id = %entity_id,
+                rover_updated_at_ms,
+                orchestra_now_ms = self.clock.now_ms(),
+                max_future_skew_ms = MAX_ROVER_CLOCK_FUTURE_SKEW_MS,
+                "ignoring implausibly far-future rover timestamp for watermark"
+            );
+            return;
+        }
+        self.last_rover_snapshot_ms
+            .entry(entity_id.to_string())
+            .and_modify(|ts| *ts = (*ts).max(rover_updated_at_ms))
+            .or_insert(rover_updated_at_ms);
+    }
+
     pub(super) async fn set_stt_power_mode(&self, json_value: &str) -> eyre::Result<()> {
         self.dora
             .param_set(

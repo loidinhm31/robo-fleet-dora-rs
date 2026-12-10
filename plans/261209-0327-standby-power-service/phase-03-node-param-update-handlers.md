@@ -22,7 +22,7 @@
 ## Overview
 
 - **Priority**: P1 (Enables Light Sleep hardware/model release on Rover, STT RAM unload/standby boot on Orchestra, and fast `POWER_BOOT_MODE=cycle_clip` startup)
-- **Status**: Pending
+- **Status**: Done (2026-12-10)
 - **Effort**: 7.5h (5 parallelizable disjoint tasks: `param-update-gst-camera`: 1.5h, `param-update-audio-capture`: 1.5h, `param-update-audio-playback`: 1.5h, `param-update-edge-voice`: 1.5h, `param-update-central-stt`: 1.5h)
 - **Goal**: Add `Event::ParamUpdate { key: "power_mode", value }` handlers to the 4 heavy Rover nodes (`gst-camera`, `audio-capture`, `audio-playback`, `edge-voice`) and Orchestra's `central-speech-recognizer`, plus `--env POWER_BOOT_MODE=cycle_clip` lazy startup in `audio-playback`/`edge-voice` and `--env POWER_BOOT_MODE=standby` lazy startup + single-loader guard in `central-speech-recognizer`, with pure unit tests per crate.
 
@@ -272,16 +272,22 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:param-update-gst-camera --> Handle power_mode ParamUpdate in kornia_capture to close camera and unload YOLO/ReID in Light Sleep
-- [ ] <!-- evcrate-task:param-update-audio-capture --> Handle power_mode ParamUpdate in audio_capture using Step 0 F2 stream_wanted and rebuild_backoff
-- [ ] <!-- evcrate-task:param-update-audio-playback --> Handle power_mode ParamUpdate and --env POWER_BOOT_MODE=cycle_clip in audio_playback
-- [ ] <!-- evcrate-task:param-update-edge-voice --> Handle power_mode ParamUpdate and --env POWER_BOOT_MODE=cycle_clip in edge_voice to unload/reload TTS
-- [ ] <!-- evcrate-task:param-update-central-stt --> Handle power_mode ParamUpdate, POWER_BOOT_MODE=standby, and single-loader guard in central_speech_recognizer
+- [x] <!-- evcrate-task:param-update-gst-camera --> Handle power_mode ParamUpdate in kornia_capture to close camera and unload YOLO/ReID in Light Sleep
+- [x] <!-- evcrate-task:param-update-audio-capture --> Handle power_mode ParamUpdate in audio_capture using Step 0 F2 stream_wanted and rebuild_backoff
+- [x] <!-- evcrate-task:param-update-audio-playback --> Handle power_mode ParamUpdate and --env POWER_BOOT_MODE=cycle_clip in audio_playback
+- [x] <!-- evcrate-task:param-update-edge-voice --> Handle power_mode ParamUpdate and --env POWER_BOOT_MODE=cycle_clip in edge_voice to unload/reload TTS
+- [x] <!-- evcrate-task:param-update-central-stt --> Handle power_mode ParamUpdate, POWER_BOOT_MODE=standby, and single-loader guard in central_speech_recognizer
+
+## Completion Record (2026-12-10)
+
+- Approved 2026-12-10 (“Approve with noted issues”) after review cycle 3; verification records 268 passed, 0 failed, 3 ignored, with formatting, clippy, and locked workspace check passed ([review](../reports/evc-code-reviewer-261210-1206-standby-phase02-03-cycle3.md)).
+- **Deferred to Phase 06; not verified:** live Dora `ParamUpdate`, real camera/ALSA lifecycle, model-memory release, wake latency, OS signal handling, and Docker/ARM acceptance. No hardware acceptance criterion is marked complete.
+
 
 ## Success Criteria
 
 - All 5 crates pass unit tests, clippy (`-D warnings`), and `cargo fmt --check` once approved.
-- Live runtime verification in Phase 06 proves device release (`fuser` / ALSA / RSS drop) in Light Sleep, ~200 MiB STT unload & standby boot in Standby, and model-free `cycle_clip` boot.
+- **Deferred to Phase 06 (not verified):** Live runtime verification of device release (`fuser` / ALSA / RSS drop) in Light Sleep, ~200 MiB STT unload and Standby boot, and model-free `cycle_clip` boot.
 
 ## Risk Assessment
 

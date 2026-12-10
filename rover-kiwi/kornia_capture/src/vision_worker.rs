@@ -183,6 +183,8 @@ fn run_worker(
         }
     }
 
+    drop(pipeline);
+
     tracing::info!(
         metric = "video_pipeline",
         stage = "vision_worker_shutdown",
@@ -370,6 +372,23 @@ mod tests {
     fn worker_shutdown_closes_waiting_thread() {
         let worker = VisionWorker::start(test_config());
         worker.shutdown();
+    }
+
+    #[test]
+    fn worker_respawn_after_shutdown_accepts_commands() {
+        let first = VisionWorker::start(test_config());
+        assert_eq!(
+            first.submit_command(TrackingCommand::EnableDetection { timestamp: 1 }),
+            CommandSubmitStatus::Accepted
+        );
+        first.shutdown();
+
+        let respawned = VisionWorker::start(test_config());
+        assert_eq!(
+            respawned.submit_command(TrackingCommand::Enable { timestamp: 2 }),
+            CommandSubmitStatus::Accepted
+        );
+        respawned.shutdown();
     }
 
     #[test]

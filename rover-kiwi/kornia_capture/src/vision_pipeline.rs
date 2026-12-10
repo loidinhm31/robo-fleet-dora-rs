@@ -82,6 +82,11 @@ impl VisionPipeline {
         Self::new(config.detector, config.reid, config.tracker)
     }
 
+    #[cfg(test)]
+    pub fn has_loaded_runtime(&self) -> bool {
+        self.ort_env.is_some() || self.detector.is_some() || self.reid.is_some()
+    }
+
     /// Process one camera frame. State machine:
     /// - !detection && !tracking → CameraOnly
     /// - detection && !tracking  → YOLO only → DetectionOnly
@@ -275,6 +280,56 @@ impl VisionPipeline {
                 self.ort_env = Some(env.clone());
                 Ok(env)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PipelineOutput, VisionPipeline, VisionPipelineConfig};
+    use object_detector::DetectorConfig;
+    use object_tracker::TrackerConfig;
+    use reid_extractor::ReIdConfig;
+    use robo_rover_lib::types::TrackingState;
+
+    fn test_config() -> VisionPipelineConfig {
+        VisionPipelineConfig {
+            detector: DetectorConfig {
+                model_path: "unused-yolo.onnx".into(),
+                confidence_threshold: 0.5,
+                nms_threshold: 0.4,
+                target_classes: Vec::new(),
+                intra_threads: 1,
+            },
+            reid: ReIdConfig {
+                model_path: "unused-reid.onnx".into(),
+                min_bbox_size: 32,
+                intra_threads: 1,
+            },
+            tracker: TrackerConfig {
+                max_age: 50,
+                min_hits: 3,
+                iou_threshold: 0.3,
+                reid_weight: 0.8,
+                reid_threshold: 0.5,
+                enable_cmc: false,
+            },
+        }
+    }
+
+    #[test]
+    fn pipeline_from_config_is_lazy_until_detection_enabled() {
+        let mut pipeline = VisionPipeline::from_config(test_config());
+        assert!(!pipeline.has_loaded_runtime());
+
+        let rgb = [0u8; 4 * 4 * 3];
+        let processed = pipeline.process_frame(1, &rgb, 4, 4).unwrap();
+        assert!(!pipeline.has_loaded_runtime());
+        match processed.output {
+            PipelineOutput::CameraOnly { tracking_telemetry } => {
+                assert_eq!(tracking_telemetry.state, TrackingState::Disabled);
+            }
+            other => panic!("expected CameraOnly when lazy, got {other:?}"),
         }
     }
 }

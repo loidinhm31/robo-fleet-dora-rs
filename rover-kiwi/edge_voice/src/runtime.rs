@@ -6,7 +6,7 @@ use std::{
 use dora_node_api::{
     arrow_v59::array::{Array, BinaryArray, Float32Array},
     dora_core::config::DataId,
-    DoraNode, Event,
+    DoraNode, Event, MetadataParameters,
 };
 use eyre::{eyre, Result};
 use robo_rover_lib::{
@@ -17,6 +17,9 @@ use serde_json::json;
 
 use crate::{
     config::DeploymentConfig,
+    power_mode::{
+        is_cycle_clip_boot_mode, parse_power_mode_param, NodePowerMode, IDLE_UNLOADED_POLL_CEILING,
+    },
     protocol::{
         audio_metadata, command_result, parse_config_command, parse_playback_state,
         parse_tts_command, sanitized_error, to_binary, validate_result, validate_voice_status,
@@ -30,6 +33,107 @@ use crate::{
 const INPUT_POLL_CEILING: Duration = Duration::from_millis(20);
 const METRICS_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_WORKER_EVENTS_PER_TICK: usize = worker::WORKER_EVENT_CAPACITY + 1;
+const WORKER_STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct SpawnedWorker {
+    handle: WorkerHandle,
+    rx: Receiver<WorkerEvent>,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl SpawnedWorker {
+    fn from_parts(
+        (handle, rx, join): (
+            WorkerHandle,
+            Receiver<WorkerEvent>,
+            std::thread::JoinHandle<()>,
+        ),
+    ) -> Self {
+        Self { handle, rx, join }
+    }
+}
+
+#[derive(Default)]
+struct WorkerSupervisor {
+    active: Option<SpawnedWorker>,
+    exiting: Option<std::thread::JoinHandle<()>>,
+    pending_respawn: bool,
+}
+
+impl WorkerSupervisor {
+    fn active_handle(&self) -> Option<&WorkerHandle> {
+        self.active.as_ref().map(|worker| &worker.handle)
+    }
+
+    fn has_active_or_pending(&self) -> bool {
+        self.active.is_some() || self.pending_respawn
+    }
+
+    fn poll_exiting(&mut self) {
+        if self
+            .exiting
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(join) = self.exiting.take() {
+                if join.join().is_err() {
+                    tracing::error!("exiting edge_voice worker thread panicked");
+                }
+            }
+        }
+    }
+
+    fn poll_deferred_respawn(&mut self, deployment: &DeploymentConfig, runtime: &mut RuntimeState) {
+        self.poll_deferred_respawn_with(deployment, runtime, |cfg| {
+            SpawnedWorker::from_parts(worker::spawn(cfg))
+        });
+    }
+
+    fn poll_deferred_respawn_with<F>(
+        &mut self,
+        deployment: &DeploymentConfig,
+        runtime: &mut RuntimeState,
+        spawn_worker: F,
+    ) where
+        F: FnOnce(DeploymentConfig) -> SpawnedWorker,
+    {
+        self.poll_exiting();
+        if self.pending_respawn
+            && self.exiting.is_none()
+            && self.active.is_none()
+            && !runtime.power_light_sleep
+        {
+            self.pending_respawn = false;
+            tracing::info!("edge_voice previous TTS worker exited; completing deferred respawn");
+            self.active = Some(spawn_worker(deployment.clone()));
+        }
+    }
+
+    fn stop_active(
+        &mut self,
+        sink: &mut impl VoiceOutputSink,
+        runtime: &mut RuntimeState,
+        drain_timeout: Duration,
+    ) -> Result<()> {
+        if let Some(SpawnedWorker { handle, rx, join }) = self.active.take() {
+            handle.stop();
+            let stopped = drain_worker_events_until(sink, runtime, &handle, &rx, drain_timeout)?;
+            drop(rx);
+            if stopped || join.is_finished() {
+                if join.join().is_err() {
+                    tracing::error!("edge_voice worker thread panicked during stop");
+                }
+            } else {
+                tracing::warn!(
+                    drain_ms = drain_timeout.as_millis(),
+                    "edge_voice worker still stopping after drain timeout; deferring join"
+                );
+                self.exiting = Some(join);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub fn run() -> Result<()> {
     let _guard = init_tracing();
@@ -37,45 +141,56 @@ pub fn run() -> Result<()> {
 
     let (mut node, mut events) = DoraNode::init_from_env()?;
     let outputs = Outputs::default();
+    let mut sink = DoraOutputSink::new(&mut node, &outputs);
     let mut runtime = RuntimeState::new(deployment.clone());
-    emit_status(
-        &mut node,
-        &outputs,
-        runtime.status(VoiceState::Loading, None, None),
-    )?;
-
-    let (worker, worker_rx) = worker::spawn(deployment);
-    tracing::info!("edge_voice node initialized; model loading on worker");
+    let mut supervisor = WorkerSupervisor::default();
+    if is_cycle_clip_boot_mode() {
+        runtime.set_unavailable("cycle_clip", false);
+        emit_status(
+            &mut sink,
+            runtime.status(
+                VoiceState::Unavailable,
+                Some(VoiceReasonCode::VoiceNotReady),
+                Some("cycle_clip".to_string()),
+            ),
+        )?;
+        tracing::info!("edge_voice node initialized in cycle_clip mode; TTS worker skipped");
+    } else {
+        emit_status(&mut sink, runtime.status(VoiceState::Loading, None, None))?;
+        supervisor.active = Some(SpawnedWorker::from_parts(worker::spawn(deployment.clone())));
+        tracing::info!("edge_voice node initialized; model loading on worker");
+    }
 
     loop {
-        emit_due_paced_chunk(&mut node, &outputs, &mut runtime, &worker)?;
-        drain_worker_events(&mut node, &outputs, &mut runtime, &worker, &worker_rx)?;
-        emit_periodic_metrics(&mut node, &outputs, &mut runtime)?;
+        supervisor.poll_deferred_respawn(&deployment, &mut runtime);
+        if let Some(worker) = supervisor.active.as_ref() {
+            emit_due_paced_chunk(&mut sink, &mut runtime, &worker.handle)?;
+            drain_worker_events(&mut sink, &mut runtime, &worker.handle, &worker.rx)?;
+        }
+        emit_periodic_metrics(&mut sink, &mut runtime)?;
 
-        match events.recv_timeout(runtime.input_timeout()) {
+        match events.recv_timeout(runtime.input_timeout(supervisor.has_active_or_pending())) {
             Some(Event::Input { id, data, .. }) => {
                 if let Err(error) = handle_input(
                     id.as_str(),
                     data.as_array().as_ref(),
-                    &mut node,
-                    &outputs,
+                    &mut sink,
                     &mut runtime,
-                    &worker,
+                    supervisor.active_handle(),
                 ) {
                     tracing::warn!(%error, input = %id, "edge_voice rejected input");
                 }
-                dispatch_if_idle(&mut runtime, &worker, &mut node, &outputs)?;
+                dispatch_if_idle(&mut runtime, supervisor.active_handle(), &mut sink)?;
+            }
+            Some(Event::ParamUpdate { key, value }) => {
+                if let Some(mode) = parse_power_mode_param(&key, &value) {
+                    apply_power_mode(mode, &deployment, &mut sink, &mut runtime, &mut supervisor)?;
+                }
             }
             Some(Event::Stop(_)) => {
-                worker.stop();
-                drain_worker_events_until(
-                    &mut node,
-                    &outputs,
-                    &mut runtime,
-                    &worker,
-                    &worker_rx,
-                    Duration::from_secs(2),
-                )?;
+                supervisor.pending_respawn = false;
+                supervisor.stop_active(&mut sink, &mut runtime, WORKER_STOP_DRAIN_TIMEOUT)?;
+                supervisor.poll_exiting();
                 break;
             }
             Some(_) => {}
@@ -83,11 +198,79 @@ pub fn run() -> Result<()> {
         }
     }
 
-    emit_due_paced_chunk(&mut node, &outputs, &mut runtime, &worker)?;
-    drain_worker_events(&mut node, &outputs, &mut runtime, &worker, &worker_rx)?;
-    emit_pacing_metrics(&mut node, &outputs, &runtime, "shutdown")?;
+    if let Some(worker) = supervisor.active.as_ref() {
+        emit_due_paced_chunk(&mut sink, &mut runtime, &worker.handle)?;
+        drain_worker_events(&mut sink, &mut runtime, &worker.handle, &worker.rx)?;
+    }
+    emit_pacing_metrics(&mut sink, &runtime, "shutdown")?;
     tracing::info!("edge_voice node stopped");
     Ok(())
+}
+
+trait VoiceOutputSink {
+    fn send_voice_status(&mut self, status: robo_rover_lib::VoiceStatus) -> Result<()>;
+    fn send_tts_command_result(&mut self, result: TtsCommandResult) -> Result<()>;
+    fn send_tts_synthesis_state(&mut self, result: TtsCommandResult) -> Result<()>;
+    fn send_tts_audio(&mut self, metadata: MetadataParameters, samples: Vec<f32>) -> Result<()>;
+    fn send_metric(&mut self, value: serde_json::Value) -> Result<()>;
+}
+
+struct DoraOutputSink<'a> {
+    node: &'a mut DoraNode,
+    outputs: &'a Outputs,
+}
+
+impl<'a> DoraOutputSink<'a> {
+    fn new(node: &'a mut DoraNode, outputs: &'a Outputs) -> Self {
+        Self { node, outputs }
+    }
+}
+
+impl VoiceOutputSink for DoraOutputSink<'_> {
+    fn send_voice_status(&mut self, status: robo_rover_lib::VoiceStatus) -> Result<()> {
+        self.node.send_output(
+            self.outputs.voice_status.clone(),
+            Default::default(),
+            to_binary(&status)?,
+        )?;
+        Ok(())
+    }
+
+    fn send_tts_command_result(&mut self, result: TtsCommandResult) -> Result<()> {
+        self.node.send_output(
+            self.outputs.tts_command_result.clone(),
+            Default::default(),
+            to_binary(&result)?,
+        )?;
+        Ok(())
+    }
+
+    fn send_tts_synthesis_state(&mut self, result: TtsCommandResult) -> Result<()> {
+        self.node.send_output(
+            self.outputs.tts_synthesis_state.clone(),
+            Default::default(),
+            to_binary(&result)?,
+        )?;
+        Ok(())
+    }
+
+    fn send_tts_audio(&mut self, metadata: MetadataParameters, samples: Vec<f32>) -> Result<()> {
+        self.node.send_output(
+            self.outputs.tts_audio.clone(),
+            metadata,
+            Float32Array::from(samples),
+        )?;
+        Ok(())
+    }
+
+    fn send_metric(&mut self, value: serde_json::Value) -> Result<()> {
+        self.node.send_output(
+            self.outputs.metrics.clone(),
+            Default::default(),
+            to_binary(&value)?,
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -133,9 +316,13 @@ struct RuntimeState {
     current_revision: u64,
     ready: bool,
     load_failed: bool,
+    load_error_detail: Option<String>,
+    power_light_sleep: bool,
+    unavailable_detail: Option<String>,
     busy: bool,
     walkie_active: bool,
     active_command_id: Option<String>,
+    pending_dispatch_command_id: Option<String>,
     active_config: Option<TtsRuntimeConfig>,
     active_revision: Option<u64>,
     synthesis_finished: bool,
@@ -156,9 +343,13 @@ impl RuntimeState {
             current_revision: 0,
             ready: false,
             load_failed: false,
+            load_error_detail: None,
+            power_light_sleep: false,
+            unavailable_detail: None,
             busy: false,
             walkie_active: false,
             active_command_id: None,
+            pending_dispatch_command_id: None,
             active_config: None,
             active_revision: None,
             synthesis_finished: false,
@@ -207,11 +398,56 @@ impl RuntimeState {
         true
     }
 
-    fn input_timeout(&self) -> Duration {
-        self.pacer
-            .as_ref()
-            .map(|pacer| pacer.timeout_until_due(INPUT_POLL_CEILING))
-            .unwrap_or(INPUT_POLL_CEILING)
+    fn input_timeout(&self, worker_present: bool) -> Duration {
+        if let Some(pacer) = self.pacer.as_ref() {
+            return pacer.timeout_until_due(INPUT_POLL_CEILING);
+        }
+        if worker_present {
+            INPUT_POLL_CEILING
+        } else {
+            IDLE_UNLOADED_POLL_CEILING
+        }
+    }
+
+    fn set_unavailable(&mut self, detail: &str, light_sleep: bool) {
+        self.power_light_sleep = light_sleep;
+        self.unavailable_detail = Some(detail.to_string());
+        self.ready = false;
+        self.load_failed = false;
+        self.load_error_detail = None;
+    }
+
+    fn clear_unavailable(&mut self) {
+        self.power_light_sleep = false;
+        self.unavailable_detail = None;
+        self.ready = false;
+        self.load_failed = false;
+        self.load_error_detail = None;
+    }
+
+    fn unavailable_tts_rejection_detail(&self) -> Option<String> {
+        if self.power_light_sleep || self.unavailable_detail.is_some() {
+            return Some(
+                self.unavailable_detail
+                    .clone()
+                    .unwrap_or_else(|| "light_sleep".to_string()),
+            );
+        }
+        if self.load_failed {
+            return Some("voice engine is not ready".to_string());
+        }
+        None
+    }
+
+    fn clear_active_command(&mut self) {
+        self.busy = false;
+        self.active_command_id = None;
+        self.pending_dispatch_command_id = None;
+        self.active_revision = None;
+        self.active_config = None;
+        self.synthesis_finished = false;
+        self.playback_failure_pending = false;
+        self.clear_pacing_for_active_command();
     }
 
     fn clear_pacing_for_active_command(&mut self) {
@@ -232,10 +468,9 @@ impl RuntimeState {
 fn handle_input(
     id: &str,
     data: &dyn Array,
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
-    worker: &WorkerHandle,
+    worker: Option<&WorkerHandle>,
 ) -> Result<()> {
     match id {
         "tts_command" | "tts_command_web" => {
@@ -246,7 +481,7 @@ fn handle_input(
                 priority = ?command.priority,
                 "edge_voice received TTS command"
             );
-            handle_tts_command(command, node, outputs, runtime)?;
+            handle_tts_command(command, sink, runtime)?;
         }
         "tts_config_command" | "tts_config" => {
             let command = parse_config_command(binary_payload(data)?)?;
@@ -267,11 +502,8 @@ fn handle_input(
                     "ignored stale edge voice config revision"
                 );
             }
-            emit_status(
-                node,
-                outputs,
-                runtime.status(current_voice_state(runtime), None, None),
-            )?;
+            let (state, reason, detail) = current_voice_status(runtime);
+            emit_status(sink, runtime.status(state, reason, detail))?;
         }
         "playback_state" => {
             let state = parse_playback_state(binary_payload(data)?)?;
@@ -280,8 +512,7 @@ fn handle_input(
                 if let Some(command_id) = runtime.active_command_id.clone() {
                     if runtime.synthesis_finished {
                         finish_active_command(
-                            node,
-                            outputs,
+                            sink,
                             runtime,
                             &command_id,
                             TtsResultState::Interrupted,
@@ -289,15 +520,16 @@ fn handle_input(
                             None,
                         )?;
                     } else {
-                        request_worker_cancel(
-                            runtime,
-                            worker,
-                            VoiceReasonCode::InterruptedByWalkie,
-                        );
+                        if let Some(worker) = worker {
+                            request_worker_cancel(
+                                runtime,
+                                worker,
+                                VoiceReasonCode::InterruptedByWalkie,
+                            );
+                        }
                         runtime.clear_pacing_for_active_command();
                         emit_synthesis_state(
-                            node,
-                            outputs,
+                            sink,
                             command_result(
                                 &runtime.entity_id,
                                 &command_id,
@@ -307,8 +539,7 @@ fn handle_input(
                             ),
                         )?;
                         finish_active_command(
-                            node,
-                            outputs,
+                            sink,
                             runtime,
                             &command_id,
                             TtsResultState::Interrupted,
@@ -319,8 +550,7 @@ fn handle_input(
                 }
                 for command_id in runtime.queue.clear_ids() {
                     emit_result(
-                        node,
-                        outputs,
+                        sink,
                         command_result(
                             &runtime.entity_id,
                             &command_id,
@@ -345,8 +575,7 @@ fn handle_input(
             match result.state {
                 TtsResultState::Completed if runtime.synthesis_finished => {
                     finish_active_command(
-                        node,
-                        outputs,
+                        sink,
                         runtime,
                         &result.command_id,
                         TtsResultState::Completed,
@@ -357,8 +586,7 @@ fn handle_input(
                 TtsResultState::Failed => {
                     if runtime.synthesis_finished {
                         finish_active_command(
-                            node,
-                            outputs,
+                            sink,
                             runtime,
                             &result.command_id,
                             TtsResultState::Failed,
@@ -368,7 +596,9 @@ fn handle_input(
                     } else {
                         runtime.playback_failure_pending = true;
                         runtime.clear_pacing_for_active_command();
-                        request_worker_cancel(runtime, worker, VoiceReasonCode::PlaybackFailed);
+                        if let Some(worker) = worker {
+                            request_worker_cancel(runtime, worker, VoiceReasonCode::PlaybackFailed);
+                        }
                     }
                 }
                 _ => return Err(eyre!("invalid playback result state or ordering")),
@@ -381,14 +611,12 @@ fn handle_input(
 
 fn handle_tts_command(
     command: TtsCommand,
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
 ) -> Result<()> {
     if runtime.walkie_active {
         emit_result(
-            node,
-            outputs,
+            sink,
             command_result(
                 &runtime.entity_id,
                 &command.command_id,
@@ -399,16 +627,15 @@ fn handle_tts_command(
         )?;
         return Ok(());
     }
-    if runtime.load_failed {
+    if let Some(detail) = runtime.unavailable_tts_rejection_detail() {
         emit_result(
-            node,
-            outputs,
+            sink,
             command_result(
                 &runtime.entity_id,
                 &command.command_id,
                 TtsResultState::Rejected,
                 Some(VoiceReasonCode::VoiceNotReady),
-                Some("voice engine is not ready".to_string()),
+                Some(detail),
             ),
         )?;
         return Ok(());
@@ -419,8 +646,7 @@ fn handle_tts_command(
         EnqueueStatus::Accepted => {
             for interrupted_id in outcome.interrupted_command_ids {
                 emit_result(
-                    node,
-                    outputs,
+                    sink,
                     command_result(
                         &runtime.entity_id,
                         &interrupted_id,
@@ -433,8 +659,7 @@ fn handle_tts_command(
         }
         EnqueueStatus::Rejected(reason) => {
             emit_result(
-                node,
-                outputs,
+                sink,
                 command_result(
                     &runtime.entity_id,
                     &command.command_id,
@@ -450,11 +675,18 @@ fn handle_tts_command(
 
 fn dispatch_if_idle(
     runtime: &mut RuntimeState,
-    worker: &WorkerHandle,
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    worker: Option<&WorkerHandle>,
+    sink: &mut impl VoiceOutputSink,
 ) -> Result<()> {
-    if !runtime.ready || runtime.busy || runtime.walkie_active {
+    let Some(worker) = worker else {
+        return Ok(());
+    };
+    if !runtime.ready
+        || runtime.busy
+        || runtime.walkie_active
+        || runtime.power_light_sleep
+        || runtime.unavailable_detail.is_some()
+    {
         return Ok(());
     }
     let Some(command) = runtime.queue.pop_next() else {
@@ -466,8 +698,7 @@ fn dispatch_if_idle(
         runtime.current_revision,
     ) {
         emit_result(
-            node,
-            outputs,
+            sink,
             command_result(
                 &runtime.entity_id,
                 &command.command_id,
@@ -478,13 +709,13 @@ fn dispatch_if_idle(
         )?;
     } else {
         runtime.busy = true;
+        runtime.pending_dispatch_command_id = Some(command.command_id);
     }
     Ok(())
 }
 
 fn drain_worker_events(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     worker: &WorkerHandle,
     worker_rx: &Receiver<WorkerEvent>,
@@ -516,22 +747,21 @@ fn drain_worker_events(
         if discard_stale_worker_audio(runtime, &event) {
             continue;
         }
-        handle_worker_event(node, outputs, runtime, worker, event)?;
+        handle_worker_event(sink, runtime, worker, event)?;
     }
     Ok(())
 }
 
 fn drain_worker_events_until(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     worker: &WorkerHandle,
     worker_rx: &Receiver<WorkerEvent>,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
-        emit_due_paced_chunk(node, outputs, runtime, worker)?;
+        emit_due_paced_chunk(sink, runtime, worker)?;
         if runtime
             .pacer
             .as_ref()
@@ -540,35 +770,41 @@ fn drain_worker_events_until(
         {
             runtime.counters.worker_backpressure_count =
                 runtime.counters.worker_backpressure_count.saturating_add(1);
-            std::thread::sleep(runtime.input_timeout());
+            std::thread::sleep(runtime.input_timeout(true));
             if Instant::now() >= deadline {
-                return Ok(());
+                return Ok(false);
             }
             continue;
         }
-        match worker_rx.recv_timeout(runtime.input_timeout()) {
+        match worker_rx.recv_timeout(runtime.input_timeout(true)) {
             Ok(event) => {
                 let stopped = matches!(event, WorkerEvent::Stopped);
                 if !discard_stale_worker_audio(runtime, &event) {
-                    handle_worker_event(node, outputs, runtime, worker, event)?;
+                    handle_worker_event(sink, runtime, worker, event)?;
                 }
                 if stopped {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(_) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(true),
         }
     }
 }
 
 fn handle_worker_event(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     worker: &WorkerHandle,
     event: WorkerEvent,
 ) -> Result<()> {
+    if runtime.power_light_sleep {
+        return Ok(());
+    }
     match event {
         WorkerEvent::Loaded {
             sample_rate,
@@ -580,21 +816,20 @@ fn handle_worker_event(
                 "edge_voice worker loaded Supertonic model"
             );
             runtime.ready = true;
-            emit_status(node, outputs, runtime.status(VoiceState::Ready, None, None))?;
+            emit_status(sink, runtime.status(VoiceState::Ready, None, None))?;
             emit_metric(
-                node,
-                outputs,
+                sink,
                 json!({"event":"loaded","sample_rate":sample_rate,"speakers":speakers}),
             )?;
-            dispatch_if_idle(runtime, worker, node, outputs)?;
+            dispatch_if_idle(runtime, Some(worker), sink)?;
         }
         WorkerEvent::LoadFailed { detail } => {
             tracing::error!(%detail, "edge_voice worker failed to load Supertonic model");
             runtime.load_failed = true;
+            runtime.load_error_detail = Some(detail.clone());
             for command_id in runtime.queue.clear_ids() {
                 emit_result(
-                    node,
-                    outputs,
+                    sink,
                     command_result(
                         &runtime.entity_id,
                         &command_id,
@@ -605,8 +840,7 @@ fn handle_worker_event(
                 )?;
             }
             emit_status(
-                node,
-                outputs,
+                sink,
                 runtime.status(
                     VoiceState::Error,
                     Some(VoiceReasonCode::SynthesisFailed),
@@ -626,12 +860,9 @@ fn handle_worker_event(
                 speaker_id = config.speaker_id,
                 "edge_voice started synthesis"
             );
+            runtime.pending_dispatch_command_id = None;
             start_active_command(runtime, command_id.clone(), revision, config);
-            emit_status(
-                node,
-                outputs,
-                runtime.status(VoiceState::Speaking, None, None),
-            )?;
+            emit_status(sink, runtime.status(VoiceState::Speaking, None, None))?;
         }
         WorkerEvent::AudioChunk {
             command_id,
@@ -657,14 +888,13 @@ fn handle_worker_event(
             }) {
                 request_worker_cancel(runtime, worker, VoiceReasonCode::SynthesisFailed);
                 fail_active_command(
-                    node,
-                    outputs,
+                    sink,
                     runtime,
                     &command_id,
                     VoiceReasonCode::SynthesisFailed,
                     Some(sanitized_error(error)),
                 )?;
-                dispatch_if_idle(runtime, worker, node, outputs)?;
+                dispatch_if_idle(runtime, Some(worker), sink)?;
             }
         }
         WorkerEvent::Completed {
@@ -677,28 +907,26 @@ fn handle_worker_event(
                 return Ok(());
             }
             emit_metric(
-                node,
-                outputs,
+                sink,
                 json!({"event":"synthesis_completed","command_id":command_id.clone(),"elapsed_ms":elapsed_ms,"samples":samples}),
             )?;
             if runtime.playback_failure_pending {
                 finish_active_command(
-                    node,
-                    outputs,
+                    sink,
                     runtime,
                     &command_id,
                     TtsResultState::Failed,
                     Some(VoiceReasonCode::PlaybackFailed),
                     None,
                 )?;
-                dispatch_if_idle(runtime, worker, node, outputs)?;
+                dispatch_if_idle(runtime, Some(worker), sink)?;
             } else {
                 runtime.pending_completion = Some(PendingCompletion {
                     command_id,
                     elapsed_ms,
                     samples,
                 });
-                complete_synthesis_if_pacer_empty(node, outputs, runtime)?;
+                complete_synthesis_if_pacer_empty(sink, runtime)?;
             }
         }
         WorkerEvent::Interrupted { command_id, reason } => {
@@ -718,8 +946,7 @@ fn handle_worker_event(
                     reason
                 };
                 emit_synthesis_state(
-                    node,
-                    outputs,
+                    sink,
                     command_result(
                         &runtime.entity_id,
                         &command_id,
@@ -729,15 +956,14 @@ fn handle_worker_event(
                     ),
                 )?;
                 finish_active_command(
-                    node,
-                    outputs,
+                    sink,
                     runtime,
                     &command_id,
                     state,
                     Some(terminal_reason),
                     None,
                 )?;
-                dispatch_if_idle(runtime, worker, node, outputs)?;
+                dispatch_if_idle(runtime, Some(worker), sink)?;
             }
         }
         WorkerEvent::Failed {
@@ -749,8 +975,7 @@ fn handle_worker_event(
             if runtime.active_command_id.as_deref() == Some(&command_id) {
                 runtime.clear_pacing_for_active_command();
                 emit_synthesis_state(
-                    node,
-                    outputs,
+                    sink,
                     command_result(
                         &runtime.entity_id,
                         &command_id,
@@ -760,15 +985,14 @@ fn handle_worker_event(
                     ),
                 )?;
                 finish_active_command(
-                    node,
-                    outputs,
+                    sink,
                     runtime,
                     &command_id,
                     TtsResultState::Failed,
                     Some(reason),
                     Some(detail),
                 )?;
-                dispatch_if_idle(runtime, worker, node, outputs)?;
+                dispatch_if_idle(runtime, Some(worker), sink)?;
             }
         }
         WorkerEvent::Stopped => {}
@@ -809,8 +1033,7 @@ fn discard_stale_worker_audio(runtime: &RuntimeState, event: &WorkerEvent) -> bo
 }
 
 fn emit_due_paced_chunk(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     worker: &WorkerHandle,
 ) -> Result<()> {
@@ -827,21 +1050,16 @@ fn emit_due_paced_chunk(
         due.chunk.samples.len(),
         due.chunk.priority,
     )?;
-    if let Err(error) = node.send_output(
-        outputs.tts_audio.clone(),
-        metadata,
-        Float32Array::from(due.chunk.samples),
-    ) {
+    if let Err(error) = sink.send_tts_audio(metadata, due.chunk.samples) {
         request_worker_cancel(runtime, worker, VoiceReasonCode::SynthesisFailed);
         fail_active_command(
-            node,
-            outputs,
+            sink,
             runtime,
             &command_id,
             VoiceReasonCode::SynthesisFailed,
             Some(sanitized_error(error)),
         )?;
-        dispatch_if_idle(runtime, worker, node, outputs)?;
+        dispatch_if_idle(runtime, Some(worker), sink)?;
         return Ok(());
     }
 
@@ -855,13 +1073,12 @@ fn emit_due_paced_chunk(
             "edge_voice paced TTS chunk emitted after deadline"
         );
     }
-    complete_synthesis_if_pacer_empty(node, outputs, runtime)?;
+    complete_synthesis_if_pacer_empty(sink, runtime)?;
     Ok(())
 }
 
 fn complete_synthesis_if_pacer_empty(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
 ) -> Result<()> {
     if runtime
@@ -881,8 +1098,7 @@ fn complete_synthesis_if_pacer_empty(
     }
     runtime.synthesis_finished = true;
     emit_synthesis_state(
-        node,
-        outputs,
+        sink,
         command_result(
             &runtime.entity_id,
             &completion.command_id,
@@ -892,8 +1108,7 @@ fn complete_synthesis_if_pacer_empty(
         ),
     )?;
     emit_metric(
-        node,
-        outputs,
+        sink,
         json!({
             "event":"synthesis_paced_completed",
             "command_id":completion.command_id,
@@ -906,8 +1121,7 @@ fn complete_synthesis_if_pacer_empty(
 }
 
 fn fail_active_command(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     command_id: &str,
     reason: VoiceReasonCode,
@@ -915,8 +1129,7 @@ fn fail_active_command(
 ) -> Result<()> {
     runtime.clear_pacing_for_active_command();
     emit_synthesis_state(
-        node,
-        outputs,
+        sink,
         command_result(
             &runtime.entity_id,
             command_id,
@@ -926,8 +1139,7 @@ fn fail_active_command(
         ),
     )?;
     finish_active_command(
-        node,
-        outputs,
+        sink,
         runtime,
         command_id,
         TtsResultState::Failed,
@@ -946,27 +1158,25 @@ fn request_worker_cancel(
 }
 
 fn emit_periodic_metrics(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
 ) -> Result<()> {
     if runtime.last_metrics_emit.elapsed() < METRICS_INTERVAL {
         return Ok(());
     }
     runtime.last_metrics_emit = Instant::now();
-    emit_pacing_metrics(node, outputs, runtime, "periodic")
+    emit_pacing_metrics(sink, runtime, "periodic")
 }
 
 fn emit_pacing_metrics(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     runtime: &RuntimeState,
     event: &str,
 ) -> Result<()> {
     let Some(value) = pacing_metrics_payload(runtime, event) else {
         return Ok(());
     };
-    emit_metric(node, outputs, value)
+    emit_metric(sink, value)
 }
 
 fn pacing_metrics_payload(runtime: &RuntimeState, event: &str) -> Option<serde_json::Value> {
@@ -998,51 +1208,154 @@ fn pacing_metrics_payload(runtime: &RuntimeState, event: &str) -> Option<serde_j
     }))
 }
 
-fn emit_status(
-    node: &mut DoraNode,
-    outputs: &Outputs,
-    status: robo_rover_lib::VoiceStatus,
-) -> Result<()> {
+fn emit_status(sink: &mut impl VoiceOutputSink, status: robo_rover_lib::VoiceStatus) -> Result<()> {
     validate_voice_status(&status)?;
-    node.send_output(
-        outputs.voice_status.clone(),
-        Default::default(),
-        to_binary(&status)?,
-    )?;
-    Ok(())
+    sink.send_voice_status(status)
 }
 
 fn emit_result(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+    sink: &mut impl VoiceOutputSink,
     result: robo_rover_lib::TtsCommandResult,
 ) -> Result<()> {
     validate_result(&result)?;
-    node.send_output(
-        outputs.tts_command_result.clone(),
-        Default::default(),
-        to_binary(&result)?,
-    )?;
-    Ok(())
+    sink.send_tts_command_result(result)
 }
 
-fn emit_synthesis_state(
-    node: &mut DoraNode,
-    outputs: &Outputs,
-    result: TtsCommandResult,
-) -> Result<()> {
+fn emit_synthesis_state(sink: &mut impl VoiceOutputSink, result: TtsCommandResult) -> Result<()> {
     validate_result(&result)?;
-    node.send_output(
-        outputs.tts_synthesis_state.clone(),
-        Default::default(),
-        to_binary(&result)?,
-    )?;
+    sink.send_tts_synthesis_state(result)
+}
+
+fn apply_power_mode(
+    mode: NodePowerMode,
+    deployment: &DeploymentConfig,
+    sink: &mut impl VoiceOutputSink,
+    runtime: &mut RuntimeState,
+    supervisor: &mut WorkerSupervisor,
+) -> Result<()> {
+    apply_power_mode_with_timeout(
+        mode,
+        deployment,
+        sink,
+        runtime,
+        supervisor,
+        WORKER_STOP_DRAIN_TIMEOUT,
+        |cfg| SpawnedWorker::from_parts(worker::spawn(cfg)),
+    )
+}
+
+fn apply_power_mode_with_timeout<F>(
+    mode: NodePowerMode,
+    deployment: &DeploymentConfig,
+    sink: &mut impl VoiceOutputSink,
+    runtime: &mut RuntimeState,
+    supervisor: &mut WorkerSupervisor,
+    drain_timeout: Duration,
+    spawn_worker: F,
+) -> Result<()>
+where
+    F: FnOnce(DeploymentConfig) -> SpawnedWorker,
+{
+    match mode {
+        NodePowerMode::LightSleep => {
+            let had_pending_respawn = std::mem::take(&mut supervisor.pending_respawn);
+            supervisor.poll_exiting();
+            if runtime.power_light_sleep && supervisor.active.is_none() && !had_pending_respawn {
+                return Ok(());
+            }
+            tracing::info!("edge_voice entering light sleep; unloading TTS worker");
+            runtime.set_unavailable("light_sleep", true);
+            if let Some(command_id) = runtime
+                .active_command_id
+                .clone()
+                .or_else(|| runtime.pending_dispatch_command_id.take())
+            {
+                if let Some(worker_handle) = supervisor.active_handle() {
+                    if !runtime.synthesis_finished {
+                        request_worker_cancel(runtime, worker_handle, VoiceReasonCode::Cancelled);
+                    }
+                }
+                runtime.clear_pacing_for_active_command();
+                if !runtime.synthesis_finished {
+                    emit_synthesis_state(
+                        sink,
+                        command_result(
+                            &runtime.entity_id,
+                            &command_id,
+                            TtsResultState::Rejected,
+                            Some(VoiceReasonCode::VoiceNotReady),
+                            Some("light_sleep".to_string()),
+                        ),
+                    )?;
+                }
+                terminate_active_command(
+                    sink,
+                    runtime,
+                    &command_id,
+                    TtsResultState::Rejected,
+                    Some(VoiceReasonCode::VoiceNotReady),
+                    Some("light_sleep".to_string()),
+                )?;
+            } else {
+                runtime.clear_active_command();
+            }
+            for command_id in runtime.queue.clear_ids() {
+                emit_result(
+                    sink,
+                    command_result(
+                        &runtime.entity_id,
+                        &command_id,
+                        TtsResultState::Rejected,
+                        Some(VoiceReasonCode::VoiceNotReady),
+                        Some("light_sleep".to_string()),
+                    ),
+                )?;
+            }
+            supervisor.stop_active(sink, runtime, drain_timeout)?;
+            emit_status(
+                sink,
+                runtime.status(
+                    VoiceState::Unavailable,
+                    Some(VoiceReasonCode::VoiceNotReady),
+                    Some("light_sleep".to_string()),
+                ),
+            )?;
+        }
+        NodePowerMode::Active => {
+            supervisor.poll_exiting();
+            if supervisor.active.is_some()
+                && !runtime.power_light_sleep
+                && runtime.unavailable_detail.is_none()
+            {
+                return Ok(());
+            }
+            let was_pending = supervisor.pending_respawn;
+            runtime.clear_unavailable();
+            if supervisor.active.is_none() {
+                if supervisor.exiting.is_some() {
+                    supervisor.pending_respawn = true;
+                    if !was_pending {
+                        tracing::info!(
+                            "edge_voice deferring TTS worker respawn until previous worker exits"
+                        );
+                        emit_status(sink, runtime.status(VoiceState::Loading, None, None))?;
+                    }
+                } else {
+                    supervisor.pending_respawn = false;
+                    tracing::info!("edge_voice resuming active mode; respawning TTS worker");
+                    if !was_pending {
+                        emit_status(sink, runtime.status(VoiceState::Loading, None, None))?;
+                    }
+                    supervisor.active = Some(spawn_worker(deployment.clone()));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-fn finish_active_command(
-    node: &mut DoraNode,
-    outputs: &Outputs,
+fn terminate_active_command(
+    sink: &mut impl VoiceOutputSink,
     runtime: &mut RuntimeState,
     command_id: &str,
     state: TtsResultState,
@@ -1051,45 +1364,57 @@ fn finish_active_command(
 ) -> Result<()> {
     runtime.record_terminal(state, reason);
     let terminal_metrics = pacing_metrics_payload(runtime, "terminal");
-    runtime.busy = false;
-    runtime.active_command_id = None;
-    runtime.active_revision = None;
-    runtime.active_config = None;
-    runtime.synthesis_finished = false;
-    runtime.playback_failure_pending = false;
-    runtime.clear_pacing_for_active_command();
+    runtime.clear_active_command();
     emit_result(
-        node,
-        outputs,
+        sink,
         command_result(&runtime.entity_id, command_id, state, reason, detail),
     )?;
-    emit_status(node, outputs, runtime.status(VoiceState::Ready, None, None))?;
     if let Some(value) = terminal_metrics {
-        if let Err(error) = emit_metric(node, outputs, value) {
+        if let Err(error) = emit_metric(sink, value) {
             tracing::warn!(%error, command_id, "failed to emit terminal TTS pacing metrics");
         }
     }
     Ok(())
 }
 
-fn emit_metric(node: &mut DoraNode, outputs: &Outputs, value: serde_json::Value) -> Result<()> {
-    node.send_output(
-        outputs.metrics.clone(),
-        Default::default(),
-        to_binary(&value)?,
-    )?;
+fn finish_active_command(
+    sink: &mut impl VoiceOutputSink,
+    runtime: &mut RuntimeState,
+    command_id: &str,
+    state: TtsResultState,
+    reason: Option<VoiceReasonCode>,
+    detail: Option<String>,
+) -> Result<()> {
+    terminate_active_command(sink, runtime, command_id, state, reason, detail)?;
+    emit_status(sink, runtime.status(VoiceState::Ready, None, None))?;
     Ok(())
 }
 
-fn current_voice_state(runtime: &RuntimeState) -> VoiceState {
+fn emit_metric(sink: &mut impl VoiceOutputSink, value: serde_json::Value) -> Result<()> {
+    sink.send_metric(value)
+}
+
+fn current_voice_status(
+    runtime: &RuntimeState,
+) -> (VoiceState, Option<VoiceReasonCode>, Option<String>) {
     if runtime.busy {
-        VoiceState::Speaking
+        (VoiceState::Speaking, None, None)
+    } else if runtime.power_light_sleep || runtime.unavailable_detail.is_some() {
+        (
+            VoiceState::Unavailable,
+            Some(VoiceReasonCode::VoiceNotReady),
+            runtime.unavailable_detail.clone(),
+        )
     } else if runtime.ready {
-        VoiceState::Ready
+        (VoiceState::Ready, None, None)
     } else if runtime.load_failed {
-        VoiceState::Error
+        (
+            VoiceState::Error,
+            Some(VoiceReasonCode::SynthesisFailed),
+            runtime.load_error_detail.clone(),
+        )
     } else {
-        VoiceState::Loading
+        (VoiceState::Loading, None, None)
     }
 }
 
@@ -1116,6 +1441,10 @@ fn terminal_reason_label(state: TtsResultState, reason: Option<VoiceReasonCode>)
         })
         .unwrap_or_else(|| format!("{state:?}").to_ascii_lowercase())
 }
+
+#[cfg(test)]
+#[path = "runtime_power_tests.rs"]
+mod power_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1364,5 +1693,81 @@ mod tests {
         assert_eq!(next_payload["active_command_id"], "second");
         assert_eq!(next_payload["cancellation_count"], 0);
         assert!(next_payload["terminal_reason"].is_null());
+    }
+
+    #[test]
+    fn input_timeout_uses_500ms_when_worker_unloaded_and_20ms_when_loaded() {
+        let mut runtime = RuntimeState::new(deployment());
+        assert_eq!(runtime.input_timeout(false), IDLE_UNLOADED_POLL_CEILING);
+        assert_eq!(runtime.input_timeout(false), Duration::from_millis(500));
+        assert_eq!(runtime.input_timeout(true), INPUT_POLL_CEILING);
+
+        runtime.pacer = Some(TtsPacer::new("cmd", InstantClock::default()));
+        assert!(runtime.input_timeout(true) <= INPUT_POLL_CEILING);
+    }
+
+    #[test]
+    fn unavailable_status_validates_for_cycle_clip_and_light_sleep() {
+        let mut runtime = RuntimeState::new(deployment());
+
+        runtime.set_unavailable("cycle_clip", false);
+        let (state, reason, detail) = current_voice_status(&runtime);
+        assert_eq!(state, VoiceState::Unavailable);
+        assert_eq!(reason, Some(VoiceReasonCode::VoiceNotReady));
+        assert_eq!(detail.as_deref(), Some("cycle_clip"));
+        validate_voice_status(&runtime.status(state, reason, detail)).unwrap();
+
+        runtime.set_unavailable("light_sleep", true);
+        let (state, reason, detail) = current_voice_status(&runtime);
+        assert_eq!(state, VoiceState::Unavailable);
+        assert_eq!(reason, Some(VoiceReasonCode::VoiceNotReady));
+        assert_eq!(detail.as_deref(), Some("light_sleep"));
+        validate_voice_status(&runtime.status(state, reason, detail)).unwrap();
+
+        runtime.clear_unavailable();
+        let (state, reason, detail) = current_voice_status(&runtime);
+        assert_eq!(state, VoiceState::Loading);
+        assert_eq!(reason, None);
+        assert_eq!(detail, None);
+        validate_voice_status(&runtime.status(state, reason, detail)).unwrap();
+    }
+
+    #[test]
+    fn unavailable_tts_rejection_detail_blocks_new_tts_and_validates_result() {
+        let mut runtime = RuntimeState::new(deployment());
+        assert_eq!(runtime.unavailable_tts_rejection_detail(), None);
+
+        runtime.set_unavailable("cycle_clip", false);
+        let cycle_detail = runtime.unavailable_tts_rejection_detail();
+        assert_eq!(cycle_detail.as_deref(), Some("cycle_clip"));
+        validate_result(&command_result(
+            &runtime.entity_id,
+            "550e8400-e29b-41d4-a716-446655440000",
+            TtsResultState::Rejected,
+            Some(VoiceReasonCode::VoiceNotReady),
+            cycle_detail,
+        ))
+        .unwrap();
+
+        runtime.set_unavailable("light_sleep", true);
+        let sleep_detail = runtime.unavailable_tts_rejection_detail();
+        assert_eq!(sleep_detail.as_deref(), Some("light_sleep"));
+        validate_result(&command_result(
+            &runtime.entity_id,
+            "550e8400-e29b-41d4-a716-446655440000",
+            TtsResultState::Rejected,
+            Some(VoiceReasonCode::VoiceNotReady),
+            sleep_detail,
+        ))
+        .unwrap();
+
+        runtime.clear_unavailable();
+        assert_eq!(runtime.unavailable_tts_rejection_detail(), None);
+
+        runtime.load_failed = true;
+        assert_eq!(
+            runtime.unavailable_tts_rejection_detail().as_deref(),
+            Some("voice engine is not ready")
+        );
     }
 }

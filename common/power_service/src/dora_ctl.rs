@@ -10,7 +10,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 mod cli;
 pub mod mock;
 
-pub use cli::DoraCliCtl;
+pub use cli::{
+    DoraCliCtl, DEFAULT_CLEAN_TIMEOUT, DEFAULT_LIST_TIMEOUT, DEFAULT_PARAM_RETRY_BACKOFF,
+    DEFAULT_PARAM_RETRY_TOTAL, DEFAULT_PARAM_SET_TIMEOUT, DEFAULT_START_TIMEOUT,
+    DEFAULT_STOP_EXTRA_TIMEOUT, DEFAULT_UP_TIMEOUT,
+};
 
 /// Single row emitted by `dora list --format json` (NDJSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,7 +497,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn param_set_fails_fast_on_non_transient_error_and_exhaustion() {
         let runner = Arc::new(FakeRunner::default());
         runner.push_err_exit(1, "unknown node foo");

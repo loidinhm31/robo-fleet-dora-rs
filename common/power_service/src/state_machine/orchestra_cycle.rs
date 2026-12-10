@@ -36,7 +36,7 @@ impl OrchestraPowerCoordinator {
                     },
                 };
                 // F6: Emit CycleClip ONLY AFTER Rover accepts StartCycleClip.
-                match self.rover_sink.send_command(&cmd).await {
+                match self.send_rover_command(&cmd).await {
                     Ok(reply) if reply.accepted => {
                         if let Some(handle) = &self.drain_handle {
                             handle.clear_cycle(entity_id, &cycle_id);
@@ -199,7 +199,7 @@ impl OrchestraPowerCoordinator {
                     reason: Some(PowerReason::StandbyCycle),
                     action: PowerAction::StopToStandby,
                 };
-                match self.rover_sink.send_command(&stop_cmd).await {
+                match self.send_rover_command(&stop_cmd).await {
                     Ok(reply) if reply.accepted => {
                         if let Some(handle) = &self.drain_handle {
                             if let Some(active_id) = current.active_cycle_id.as_deref() {
