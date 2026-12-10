@@ -164,9 +164,23 @@ Both containers use **host networking mode**. The workstation override also
 forces loopback Zenoh endpoints so the local amd64 stack avoids collisions with
 native dataflows on the default Zenoh TCP port.
 
-**Exposed Ports:**
-- `3030` - Socket.IO web UI (orchestra)
-- `7447` - Zenoh TCP (fallback)
+**Service ports** (host-networked containers; loopback-only power-service listeners are not browser endpoints):
+- `:3030` - Orchestra web bridge Socket.IO
+- `127.0.0.1:3031` / `127.0.0.1:3032` - Orchestra / Rover power-service HTTP and health
+- `:6013` / `:6014` - Orchestra / Rover Dora coordinators
+- `:7447` - Zenoh bridge TCP fallback
+- `:7448` - Workstation Zenoh bridge override
+- `:7449` - Power-service Zenoh
+
+### Standby Power Service (Rev 9 variant `a-alt`)
+
+Both profile entrypoints prepare their dataflow and then `exec /app/bin/power_service`; both Compose services use `init: true` and set `POWER_MANAGE_DAEMON=true` because they use distinct container daemons. The Orchestra coordinator uses `DORA_COORDINATOR_PORT=6013`, and Rover uses `DORA_COORDINATOR_PORT=6014`. The `docker-compose.workstation.yml` override connects both power-service Zenoh endpoints to `tcp/127.0.0.1:7449` to avoid collisions with native services.
+
+Compose persists power state in the named volumes `orchestra-power-state` and `rover-power-state`, mounted at `/var/lib/robo-fleet`; each service uses `/var/lib/robo-fleet/power-state.json` by default. To change that path, override `POWER_STATE_FILE` in the corresponding Compose service environment; exporting a host variable alone does not replace the hard-coded Compose value.
+
+The role health endpoints are `127.0.0.1:3031/health` (Orchestra) and `127.0.0.1:3032/health` (Rover). A healthy Rover in Standby returns `200 OK` when its dataflow is stopped; Orchestra remains healthy while its graph is running and no managed Rover is in Error. The Orchestra Compose healthcheck also validates recording storage and FFmpeg, so those checks can fail independently of power-service Standby health.
+
+The services prune old Dora run logs using `/app/scripts/prune-dora-out.sh`; the repository maintenance command is `./scripts/prune-dora-out.sh --keep 10` (use `--dry-run` to preview).
 
 ### Volume Mounts
 
