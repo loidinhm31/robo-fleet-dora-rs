@@ -120,9 +120,9 @@ make prune-dora-logs KEEP=10
 ```
 
 For the current Docker verification flow, prefer `docker ps`, container
-healthchecks, `docker top`, and `docker logs`. `dora list` is not a reliable
-
-in-container status probe for these images.
+healthchecks, `docker top`, and `docker logs`. Inside containers, `dora list`
+without `DORA_COORDINATOR_PORT=6013|6014` is unreliable; for Rover inspection
+use `DORA_COORDINATOR_PORT=6014 dora list --format json`.
 
 ## Standby Power Service (Rev 9 variant `a-alt`)
 
@@ -138,9 +138,9 @@ The Rover dataflow is stopped in Standby; Orchestra and its web bridge stay runn
 | `:7447` / `:7448` | Zenoh bridge TCP; `:7448` is the workstation override |
 | `:7449` | Power-service Zenoh link |
 
-Power-service settings include `POWER_ROLE`, `POWER_MANAGE_DAEMON`, `POWER_DATAFLOW_NAME`, `POWER_DATAFLOW_YAML`, `POWER_MANAGED_ROVERS` (comma-separated; Compose defaults to `rover-kiwi`), and `POWER_STATE_FILE` (native Make targets use distinct `XDG_STATE_HOME` files). `POWER_HTTP_PORT` defaults to `3031`/`3032`; `POWER_ZENOH_LISTEN` defaults to `tcp/0.0.0.0:7449` for Orchestra and `POWER_ZENOH_CONNECT` to `tcp/127.0.0.1:7449` for Rover. Other defaults: `POWER_PARTITION_WAKE_SECS=1800`, `POWER_CYCLE_CLIP_SECONDS=10` (1–60), `POWER_PRUNE_KEEP=10`, `POWER_PRUNE_SCRIPT=scripts/prune-dora-out.sh`, and `POWER_STOP_ON_EXIT=false` (native service default). Standby cycle interval defaults to 900 seconds, with a 300–86400-second accepted range; `SetCycleInterval` changes it at runtime—there is no cycle-interval environment variable. Orchestra passes `POWER_BOOT_MODE=standby` when persisted managed-rover state requires STT standby.
+Power-service settings include `POWER_ROLE`, `POWER_MANAGE_DAEMON`, `POWER_DATAFLOW_NAME`, `POWER_DATAFLOW_YAML`, `POWER_MANAGED_ROVERS` (comma-separated; Compose defaults to `rover-kiwi`), and `POWER_STATE_FILE` (native Make targets use distinct `XDG_STATE_HOME` files). `POWER_HTTP_PORT` defaults to `3031`/`3032`. PowerConfig binary Zenoh defaults are Orchestra `POWER_ZENOH_LISTEN=tcp/0.0.0.0:7449` and Rover `POWER_ZENOH_CONNECT=tcp/127.0.0.1:7449`; the binary `POWER_STOP_ON_EXIT` default is `false`. Native Make targets override both Zenoh endpoints to `tcp/127.0.0.1:7449` and set `POWER_STOP_ON_EXIT=true` for Orchestra (`false` for Rover). Workstation Docker Compose also defaults both power Zenoh endpoints to `tcp/127.0.0.1:7449`. Other defaults: `POWER_PARTITION_WAKE_SECS=1800`, `POWER_CYCLE_CLIP_SECONDS=10` (1–60), `POWER_PRUNE_KEEP=10`, and `POWER_PRUNE_SCRIPT=scripts/prune-dora-out.sh`. Standby cycle interval defaults to 900 seconds, with a 300–86400-second accepted range; `SetCycleInterval` changes it at runtime—there is no cycle-interval environment variable. Orchestra passes `POWER_BOOT_MODE=standby` when persisted managed-rover state requires STT standby.
 
-The Socket.IO contract is `power_command` (web bridge input), `power_state` (live/cached state), and `power_command_result` (result); gated commands may also emit `command_rejected`. Only the selected rover supports browser `set_light_sleep`, `set_standby`, and `wake`; other rover IDs receive `not_selected_rover` (OQ1). `SetCycleInterval` is allowed for a non-selected rover; cycle start/stop internals are not browser commands.
+The Socket.IO contract is `power_command` (web bridge input), `power_state` (live/cached state), and `power_command_result` (result); gated commands may also emit `command_rejected`. Only the selected rover supports browser `set_light_sleep`, `set_standby`, and `wake`; other rover IDs receive `not_selected_rover` (OQ1). The wire actions `set_cycle_interval` and `get_state` are also allowed for non-selected rover IDs; cycle start/stop internals are not browser commands.
 
 Native Make targets: `make run-power-orchestra` starts the managed daemon and Orchestra service; `make run-power-rover` connects Rover to it without daemon ownership. Use `POWER_STATE_FILE` to override each service’s persisted state path. Never run `dora down` for Standby; only the named Rover dataflow stops.
 
@@ -230,8 +230,8 @@ All node configuration is via environment variables in the dataflow YAML files. 
 
 ### Socket.IO Events
 
-**Web UI -> Backend**: `rover_command`, `tracking_command`, `camera_control`, `audio_control`, `tts_command`, `audio_stream`
-**Backend -> Web UI**: `video_frame` (JPEG), `tracked_detections`, `servo_telemetry`, `speech_transcription`, `performance_metrics`, `tracking_telemetry`
+**Web UI -> Backend**: `rover_command`, `tracking_command`, `camera_control`, `audio_control`, `tts_command`, `audio_stream`, `power_command`
+**Backend -> Web UI**: `video_frame` (JPEG), `tracked_detections`, `servo_telemetry`, `speech_transcription`, `performance_metrics`, `tracking_telemetry`, `power_state`, `power_command_result`, `command_rejected`
 
 ## References
 

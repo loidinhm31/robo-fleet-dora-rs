@@ -93,7 +93,7 @@ Snapshot date: 2026-12-10
 
 - `common/power_service` builds the `power_service` binary and library. Its configuration, `DoraCtl` CLI adapter, persistence, pruner, `state_machine`, Zenoh link, and HTTP server modules run the Orchestra coordinator and Rover service. Orchestra owns daemon startup, managed-rover state, cycle timers, and local HTTP/SSE; Rover owns its named dataflow, state publication, and partition auto-wake.
 - `robo_rover_lib/src/types/power_types.rs` defines power commands, snapshots, and Zenoh keys; `robo_rover_lib/src/types/speech_types.rs` includes `SttState::Standby`.
-- Dora `Event::ParamUpdate` handling for `power_mode=light|active` is implemented in the four Rover heavy nodes `gst-camera` (`kornia_capture`), `audio-capture`, `audio-playback`, and `edge-voice`, plus Orchestra `central-speech-recognizer`. `POWER_BOOT_MODE` start overrides configure `awake`, `cycle_clip`, or `standby`; nodes use them to avoid starting resources that should be unloaded.
+- Dora `Event::ParamUpdate` handles `power_mode=light|active` on the four Rover heavy nodes `gst-camera` (`kornia_capture`), `audio-capture`, `audio-playback`, and `edge-voice`. Orchestra's `central-speech-recognizer` handles `power_mode=standby|active`; its parser also recognizes `light`. `POWER_BOOT_MODE` start overrides configure `awake`, `cycle_clip`, or `standby`; nodes use them to avoid starting resources that should be unloaded.
 - `common/web_bridge/src/power_client.rs` handles Orchestra loopback HTTP/SSE; `cycle_clip.rs` handles periodic recordings. `main.rs` handles authenticated `power_command`, live/cached `power_state`, `power_command_result`, and gated-command rejection.
 - Both Docker workspaces package `power_service`; Compose uses separate power-state volumes and coordinator ports `6013`/`6014`. Entrypoints execute `/app/bin/power_service`; `/health` remains successful for a healthy Standby state.
 - The browser controls one selected rover for Light Sleep, Standby, and Wake; other-rover actions return `not_selected_rover` (OQ1).
@@ -102,4 +102,5 @@ Snapshot date: 2026-12-10
 
 - `ARCHITECTURE.md` is the main system reference.
 - `README.md` is the quick-start and feature entry point.
+- [Power UI wire contract](./contracts/power-ui-contract.md) documents browser power event schemas and selected-rover rules.
 - `SETUP_ENVIRONMENT.md` is the local dependency checklist.
