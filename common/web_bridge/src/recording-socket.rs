@@ -178,6 +178,16 @@ impl RecordingState {
         self.internal_results.lock().ok()?.remove(request_id)
     }
 
+    #[cfg(test)]
+    pub fn internal_results_len(&self) -> usize {
+        self.internal_results.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn internal_pending_len(&self) -> usize {
+        self.internal_pending.lock().map(|p| p.len()).unwrap_or(0)
+    }
+
     pub fn take(&self, request_id: &str) -> Option<PendingRequest> {
         self.pending.lock().ok()?.remove(request_id)
     }

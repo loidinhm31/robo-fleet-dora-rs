@@ -45,6 +45,7 @@ struct ActiveCycle {
     consumer_id: String,
     phase: CyclePhase,
     request_id: Option<String>,
+    stop_request_id: Option<String>,
     clip_duration: Duration,
     #[allow(dead_code)]
     started_at: Instant,
@@ -115,23 +116,50 @@ impl CycleClipManager {
     }
 
     pub fn shutdown(&self) {
-        let aborts: Vec<AbortHandle> = {
+        let (aborts, request_ids): (Vec<AbortHandle>, Vec<String>) = {
             let Ok(mut guard) = self.cycles.lock() else {
                 return;
             };
-            guard
-                .drain()
-                .filter_map(|(_, cycle)| match cycle.phase {
-                    CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
+            let mut aborts = Vec::new();
+            let mut request_ids = Vec::new();
+            for (_, cycle) in guard.drain() {
+                if let Some(id) = cycle.request_id {
+                    request_ids.push(id);
+                }
+                if let Some(id) = cycle.stop_request_id {
+                    request_ids.push(id);
+                }
+                match cycle.phase {
+                    CyclePhase::WaitingFirstFrame { replay_abort } => aborts.push(replay_abort),
                     CyclePhase::Recording {
                         stop_timer_abort, ..
-                    } => Some(stop_timer_abort),
-                    CyclePhase::Starting { .. } | CyclePhase::Stopping { .. } => None,
-                })
-                .collect()
+                    } => aborts.push(stop_timer_abort),
+                    CyclePhase::Starting { .. } | CyclePhase::Stopping { .. } => {}
+                }
+            }
+            (aborts, request_ids)
         };
         for abort in aborts {
             abort.abort();
+        }
+        for id in request_ids {
+            self.recording.release_internal(&id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_cycle(&self, entity_id: &str) -> bool {
+        self.cycles
+            .lock()
+            .is_ok_and(|cycles| cycles.contains_key(entity_id))
+    }
+
+    fn release_internal_ids(&self, request_id: Option<&str>, stop_request_id: Option<&str>) {
+        if let Some(id) = request_id {
+            self.recording.release_internal(id);
+        }
+        if let Some(id) = stop_request_id {
+            self.recording.release_internal(id);
         }
     }
 
@@ -148,6 +176,7 @@ impl CycleClipManager {
     fn start_cycle(&self, entity_id: &str, cycle_id: &str) {
         let mut stale_consumer_to_release: Option<String> = None;
         let mut stale_abort: Option<AbortHandle> = None;
+        let mut stale_request_ids: (Option<String>, Option<String>) = (None, None);
         {
             let Ok(mut cycles) = self.cycles.lock() else {
                 return;
@@ -159,6 +188,7 @@ impl CycleClipManager {
             }
             if let Some(old) = cycles.remove(entity_id) {
                 stale_consumer_to_release = Some(old.consumer_id);
+                stale_request_ids = (old.request_id, old.stop_request_id);
                 stale_abort = match old.phase {
                     CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
                     CyclePhase::Recording {
@@ -171,6 +201,10 @@ impl CycleClipManager {
         if let Some(abort) = stale_abort {
             abort.abort();
         }
+        self.release_internal_ids(
+            stale_request_ids.0.as_deref(),
+            stale_request_ids.1.as_deref(),
+        );
         if let Some(old_consumer) = stale_consumer_to_release {
             self.release_cycle_demand(&old_consumer);
         }
@@ -206,6 +240,7 @@ impl CycleClipManager {
         });
 
         let mut replace_abort = None;
+        let mut replace_request_ids: (Option<String>, Option<String>) = (None, None);
         if let Ok(mut cycles) = self.cycles.lock() {
             if let Some(old) = cycles.insert(
                 entity_id.to_owned(),
@@ -216,11 +251,13 @@ impl CycleClipManager {
                         replay_abort: replay_handle.abort_handle(),
                     },
                     request_id: None,
+                    stop_request_id: None,
                     clip_duration: self.clip_duration,
                     started_at: Instant::now(),
                     woken_mid_clip: false,
                 },
             ) {
+                replace_request_ids = (old.request_id, old.stop_request_id);
                 replace_abort = match old.phase {
                     CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
                     CyclePhase::Recording {
@@ -235,6 +272,10 @@ impl CycleClipManager {
         if let Some(abort) = replace_abort {
             abort.abort();
         }
+        self.release_internal_ids(
+            replace_request_ids.0.as_deref(),
+            replace_request_ids.1.as_deref(),
+        );
         info!(entity_id, cycle_id, "started CycleClip first-frame wait");
     }
 
@@ -290,7 +331,9 @@ impl CycleClipManager {
         };
 
         replay_abort.abort();
-        let _ = self.recording.admit_internal(&request_id);
+        if let Err(err) = self.recording.admit_internal(&request_id) {
+            warn!(entity_id, cycle_id, request_id = %request_id, %err, "failed to admit CycleClip Start command");
+        }
         let cmd = RecordingSessionCommand {
             protocol_version: RECORDING_PROTOCOL_VERSION,
             request_id: request_id.clone(),
@@ -336,17 +379,20 @@ impl CycleClipManager {
 
     pub fn on_recording_command_result(&self, result: &RecordingSessionCommandResult) {
         enum Outcome {
-            None,
+            MatchedNoop,
             Finish {
                 entity_id: String,
                 cycle_id: String,
                 consumer_id: String,
                 recording_id: Option<String>,
+                request_id: Option<String>,
+                stop_request_id: Option<String>,
                 detail: Option<String>,
             },
             StopMidWake {
                 entity_id: String,
                 recording_id: String,
+                stop_request_id: String,
             },
         }
 
@@ -355,7 +401,9 @@ impl CycleClipManager {
                 return;
             };
             let Some(entity_id) = cycles.iter().find_map(|(ent, c)| {
-                (c.request_id.as_deref() == Some(&result.request_id)).then(|| ent.clone())
+                (c.request_id.as_deref() == Some(&result.request_id)
+                    || c.stop_request_id.as_deref() == Some(&result.request_id))
+                .then(|| ent.clone())
             }) else {
                 return;
             };
@@ -379,13 +427,15 @@ impl CycleClipManager {
                         cycle_id: removed.cycle_id,
                         consumer_id: removed.consumer_id,
                         recording_id,
+                        request_id: removed.request_id,
+                        stop_request_id: removed.stop_request_id,
                         detail: result
                             .detail
                             .clone()
                             .or_else(|| Some("cycle_recording_rejected".to_string())),
                     }
                 } else {
-                    Outcome::None
+                    Outcome::MatchedNoop
                 }
             } else if let (CyclePhase::Starting { .. }, true, Some(rec_id)) = (
                 &cycle.phase,
@@ -393,12 +443,15 @@ impl CycleClipManager {
                 result.recording_id.as_ref(),
             ) {
                 let rec_id = rec_id.clone();
+                let stop_request_id = Uuid::new_v4().to_string();
+                cycle.stop_request_id = Some(stop_request_id.clone());
                 cycle.phase = CyclePhase::Stopping {
                     recording_id: rec_id.clone(),
                 };
                 Outcome::StopMidWake {
                     entity_id,
                     recording_id: rec_id,
+                    stop_request_id,
                 }
             } else {
                 if let (CyclePhase::Starting { known_recording_id }, Some(rec_id)) =
@@ -406,27 +459,33 @@ impl CycleClipManager {
                 {
                     *known_recording_id = Some(rec_id.clone());
                 }
-                Outcome::None
+                Outcome::MatchedNoop
             }
         };
 
+        self.recording.release_internal(&result.request_id);
+
         match outcome {
-            Outcome::None => {}
+            Outcome::MatchedNoop => {}
             Outcome::Finish {
                 entity_id,
                 cycle_id,
                 consumer_id,
                 recording_id,
+                request_id,
+                stop_request_id,
                 detail,
             } => {
+                self.release_internal_ids(request_id.as_deref(), stop_request_id.as_deref());
                 self.release_cycle_demand(&consumer_id);
                 self.spawn_notify_cycle_done(&entity_id, &cycle_id, recording_id, false, detail);
             }
             Outcome::StopMidWake {
                 entity_id,
                 recording_id,
+                stop_request_id,
             } => {
-                self.enqueue_cycle_stop(&entity_id, &recording_id);
+                self.enqueue_cycle_stop(&entity_id, &recording_id, stop_request_id);
             }
         }
     }
@@ -437,12 +496,15 @@ impl CycleClipManager {
             EnqueueStop {
                 entity_id: String,
                 recording_id: String,
+                stop_request_id: String,
             },
             Terminal {
                 entity_id: String,
                 cycle_id: String,
                 consumer_id: String,
                 recording_id: String,
+                request_id: Option<String>,
+                stop_request_id: Option<String>,
                 succeeded: bool,
                 detail: Option<String>,
                 abort: Option<AbortHandle>,
@@ -458,6 +520,7 @@ impl CycleClipManager {
             };
 
             let matches_cycle = cycle.request_id.as_deref() == Some(&status.request_id)
+                || cycle.stop_request_id.as_deref() == Some(&status.request_id)
                 || match &cycle.phase {
                     CyclePhase::Starting { known_recording_id } => {
                         known_recording_id.as_deref() == Some(&status.recording_id)
@@ -475,12 +538,15 @@ impl CycleClipManager {
                     if let CyclePhase::Starting { known_recording_id } = &mut cycle.phase {
                         *known_recording_id = Some(status.recording_id.clone());
                         if cycle.woken_mid_clip {
+                            let stop_request_id = Uuid::new_v4().to_string();
+                            cycle.stop_request_id = Some(stop_request_id.clone());
                             cycle.phase = CyclePhase::Stopping {
                                 recording_id: status.recording_id.clone(),
                             };
                             Action::EnqueueStop {
                                 entity_id: status.entity_id.clone(),
                                 recording_id: status.recording_id.clone(),
+                                stop_request_id,
                             }
                         } else {
                             Action::None
@@ -492,12 +558,15 @@ impl CycleClipManager {
                 RecordingSessionState::Recording => {
                     if matches!(cycle.phase, CyclePhase::Starting { .. }) {
                         if cycle.woken_mid_clip {
+                            let stop_request_id = Uuid::new_v4().to_string();
+                            cycle.stop_request_id = Some(stop_request_id.clone());
                             cycle.phase = CyclePhase::Stopping {
                                 recording_id: status.recording_id.clone(),
                             };
                             Action::EnqueueStop {
                                 entity_id: status.entity_id.clone(),
                                 recording_id: status.recording_id.clone(),
+                                stop_request_id,
                             }
                         } else {
                             // F1: Arm local clip_seconds timer on FIRST Recording status.
@@ -563,6 +632,8 @@ impl CycleClipManager {
                         cycle_id: removed.cycle_id,
                         consumer_id: removed.consumer_id,
                         recording_id: status.recording_id.clone(),
+                        request_id: removed.request_id,
+                        stop_request_id: removed.stop_request_id,
                         succeeded,
                         detail,
                         abort,
@@ -576,14 +647,17 @@ impl CycleClipManager {
             Action::EnqueueStop {
                 entity_id,
                 recording_id,
+                stop_request_id,
             } => {
-                self.enqueue_cycle_stop(&entity_id, &recording_id);
+                self.enqueue_cycle_stop(&entity_id, &recording_id, stop_request_id);
             }
             Action::Terminal {
                 entity_id,
                 cycle_id,
                 consumer_id,
                 recording_id,
+                request_id,
+                stop_request_id,
                 succeeded,
                 detail,
                 abort,
@@ -591,6 +665,7 @@ impl CycleClipManager {
                 if let Some(abort) = abort {
                     abort.abort();
                 }
+                self.release_internal_ids(request_id.as_deref(), stop_request_id.as_deref());
                 self.release_cycle_demand(&consumer_id);
                 self.spawn_notify_cycle_done(
                     &entity_id,
@@ -623,6 +698,10 @@ impl CycleClipManager {
                 entity_id,
                 cycle_id, "CycleClip timed out waiting for first video_frame"
             );
+            self.release_internal_ids(
+                cycle.request_id.as_deref(),
+                cycle.stop_request_id.as_deref(),
+            );
             self.release_cycle_demand(&cycle.consumer_id);
             let req = CycleClipDoneRequest {
                 protocol_version: POWER_PROTOCOL_VERSION,
@@ -640,7 +719,7 @@ impl CycleClipManager {
     }
 
     fn on_clip_timer_expired(&self, entity_id: &str, cycle_id: &str, recording_id: &str) {
-        let should_stop = {
+        let stop_request_id = {
             let Ok(mut cycles) = self.cycles.lock() else {
                 return;
             };
@@ -656,20 +735,22 @@ impl CycleClipManager {
                     } if active_rec == recording_id
                 );
             if matches_recording {
+                let stop_req_id = Uuid::new_v4().to_string();
+                cycle.stop_request_id = Some(stop_req_id.clone());
                 cycle.phase = CyclePhase::Stopping {
                     recording_id: recording_id.to_owned(),
                 };
-                true
+                Some(stop_req_id)
             } else {
-                false
+                None
             }
         };
-        if should_stop {
+        if let Some(stop_req_id) = stop_request_id {
             info!(
                 entity_id,
                 cycle_id, recording_id, "CycleClip local timer expired; enqueueing Stop"
             );
-            self.enqueue_cycle_stop(entity_id, recording_id);
+            self.enqueue_cycle_stop(entity_id, recording_id, stop_req_id);
         }
     }
 
@@ -679,10 +760,13 @@ impl CycleClipManager {
             AbortWaiting {
                 cycle_id: String,
                 consumer_id: String,
+                request_id: Option<String>,
+                stop_request_id: Option<String>,
                 replay_abort: AbortHandle,
             },
             EnqueueStop {
                 recording_id: String,
+                stop_request_id: String,
                 stop_timer_abort: Option<AbortHandle>,
             },
         }
@@ -704,16 +788,21 @@ impl CycleClipManager {
                     ExitAction::AbortWaiting {
                         cycle_id: removed.cycle_id,
                         consumer_id: removed.consumer_id,
+                        request_id: removed.request_id,
+                        stop_request_id: removed.stop_request_id,
                         replay_abort,
                     }
                 }
                 CyclePhase::Starting { known_recording_id } => {
                     if let Some(rec_id) = known_recording_id.clone() {
+                        let stop_request_id = Uuid::new_v4().to_string();
+                        cycle.stop_request_id = Some(stop_request_id.clone());
                         cycle.phase = CyclePhase::Stopping {
                             recording_id: rec_id.clone(),
                         };
                         ExitAction::EnqueueStop {
                             recording_id: rec_id,
+                            stop_request_id,
                             stop_timer_abort: None,
                         }
                     } else {
@@ -722,6 +811,8 @@ impl CycleClipManager {
                 }
                 CyclePhase::Recording { recording_id, .. } => {
                     let rec_id = recording_id.clone();
+                    let stop_request_id = Uuid::new_v4().to_string();
+                    cycle.stop_request_id = Some(stop_request_id.clone());
                     let old = std::mem::replace(
                         &mut cycle.phase,
                         CyclePhase::Stopping {
@@ -736,6 +827,7 @@ impl CycleClipManager {
                     };
                     ExitAction::EnqueueStop {
                         recording_id: rec_id,
+                        stop_request_id,
                         stop_timer_abort: Some(stop_timer_abort),
                     }
                 }
@@ -748,9 +840,12 @@ impl CycleClipManager {
             ExitAction::AbortWaiting {
                 cycle_id,
                 consumer_id,
+                request_id,
+                stop_request_id,
                 replay_abort,
             } => {
                 replay_abort.abort();
+                self.release_internal_ids(request_id.as_deref(), stop_request_id.as_deref());
                 self.release_cycle_demand(&consumer_id);
                 self.spawn_notify_cycle_done(
                     entity_id,
@@ -762,19 +857,30 @@ impl CycleClipManager {
             }
             ExitAction::EnqueueStop {
                 recording_id,
+                stop_request_id,
                 stop_timer_abort,
             } => {
                 if let Some(abort) = stop_timer_abort {
                     abort.abort();
                 }
-                self.enqueue_cycle_stop(entity_id, &recording_id);
+                self.enqueue_cycle_stop(entity_id, &recording_id, stop_request_id);
             }
         }
     }
 
-    fn enqueue_cycle_stop(&self, entity_id: &str, recording_id: &str) {
-        let stop_req_id = Uuid::new_v4().to_string();
-        let _ = self.recording.admit_internal(&stop_req_id);
+    fn enqueue_cycle_stop(&self, entity_id: &str, recording_id: &str, stop_req_id: String) {
+        if let Err(err) = self.recording.admit_internal(&stop_req_id) {
+            warn!(entity_id, recording_id, stop_request_id = %stop_req_id, %err, "failed to admit CycleClip Stop command");
+        }
+        let still_stopping = self.cycles.lock().is_ok_and(|cycles| {
+            cycles
+                .get(entity_id)
+                .is_some_and(|c| c.stop_request_id.as_deref() == Some(&stop_req_id))
+        });
+        if !still_stopping {
+            self.recording.release_internal(&stop_req_id);
+            return;
+        }
         let cmd = RecordingSessionCommand {
             protocol_version: RECORDING_PROTOCOL_VERSION,
             request_id: stop_req_id.clone(),
@@ -1001,14 +1107,17 @@ mod tests {
         );
 
         let rec_id = Uuid::new_v4().to_string();
-        manager.on_recording_command_result(&RecordingSessionCommandResult {
+        let start_result = RecordingSessionCommandResult {
             protocol_version: RECORDING_PROTOCOL_VERSION,
             request_id: start_cmd.request_id.clone(),
             accepted: true,
             recording_id: Some(rec_id.clone()),
             reason_code: None,
             detail: None,
-        });
+        };
+        assert!(recording.complete_internal(&start_result));
+        manager.on_recording_command_result(&start_result);
+        assert_eq!(recording.internal_results_len(), 0);
 
         // First Recording status arms local clip timer (even with duration_ms == 0).
         manager.on_recording_status(&RecordingSessionStatus {
@@ -1040,6 +1149,17 @@ mod tests {
                 recording_id: rec_id.clone()
             }
         );
+        let stop_result = RecordingSessionCommandResult {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: stop_cmd.request_id.clone(),
+            accepted: true,
+            recording_id: Some(rec_id.clone()),
+            reason_code: None,
+            detail: None,
+        };
+        assert!(recording.complete_internal(&stop_result));
+        manager.on_recording_command_result(&stop_result);
+        assert_eq!(recording.internal_results_len(), 0);
 
         // cycle-done MUST NOT fire before terminal status.
         assert!(done_rx.try_recv().is_err());
@@ -1068,6 +1188,9 @@ mod tests {
             .lock()
             .unwrap()
             .has_demand("rover-kiwi", MediaResource::Camera));
+        assert!(!manager.has_active_cycle("rover-kiwi"));
+        assert_eq!(recording.internal_results_len(), 0);
+        assert_eq!(recording.internal_pending_len(), 0);
 
         manager.shutdown();
         server_handle.abort();
@@ -1114,6 +1237,9 @@ mod tests {
             .lock()
             .unwrap()
             .has_demand("rover-kiwi", MediaResource::Camera));
+        assert!(!manager.has_active_cycle("rover-kiwi"));
+        assert_eq!(recording.internal_results_len(), 0);
+        assert_eq!(recording.internal_pending_len(), 0);
 
         manager.shutdown();
         server_handle.abort();
@@ -1189,6 +1315,17 @@ mod tests {
                 recording_id: rec_id.clone()
             }
         );
+        let stop_result = RecordingSessionCommandResult {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: stop_cmd.request_id.clone(),
+            accepted: true,
+            recording_id: Some(rec_id.clone()),
+            reason_code: None,
+            detail: None,
+        };
+        assert!(recording.complete_internal(&stop_result));
+        manager.on_recording_command_result(&stop_result);
+        assert_eq!(recording.internal_results_len(), 0);
         assert!(done_rx.try_recv().is_err());
         assert!(media_registry
             .lock()
@@ -1217,6 +1354,114 @@ mod tests {
             .lock()
             .unwrap()
             .has_demand("rover-kiwi", MediaResource::Camera));
+        assert!(!manager.has_active_cycle("rover-kiwi"));
+        assert_eq!(recording.internal_results_len(), 0);
+        assert_eq!(recording.internal_pending_len(), 0);
+
+        manager.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cycle_clip_stopping_not_found_aborts_cleanly_releases_demand_and_clears_internal_results(
+    ) {
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (base_url, server_handle) = spawn_cycle_done_server(done_tx).await;
+
+        let power_client = Arc::new(PowerClient::with_base_url(base_url));
+        let recording = RecordingState::from_env();
+        let media_registry = Arc::new(Mutex::new(MediaDemandRegistry::default()));
+        let media_queue = Arc::new(Mutex::new(Vec::new()));
+        let media_notify = Arc::new(Notify::new());
+
+        let manager = CycleClipManager::new(
+            power_client,
+            recording.clone(),
+            media_registry.clone(),
+            media_queue,
+            media_notify,
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        );
+
+        manager.on_power_state(&cycle_snapshot(
+            "rover-kiwi",
+            PowerMode::CycleClip,
+            Some("cycle-not-found"),
+        ));
+        manager.on_video_frame("rover-kiwi");
+        let start_cmd = recording.next_command().unwrap().command;
+        let rec_id = Uuid::new_v4().to_string();
+        let start_result = RecordingSessionCommandResult {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: start_cmd.request_id.clone(),
+            accepted: true,
+            recording_id: Some(rec_id.clone()),
+            reason_code: None,
+            detail: None,
+        };
+        assert!(recording.complete_internal(&start_result));
+        manager.on_recording_command_result(&start_result);
+        assert_eq!(recording.internal_results_len(), 0);
+
+        manager.on_recording_status(&RecordingSessionStatus {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: start_cmd.request_id,
+            recording_id: rec_id.clone(),
+            entity_id: "rover-kiwi".into(),
+            state: RecordingSessionState::Recording,
+            started_at_ms: Some(1_000),
+            duration_ms: 0,
+            bytes_written: 0,
+            reason_code: None,
+        });
+
+        let stop_cmd = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(queued) = recording.next_command() {
+                    return queued.command;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("local clip timer must enqueue Stop");
+        assert!(manager.has_active_cycle("rover-kiwi"));
+
+        // Recorder rejects Stop with NotFound -> CycleClipManager must match stop_request_id,
+        // abort cleanly, release demand, clear active cycle, POST /cycle-done, and leak 0 internal_results.
+        let stop_not_found = RecordingSessionCommandResult {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: stop_cmd.request_id,
+            accepted: false,
+            recording_id: Some(rec_id.clone()),
+            reason_code: Some(RecordingReasonCode::NotFound),
+            detail: Some("recording already exited".into()),
+        };
+        assert!(recording.complete_internal(&stop_not_found));
+        manager.on_recording_command_result(&stop_not_found);
+
+        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.entity_id, "rover-kiwi");
+        assert_eq!(done.cycle_id, "cycle-not-found");
+        assert_eq!(done.recording_id.as_deref(), Some(rec_id.as_str()));
+        assert!(!done.succeeded);
+        assert_eq!(done.detail.as_deref(), Some("recording already exited"));
+
+        assert!(!manager.has_active_cycle("rover-kiwi"));
+        for res in [
+            MediaResource::Camera,
+            MediaResource::Jpeg,
+            MediaResource::Microphone,
+        ] {
+            assert!(!media_registry.lock().unwrap().has_demand("rover-kiwi", res));
+        }
+        assert_eq!(recording.internal_results_len(), 0);
+        assert_eq!(recording.internal_pending_len(), 0);
 
         manager.shutdown();
         server_handle.abort();

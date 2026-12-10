@@ -70,6 +70,7 @@ pub struct PowerClient {
     base_url: String,
     states: Arc<RwLock<HashMap<String, PowerStateSnapshot>>>,
     pre_stopping_entities: Arc<RwLock<HashSet<String>>>,
+    transition_tx: RwLock<Option<mpsc::UnboundedSender<PowerStateTransition>>>,
     cmd_timeout: Duration,
 }
 
@@ -93,7 +94,14 @@ impl PowerClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             states: Arc::new(RwLock::new(HashMap::new())),
             pre_stopping_entities: Arc::new(RwLock::new(HashSet::new())),
+            transition_tx: RwLock::new(None),
             cmd_timeout: POWER_CMD_TIMEOUT,
+        }
+    }
+
+    pub fn set_transition_sender(&self, tx: mpsc::UnboundedSender<PowerStateTransition>) {
+        if let Ok(mut guard) = self.transition_tx.write() {
+            *guard = Some(tx);
         }
     }
 
@@ -142,13 +150,50 @@ impl PowerClient {
             .and_then(|guard| guard.get(entity_id).map(|snap| snap.mode))
     }
 
-    pub fn update_cached_snapshot(&self, snapshot: PowerStateSnapshot) -> Option<PowerMode> {
-        let Ok(mut guard) = self.states.write() else {
-            return None;
+    /// Atomically apply a validated snapshot if monotonic (`boot_id` changed or `updated_at_ms >= existing`)
+    /// and emit a `PowerStateTransition` when `mode` or `active_cycle_id` changes.
+    pub fn apply_snapshot(&self, snapshot: PowerStateSnapshot) -> bool {
+        let transition = {
+            let Ok(mut guard) = self.states.write() else {
+                return false;
+            };
+            if let Some(existing) = guard.get(&snapshot.entity_id) {
+                if existing.boot_id == snapshot.boot_id
+                    && snapshot.updated_at_ms < existing.updated_at_ms
+                {
+                    debug!(
+                        entity_id = %snapshot.entity_id,
+                        existing_updated_at_ms = existing.updated_at_ms,
+                        incoming_updated_at_ms = snapshot.updated_at_ms,
+                        "ignoring stale power state snapshot"
+                    );
+                    return false;
+                }
+            }
+            let previous = guard.insert(snapshot.entity_id.clone(), snapshot.clone());
+            let previous_mode = previous.as_ref().map(|prev| prev.mode);
+            let previous_active_cycle_id = previous
+                .as_ref()
+                .and_then(|prev| prev.active_cycle_id.as_deref());
+            let changed = previous_mode != Some(snapshot.mode)
+                || previous_active_cycle_id != snapshot.active_cycle_id.as_deref();
+            changed.then_some(PowerStateTransition {
+                previous_mode,
+                snapshot,
+            })
         };
-        guard
-            .insert(snapshot.entity_id.clone(), snapshot)
-            .map(|prev| prev.mode)
+
+        if let Some(transition) = transition {
+            let sender = self
+                .transition_tx
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(tx) = sender {
+                let _ = tx.send(transition);
+            }
+        }
+        true
     }
 
     pub fn is_rover_command_blocked(
@@ -214,7 +259,7 @@ impl PowerClient {
                 warn!(entity_id = %snap.entity_id, %err, "ignoring invalid power state snapshot");
                 continue;
             }
-            self.update_cached_snapshot(snap.clone());
+            self.apply_snapshot(snap.clone());
         }
         Ok(snapshots)
     }
@@ -237,7 +282,7 @@ impl PowerClient {
         if let Ok(reply) = serde_json::from_slice::<PowerCommandReply>(&body) {
             if let Some(snap) = &reply.snapshot {
                 if snap.validate().is_ok() {
-                    self.update_cached_snapshot(snap.clone());
+                    self.apply_snapshot(snap.clone());
                 }
             }
             return Ok(reply);
@@ -268,7 +313,7 @@ impl PowerClient {
         if let Ok(reply) = serde_json::from_slice::<PowerCommandReply>(&body) {
             if let Some(snap) = &reply.snapshot {
                 if snap.validate().is_ok() {
-                    self.update_cached_snapshot(snap.clone());
+                    self.apply_snapshot(snap.clone());
                 }
             }
             return Ok(reply);
@@ -283,6 +328,7 @@ impl PowerClient {
         transition_tx: mpsc::UnboundedSender<PowerStateTransition>,
         on_snapshot: Arc<dyn Fn(&PowerStateSnapshot) + Send + Sync>,
     ) -> JoinHandle<()> {
+        self.set_transition_sender(transition_tx);
         tokio::spawn(async move {
             let mut backoff = SSE_RECONNECT_INITIAL;
             let url = format!("{}/v1/power/events", self.base_url);
@@ -308,13 +354,9 @@ impl PowerClient {
                                             warn!(%err, "ignoring invalid SSE power_state snapshot");
                                             continue;
                                         }
-                                        let previous_mode =
-                                            self.update_cached_snapshot(snap.clone());
-                                        on_snapshot(&snap);
-                                        let _ = transition_tx.send(PowerStateTransition {
-                                            previous_mode,
-                                            snapshot: snap,
-                                        });
+                                        if self.apply_snapshot(snap.clone()) {
+                                            on_snapshot(&snap);
+                                        }
                                     }
                                 }
                                 Ok(None) => {
@@ -387,13 +429,14 @@ fn take_next_sse_snapshot(buf: &mut String) -> Option<PowerStateSnapshot> {
         let is_power_event = matches!(event_name.as_deref(), Some("power_state") | None);
         if is_power_event && !data_lines.is_empty() {
             let json = data_lines.join("\n");
-            let parsed = serde_json::from_str::<PowerStateSnapshot>(&json);
-            buf.drain(..search_from);
-            match parsed {
-                Ok(snap) => return Some(snap),
+            match serde_json::from_str::<PowerStateSnapshot>(&json) {
+                Ok(snap) => {
+                    buf.drain(..search_from);
+                    return Some(snap);
+                }
                 Err(err) => {
                     warn!(%err, "failed to parse SSE power_state payload");
-                    return None;
+                    continue;
                 }
             }
         }
@@ -582,14 +625,14 @@ mod tests {
         assert!(client.check_command_allowed("rover-kiwi").is_ok());
 
         // LightSleep allows scheduled recordings while blocking manual commands.
-        client.update_cached_snapshot(sample_snapshot("rover-kiwi", PowerMode::LightSleep));
+        assert!(client.apply_snapshot(sample_snapshot("rover-kiwi", PowerMode::LightSleep)));
         assert_eq!(
             client.check_command_allowed("rover-kiwi"),
             Err(PowerReasonCode::RoverInLightSleep)
         );
         assert!(!client.is_standby_for_schedule("rover-kiwi"));
 
-        client.update_cached_snapshot(sample_snapshot("rover-kiwi", PowerMode::Standby));
+        assert!(client.apply_snapshot(sample_snapshot("rover-kiwi", PowerMode::Standby)));
         assert!(client.is_standby_for_schedule("rover-kiwi"));
     }
 
@@ -634,19 +677,26 @@ mod tests {
             }),
         );
 
-        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.snapshot.mode, PowerMode::Active);
+        // Initial SSE snapshot matches already-fetched Active state: broadcasts without duplicate transition.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen_broadcasts.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial SSE event must broadcast");
 
         // Wait for reconnect attempt (>= 1s backoff).
-        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.snapshot.mode, PowerMode::Active);
-        assert!(state.sse_connects.load(Ordering::SeqCst) >= 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while seen_broadcasts.load(Ordering::SeqCst) < 2
+                || state.sse_connects.load(Ordering::SeqCst) < 2
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("SSE reconnect must deliver second Active snapshot");
+        assert!(rx.try_recv().is_err());
 
         let reply = client
             .send_command(&PowerCommandRequest {
@@ -667,8 +717,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(transition.previous_mode, Some(PowerMode::Active));
         assert_eq!(transition.snapshot.mode, PowerMode::Standby);
-        assert!(seen_broadcasts.load(Ordering::SeqCst) >= 3);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen_broadcasts.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SSE must broadcast Standby snapshot");
+        assert!(rx.try_recv().is_err());
 
         let done_reply = client
             .notify_cycle_done(&CycleClipDoneRequest {
@@ -696,5 +754,217 @@ mod tests {
 
         sse_handle.abort();
         server_handle.abort();
+    }
+
+    #[test]
+    fn apply_snapshot_enforces_boot_id_and_updated_at_monotonicity() {
+        let client = PowerClient::with_base_url("http://127.0.0.1:3031");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        client.set_transition_sender(tx);
+
+        let boot_1 = Uuid::new_v4().to_string();
+        let boot_2 = Uuid::new_v4().to_string();
+
+        let mut initial = sample_snapshot("rover-kiwi", PowerMode::Standby);
+        initial.boot_id = Some(boot_1.clone());
+        initial.updated_at_ms = 2_000;
+        assert!(client.apply_snapshot(initial));
+        let first_tx = rx.try_recv().expect("initial snapshot emits transition");
+        assert_eq!(first_tx.previous_mode, None);
+        assert_eq!(first_tx.snapshot.mode, PowerMode::Standby);
+
+        // Stale snapshot (same boot_id, older updated_at_ms) must be rejected.
+        let mut stale = sample_snapshot("rover-kiwi", PowerMode::Active);
+        stale.boot_id = Some(boot_1.clone());
+        stale.updated_at_ms = 1_999;
+        assert!(!client.apply_snapshot(stale));
+        assert_eq!(client.cached_mode("rover-kiwi"), Some(PowerMode::Standby));
+        assert_eq!(
+            client.cached_snapshot("rover-kiwi").unwrap().updated_at_ms,
+            2_000
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Equal updated_at_ms on same boot_id is accepted.
+        let mut equal_ts = sample_snapshot("rover-kiwi", PowerMode::Active);
+        equal_ts.boot_id = Some(boot_1.clone());
+        equal_ts.updated_at_ms = 2_000;
+        assert!(client.apply_snapshot(equal_ts));
+        assert_eq!(client.cached_mode("rover-kiwi"), Some(PowerMode::Active));
+        let second_tx = rx.try_recv().expect("mode change emits transition");
+        assert_eq!(second_tx.previous_mode, Some(PowerMode::Standby));
+        assert_eq!(second_tx.snapshot.mode, PowerMode::Active);
+
+        // Newer updated_at_ms on same boot_id is accepted; same mode + same active_cycle_id emits no transition.
+        let mut newer_same_mode = sample_snapshot("rover-kiwi", PowerMode::Active);
+        newer_same_mode.boot_id = Some(boot_1);
+        newer_same_mode.updated_at_ms = 2_500;
+        assert!(client.apply_snapshot(newer_same_mode));
+        assert_eq!(
+            client.cached_snapshot("rover-kiwi").unwrap().updated_at_ms,
+            2_500
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Different boot_id is accepted even with older updated_at_ms.
+        let mut new_boot = sample_snapshot("rover-kiwi", PowerMode::LightSleep);
+        new_boot.boot_id = Some(boot_2.clone());
+        new_boot.updated_at_ms = 500;
+        assert!(client.apply_snapshot(new_boot));
+        let cached = client.cached_snapshot("rover-kiwi").unwrap();
+        assert_eq!(cached.mode, PowerMode::LightSleep);
+        assert_eq!(cached.boot_id.as_deref(), Some(boot_2.as_str()));
+        assert_eq!(cached.updated_at_ms, 500);
+        let third_tx = rx
+            .try_recv()
+            .expect("new boot mode change emits transition");
+        assert_eq!(third_tx.previous_mode, Some(PowerMode::Active));
+        assert_eq!(third_tx.snapshot.mode, PowerMode::LightSleep);
+    }
+
+    #[tokio::test]
+    async fn wake_http_reply_before_sse_emits_single_transition() {
+        let (sse_tx, _) = broadcast::channel(16);
+        let boot_id = Uuid::new_v4().to_string();
+        let mut standby = sample_snapshot("rover-kiwi", PowerMode::Standby);
+        standby.boot_id = Some(boot_id.clone());
+        standby.updated_at_ms = 1_000;
+
+        let shared_snap = Arc::new(RwLock::new(standby.clone()));
+        let app = Router::new()
+            .route(
+                "/v1/power/cmd",
+                post({
+                    let shared_snap = shared_snap.clone();
+                    let sse_tx = sse_tx.clone();
+                    move |Json(req): Json<PowerCommandRequest>| {
+                        let shared_snap = shared_snap.clone();
+                        let sse_tx = sse_tx.clone();
+                        async move {
+                            let mut active = shared_snap.read().unwrap().clone();
+                            active.mode = PowerMode::Active;
+                            active.updated_at_ms = 2_000;
+                            *shared_snap.write().unwrap() = active.clone();
+                            // Delay SSE delivery so HTTP reply arrives first.
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let _ = sse_tx.send(active);
+                            });
+                            let snap = shared_snap.read().unwrap().clone();
+                            Json(PowerCommandReply {
+                                protocol_version: POWER_PROTOCOL_VERSION,
+                                request_id: req.request_id,
+                                accepted: true,
+                                reason_code: None,
+                                detail: None,
+                                snapshot: Some(snap),
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/power/events",
+                get({
+                    let sse_tx = sse_tx.clone();
+                    move || {
+                        let mut rx = sse_tx.subscribe();
+                        async move {
+                            let (read_half, mut write_half) = tokio::io::duplex(4096);
+                            tokio::spawn(async move {
+                                while let Ok(snap) = rx.recv().await {
+                                    let line = format!(
+                                        "event: power_state\ndata: {}\n\n",
+                                        serde_json::to_string(&snap).unwrap()
+                                    );
+                                    if write_half.write_all(line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                Body::from_stream(ReaderStream::new(read_half)),
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Arc::new(PowerClient::with_base_url(format!("http://{addr}")));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let seen_sse = Arc::new(AtomicUsize::new(0));
+        let seen_sse_clone = seen_sse.clone();
+        let sse_handle = client.clone().spawn_power_event_listener(
+            tx,
+            Arc::new(move |_| {
+                seen_sse_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert!(client.apply_snapshot(standby));
+        let initial_tx = rx.recv().await.unwrap();
+        assert_eq!(initial_tx.snapshot.mode, PowerMode::Standby);
+
+        // Wait briefly for SSE subscription to attach before Wake.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let reply = client
+            .send_command(&PowerCommandRequest {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                entity_id: "rover-kiwi".into(),
+                reason: Some(PowerReason::Manual),
+                action: PowerAction::Wake,
+            })
+            .await
+            .unwrap();
+        assert!(reply.accepted);
+        assert_eq!(client.cached_mode("rover-kiwi"), Some(PowerMode::Active));
+
+        // Transition emitted immediately from HTTP reply with previous_mode = Some(Standby).
+        let wake_tx = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake_tx.previous_mode, Some(PowerMode::Standby));
+        assert_eq!(wake_tx.snapshot.mode, PowerMode::Active);
+
+        // Wait for delayed SSE Active snapshot to arrive and be observed by on_snapshot.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen_sse.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delayed SSE Active snapshot must arrive");
+
+        // Duplicate SSE Active event must NOT emit a second PowerStateTransition.
+        assert!(rx.try_recv().is_err());
+
+        sse_handle.abort();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn take_next_sse_snapshot_recovers_after_malformed_block_in_same_chunk() {
+        let valid = sample_snapshot("rover-kiwi", PowerMode::CycleClip);
+        let valid_json = serde_json::to_string(&valid).unwrap();
+        let mut buf = format!(
+            ":keepalive\n\nevent: power_state\ndata: {{malformed json\n\nevent: power_state\ndata: {valid_json}\n\nevent: power_state\ndata: {{\"partial\""
+        );
+
+        let parsed = take_next_sse_snapshot(&mut buf)
+            .expect("trailing valid event in same chunk must parse immediately");
+        assert_eq!(parsed.entity_id, "rover-kiwi");
+        assert_eq!(parsed.mode, PowerMode::CycleClip);
+        assert_eq!(buf, "event: power_state\ndata: {\"partial\"");
+        assert!(take_next_sse_snapshot(&mut buf).is_none());
     }
 }
