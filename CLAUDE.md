@@ -64,27 +64,28 @@ docker compose \
 
 ### Web UI
 
-The external web UI checkout is `/home/loidinh/WS/glean-hub/embed-app/robo-control-app` (a **Turborepo pnpm monorepo**):
+The external web UI checkout is `/home/loidinh/WS/glean-hub/embed-app/robo-control-app`, a single pnpm package (`@robo-fleet/app`) built with Vite and React, not a Turborepo monorepo:
 
 ```
-apps/web/       - Vite browser app (port 25010)
-apps/native/    - Tauri v2 desktop app (port 1420)
-packages/ui/    - Shared React components (Atomic Design: atoms/molecules/organisms/features/templates/pages)
-packages/shared/ - Pure TypeScript types (zero deps)
+src/
+├── components/
+├── hooks/
+├── shared/types/
+├── embed/
+└── standalone/
 ```
 
 ```bash
 cd /home/loidinh/WS/glean-hub/embed-app/robo-control-app
 pnpm install
-pnpm dev          # All apps
-pnpm dev:web      # Web only (http://localhost:25010)
-pnpm dev:native   # Tauri only (http://localhost:1420)
+pnpm dev          # http://localhost:25010
 pnpm build
-pnpm check-types
+pnpm type-check
 pnpm lint
+pnpm test
 ```
 
-Tech: React 19, Vite 7, Tailwind CSS v4 (CSS-first, no tailwind.config.js), Socket.IO, shadcn/ui, TypeScript 5.8.
+Tech: React 19, Vite 7, Tailwind CSS v4, Socket.IO, TypeScript 5.8.
 
 ### PyBullet Simulation
 
@@ -178,8 +179,8 @@ All cross-node data types live here. Key types in `src/types/`:
 When adding new commands/telemetry:
 1. Define types in `robo_rover_lib/src/types/`
 2. Update Zenoh bridge topic mappings in both bridges
-3. Add Socket.IO event in `orchestra/web_bridge/src/main.rs`
-4. Update TypeScript types in `/home/loidinh/WS/glean-hub/embed-app/robo-control-app/packages/shared/src/types/`
+3. Add Socket.IO event in `common/web_bridge/src/main.rs`
+4. Update TypeScript types in `/home/loidinh/WS/glean-hub/embed-app/robo-control-app/src/shared/types/`
 5. Add Dora input/output in the relevant dataflow YAML
 
 ### Command Priority System
