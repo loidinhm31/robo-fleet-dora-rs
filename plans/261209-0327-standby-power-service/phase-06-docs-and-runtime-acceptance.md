@@ -169,6 +169,13 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 - **Zenoh security:** Zenoh transport has no authentication; assess the trust boundary before exposing it beyond the trusted network.
 - **Deferred runtime acceptance (not verified):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker, and ARM acceptance. Keep these acceptance checks open; no live/hardware result is claimed by the Phase 02/03 approval.
 
+- **Open — Cycle 2 Suggestion 1:** `common/web_bridge/src/power_client.rs:155-196` should clone `Option<UnboundedSender>` before acquiring `states.write()` and send before dropping the guard for strict FIFO ordering under microsecond HTTP/SSE races.
+- **Open — Cycle 2 Suggestion 2:** `common/web_bridge/src/cycle_clip.rs:334-345` should mirror the `still_stopping` re-check from `enqueue_cycle_stop` in `on_video_frame` after `admit_internal(&request_id)`, releasing `request_id` immediately on concurrent shutdown instead of at the 15 s sweep.
+- **Open — Deferred S1:** `common/web_bridge/src/main.rs:1565-1567` should broadcast `reply.snapshot` to all sockets only when `reply.accepted` is `true`.
+- **Open — Deferred S2:** `common/web_bridge/src/main.rs:5687` should log a warning on `admit_internal` failure instead of ignoring it; `cycle_clip.rs` already logs `warn!`.
+- **Open — Deferred S3:** `robo-control-app/src/components/pages/RoboRoverControl.tsx:1226` and `TranscriptionDisplay.tsx:102` should allow stopping already-active audio in `TranscriptionDisplay` during Light Sleep / Standby.
+- **Open — Deferred S5:** `common/web_bridge/src/cycle_clip.rs:220-271` should insert `ActiveCycle` into `cycles` before spawning the first-frame replay task.
+
 ## Risk Assessment
 
 - **Workstation hardware contention during live tests**: Confirm `/dev/video0` and audio device availability before Light Sleep / Cycle Clip runs.

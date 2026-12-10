@@ -21,7 +21,7 @@
 ## Overview
 
 - **Priority**: P1 (Connects UI `:3030` to Orchestra `power_service`, enforces 5-step pre-stop safety + active-recording drain, gates standby commands, drives 10 s cycle clips with first-frame wait and local clip timer, performs `voice_status`-driven wake resync, and specifies UI controls)
-- **Status**: Pending
+- **Status**: Done (2026-12-10)
 - **Effort**: 8h (`web-bridge-power-client-and-gating`: 3.5h, `web-bridge-cycle-clip-and-wake-resync`: 3h, `ui-power-controls-and-contract`: 1.5h)
 - **Goal**: Integrate `web_bridge` with local Orchestra `power_service` over loopback HTTP+SSE (`127.0.0.1:3031`), enforce single-selected-rover power scope (`not_selected_rover`), implement the hardened 5-step pre-stop sequence (`pre_stopping` gate + active recording stop & wait + `DisableDetection`/Stop + 600 ms settle + **re-send** Stop + 100 ms flush), gate all rover-bound commands (including `voice_command_audio`), implement `CycleClipManager` (bounded ~20 s first-frame wait + local `clip_seconds` timer armed on first `Recording` status + terminal status before `/cycle-done`), implement `voice_status`-driven TTS config replay + `video_sequences`/`MediaDemandRegistry` wake resync + explicit non-retryable scheduler feedback in Standby, and publish the external UI contract.
 
@@ -275,9 +275,15 @@
 ]
 ```
 
-- [ ] <!-- evcrate-task:web-bridge-power-client-and-gating --> Add web_bridge loopback PowerClient, OQ1 selected-rover guard, F1+F3 5-step pre-stop, and standby gating (incl. voice_command_audio)
-- [ ] <!-- evcrate-task:web-bridge-cycle-clip-and-wake-resync --> Implement CycleClipManager (first-frame wait + local clip timer), voice_status TTS replay, and Standby scheduler feedback in web_bridge
-- [ ] <!-- evcrate-task:ui-power-controls-and-contract --> Publish power UI wire contract and integrate power controls in external robo-control-app checkout
+- [x] <!-- evcrate-task:web-bridge-power-client-and-gating --> Add web_bridge loopback PowerClient, OQ1 selected-rover guard, F1+F3 5-step pre-stop, and standby gating (incl. voice_command_audio)
+- [x] <!-- evcrate-task:web-bridge-cycle-clip-and-wake-resync --> Implement CycleClipManager (first-frame wait + local clip timer), voice_status TTS replay, and Standby scheduler feedback in web_bridge
+- [x] <!-- evcrate-task:ui-power-controls-and-contract --> Publish power UI wire contract and integrate power controls in external robo-control-app checkout
+
+## Completion & Verification (2026-12-10)
+
+- Backend + contract commits: `5a8a6ca`, `a4f9924`, `d16612c`, `36df14b`; external `robo-control-app` commits: `e54fdda`, `7d7940a`.
+- `evc-tester` verified 154 backend + 241 UI tests (395/395); Review Cycle 2 scored 9/10 with 0 critical findings and 0 warnings. The `/v1/power/cmd` client timeout floor is closed at 185 s (`>= 180 s`).
+- Six non-blocking follow-ups (Cycle 2 Suggestions 1–2 and deferred S1, S2, S3, S5) are tracked in `plan.md` and Phase 06 for Phase 06 / post-Phase-04 cleanup.
 
 ## Success Criteria
 
