@@ -244,6 +244,29 @@ impl MediaDemandRegistry {
             .iter()
             .any(|demand| demand.entity_id == entity_id && demand.resource == resource)
     }
+
+    /// Snapshot currently demanded resources for `entity_id` as a `TargetedMediaControl`
+    /// command suitable for replaying after a rover wake or during cycle-clip warmup.
+    pub fn snapshot_entity_controls(&self, entity_id: &str) -> Option<TargetedMediaControl> {
+        let camera_enabled = self
+            .has_demand(entity_id, MediaResource::Camera)
+            .then_some(true);
+        let jpeg_enabled = self
+            .has_demand(entity_id, MediaResource::Jpeg)
+            .then_some(true);
+        let microphone_enabled = self
+            .has_demand(entity_id, MediaResource::Microphone)
+            .then_some(true);
+        (camera_enabled.is_some() || jpeg_enabled.is_some() || microphone_enabled.is_some()).then(
+            || TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: entity_id.to_owned(),
+                camera_enabled,
+                jpeg_enabled,
+                microphone_enabled,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +447,35 @@ mod tests {
             Some("rover-a".to_owned())
         );
         assert!(!registry.has_demand("rover-a", MediaResource::Camera));
+    }
+
+    #[test]
+    fn snapshot_entity_controls_returns_demanded_resources_only() {
+        let mut registry = MediaDemandRegistry::default();
+        assert_eq!(registry.snapshot_entity_controls("rover-a"), None);
+
+        registry.acquire("rover-a", "browser:1:stream", MediaResource::Camera);
+        registry.acquire("rover-a", "browser:1:stream", MediaResource::Jpeg);
+        registry.acquire("rover-b", "browser:2:audio", MediaResource::Microphone);
+
+        let rover_a = registry
+            .snapshot_entity_controls("rover-a")
+            .expect("rover-a has active demand");
+        assert_eq!(rover_a.entity_id, "rover-a");
+        assert_eq!(rover_a.camera_enabled, Some(true));
+        assert_eq!(rover_a.jpeg_enabled, Some(true));
+        assert_eq!(rover_a.microphone_enabled, None);
+        rover_a.validate().unwrap();
+
+        let rover_b = registry
+            .snapshot_entity_controls("rover-b")
+            .expect("rover-b has active demand");
+        assert_eq!(rover_b.camera_enabled, None);
+        assert_eq!(rover_b.jpeg_enabled, None);
+        assert_eq!(rover_b.microphone_enabled, Some(true));
+        rover_b.validate().unwrap();
+
+        registry.release_consumer("browser:1:stream");
+        assert_eq!(registry.snapshot_entity_controls("rover-a"), None);
     }
 }

@@ -7654,6 +7654,7 @@ dependencies = [
  "log",
  "mongodb",
  "rand 0.8.5",
+ "reqwest 0.12.24",
  "robo_rover_lib",
  "serde",
  "serde_json",
