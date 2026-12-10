@@ -149,7 +149,7 @@ For same-host workstation runs, `docker-compose.workstation.yml` defaults Orches
 
 ## Single-selected-rover limit (OQ1)
 
-The core Orchestra service can manage a configured rover list, but the current web-bridge power path follows the selected-rover command-routing contract. Browser `SetLightSleep`, `SetStandby`, and `Wake` requests for a non-selected rover are rejected with `not_selected_rover`. `SetCycleInterval` is not subject to that selected-rover guard. Internal cycle actions are not accepted from the browser.
+The core Orchestra service can manage a configured rover list, but the current web-bridge power path follows the selected-rover command-routing contract. Browser `SetLightSleep`, `SetStandby`, and `Wake` requests for a non-selected rover are rejected with `not_selected_rover`. `SetCycleInterval` and `GetState` (`get_state`) are not subject to that selected-rover guard. Internal cycle actions are not accepted from the browser.
 
 ## Troubleshooting
 
@@ -158,4 +158,5 @@ The core Orchestra service can manage a configured rover list, but the current w
 - In a host-networked dual-daemon setup, Dora's dynamic-node listener `:53291` produced `AddrInUse` as a warning-only condition for static dataflows in the Phase 05 coexistence spike. Check coordinator and node logs if a dynamic-node flow is involved; distinct coordinator ports do not isolate every host port.
 - The Rover auto-wakes after 1800 seconds without Orchestra heartbeat or command contact by default. Once connectivity returns, Orchestra reconciles the Rover's `Active` report and restores STT. Reports more than 24 hours ahead are ignored; if the Rover clock is corrected while its service stays running, restart that service to begin a new `boot_id` sequence.
 - `dora clean` clears coordinator records, not old `out/<uuid>/` log folders. Run `./scripts/prune-dora-out.sh --keep 10` (or `--dry-run`) to retain/prune run logs; power_service also invokes the configured pruner before its starts.
+
 Implementation references: `common/power_service/src/config.rs`, `dora_ctl.rs`, `state_machine/`, `orchestra_runner.rs`, `rover_runner.rs`, `http_server.rs`, `http_server/health.rs`, `zenoh_link.rs`, `zenoh_link/pubsub.rs`, `persistence.rs`, and `pruner.rs`; shared contract types are in `robo_rover_lib/src/types/power_types.rs` and `speech_types.rs`.

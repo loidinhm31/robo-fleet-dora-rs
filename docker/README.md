@@ -174,6 +174,8 @@ Both containers use **host networking**. The workstation override changes the
 
 ### Standby Power Service (Rev 9 variant `a-alt`)
 
+Both profile entrypoints prepare their dataflow and then `exec /app/bin/power_service`; both Compose services use `init: true` and set `POWER_MANAGE_DAEMON=true` because they use distinct container daemons. The Orchestra coordinator uses `DORA_COORDINATOR_PORT=6013`, and Rover uses `DORA_COORDINATOR_PORT=6014`.
+
 The `docker-compose.workstation.yml` override sets Orchestra `POWER_ZENOH_LISTEN=tcp/127.0.0.1:7449` and Rover `POWER_ZENOH_CONNECT=tcp/127.0.0.1:7449`, keeping the unauthenticated power-service link loopback-only on a single workstation (F4). Native Make targets and workstation Docker both default to `tcp/127.0.0.1:7449`, so they share `:7449` unless overridden; this differs from the dataflow bridge's `:7447` → `:7448` workstation override.
 
 Compose persists power state in the named volumes `orchestra-power-state` and `rover-power-state`, mounted at `/var/lib/robo-fleet`; each service uses `/var/lib/robo-fleet/power-state.json` by default. To change that path, override `POWER_STATE_FILE` in the corresponding Compose service environment; exporting a host variable alone does not replace the hard-coded Compose value.
