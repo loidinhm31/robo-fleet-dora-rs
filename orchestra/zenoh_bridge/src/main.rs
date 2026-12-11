@@ -1071,6 +1071,7 @@ fn targeted_media_payloads(
                 CameraAction::Stop
             },
             timestamp,
+            light_sleep_recording_wake: control.light_sleep_recording_wake,
         })?;
         commands.push((format!("rover/{}/cmd/camera", control.entity_id), payload));
     }
@@ -1099,6 +1100,7 @@ fn targeted_media_payloads(
                 AudioAction::Stop
             },
             timestamp,
+            light_sleep_recording_wake: control.light_sleep_recording_wake,
         })?;
         commands.push((format!("rover/{}/cmd/audio", control.entity_id), payload));
     }
@@ -1304,7 +1306,8 @@ mod audio_tests {
 #[cfg(test)]
 mod routing_tests {
     use robo_rover_lib::{
-        CameraAction, CameraControl, StreamCommand, StreamControl, TargetedMediaControl,
+        AudioAction, AudioControl, CameraAction, CameraControl, StreamCommand, StreamControl,
+        TargetedMediaControl,
     };
 
     /// Returns true if the given Dora input id is classified as a parser input
@@ -1508,19 +1511,37 @@ mod routing_tests {
             camera_enabled: Some(true),
             jpeg_enabled: Some(false),
             microphone_enabled: None,
+            light_sleep_recording_wake: None,
         };
         let commands = super::targeted_media_payloads(&control, 42).unwrap();
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].0, "rover/rover-a/cmd/camera");
         assert_eq!(commands[1].0, "rover/rover-a/cmd/stream/v1");
-        assert!(matches!(
-            serde_json::from_slice::<CameraControl>(&commands[0].1)
-                .unwrap()
-                .command,
-            CameraAction::Start
-        ));
+        let cam = serde_json::from_slice::<CameraControl>(&commands[0].1).unwrap();
+        assert!(matches!(cam.command, CameraAction::Start));
+        assert_eq!(cam.light_sleep_recording_wake, None);
         let stream = serde_json::from_slice::<StreamControl>(&commands[1].1).unwrap();
         assert!(matches!(stream.command, StreamCommand::Stop));
         assert!(!stream.video_enabled);
+    }
+
+    #[test]
+    fn targeted_media_payloads_forward_light_sleep_recording_wake_to_camera_and_audio() {
+        let control = TargetedMediaControl {
+            protocol_version: 1,
+            entity_id: "rover-a".into(),
+            camera_enabled: Some(true),
+            jpeg_enabled: Some(true),
+            microphone_enabled: Some(true),
+            light_sleep_recording_wake: Some(true),
+        };
+        let commands = super::targeted_media_payloads(&control, 99).unwrap();
+        assert_eq!(commands.len(), 3);
+        let cam = serde_json::from_slice::<CameraControl>(&commands[0].1).unwrap();
+        assert!(matches!(cam.command, CameraAction::Start));
+        assert_eq!(cam.light_sleep_recording_wake, Some(true));
+        let audio = serde_json::from_slice::<AudioControl>(&commands[2].1).unwrap();
+        assert!(matches!(audio.command, AudioAction::Start));
+        assert_eq!(audio.light_sleep_recording_wake, Some(true));
     }
 }

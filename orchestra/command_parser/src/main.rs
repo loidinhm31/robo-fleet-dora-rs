@@ -607,6 +607,7 @@ fn convert_to_camera_control(parsed: &ParsedCommand) -> Option<CameraControl> {
     Some(CameraControl {
         command,
         timestamp: parsed.timestamp,
+        light_sleep_recording_wake: None,
     })
 }
 

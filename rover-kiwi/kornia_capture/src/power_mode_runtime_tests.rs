@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 
 use super::{
     apply_power_mode_update_with, build_pipeline_config, capture_tick_frame,
-    handle_camera_action_with, maybe_reopen_camera_on_tick_with, shutdown_worker, CameraDevice,
-    CameraReopenBackoff, PowerModeGate, TelemetrySink, VisionSubmissionGate,
+    handle_camera_action_with, handle_camera_control_with, maybe_reopen_camera_on_tick_with,
+    shutdown_worker, CameraDevice, CameraReopenBackoff, PowerModeGate, TelemetrySink,
+    VisionSubmissionGate,
 };
 use crate::vision_worker::VisionWorker;
 
@@ -139,6 +140,28 @@ impl CaptureHarness {
             &mut self.reopen_backoff,
             "webcam",
             "/dev/video0",
+            open_camera,
+        )
+        .unwrap();
+    }
+
+    fn camera_control<F>(
+        &mut self,
+        action: Option<CameraAction>,
+        recording_wake: Option<bool>,
+        open_camera: F,
+    ) where
+        F: FnMut(&str, &str) -> Result<FakeCamera, Box<dyn std::error::Error>>,
+    {
+        handle_camera_control_with(
+            action,
+            recording_wake,
+            &mut self.power_gate,
+            &mut self.camera_opt,
+            &mut self.reopen_backoff,
+            "webcam",
+            "/dev/video0",
+            self.now,
             open_camera,
         )
         .unwrap();
@@ -400,4 +423,119 @@ fn failed_reopen_does_not_retry_during_light_sleep_or_when_not_demanded() {
         unreachable!("undemanded camera must not retry on repeated active")
     });
     assert_eq!(h.counters.open_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn light_sleep_recording_wake_opens_camera_without_vision_worker_and_closes_on_release() {
+    let mut h = CaptureHarness::new();
+    h.send_param(json!("light"), |_, _| unreachable!("light must not open"));
+    assert!(h.camera_opt.is_none());
+    assert!(h.vision_worker.is_none());
+
+    // Scheduled recording wakes camera while staying in LightSleep (VisionWorker stays None).
+    let counters = h.counters.clone();
+    h.camera_control(Some(CameraAction::Start), Some(true), |_, _| {
+        counters.open_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(FakeCamera::new(counters.clone(), false))
+    });
+    assert!(h.power_gate.is_light_sleep());
+    assert!(h.power_gate.is_recording_wake());
+    assert!(h.camera_opt.is_some());
+    assert!(h.vision_worker.is_none());
+    assert_eq!(h.counters.open_calls.load(Ordering::SeqCst), 1);
+
+    // Tick grabs frames while recording wake is active.
+    assert!(h
+        .tick(|_, _| unreachable!("already open during recording wake"))
+        .is_some());
+    assert_eq!(h.counters.grab_calls.load(Ordering::SeqCst), 1);
+
+    // Releasing scheduled recording while browser still demands camera (Start + wake=false)
+    // immediately closes hardware while preserving desired_camera_open for future Active wake.
+    h.camera_control(Some(CameraAction::Start), Some(false), |_, _| {
+        unreachable!("release must close camera")
+    });
+    assert!(h.power_gate.is_light_sleep());
+    assert!(h.power_gate.desired_camera_open());
+    assert!(!h.power_gate.is_recording_wake());
+    assert!(h.camera_opt.is_none());
+    assert_eq!(h.counters.close_calls.load(Ordering::SeqCst), 2);
+    assert!(h
+        .tick(|_, _| unreachable!("closed again in light sleep"))
+        .is_none());
+
+    // Later Wake to Active reopens camera and respawns VisionWorker.
+    let counters = h.counters.clone();
+    h.send_param(json!("active"), |_, _| {
+        counters.open_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(FakeCamera::new(counters.clone(), false))
+    });
+    assert!(!h.power_gate.is_light_sleep());
+    assert!(h.vision_worker.is_some());
+    assert!(h.camera_opt.is_some());
+    assert_eq!(h.counters.open_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn entering_light_sleep_during_active_recording_keeps_camera_open_and_unloads_vision_worker() {
+    let mut h = CaptureHarness::new();
+    h.vision_submission
+        .apply_tracking_command(&TrackingCommand::EnableDetection { timestamp: 1 });
+
+    // Recording wake enabled while Active.
+    h.camera_control(Some(CameraAction::Start), Some(true), |_, _| {
+        unreachable!("camera already open")
+    });
+
+    // Entering LightSleep shuts down VisionWorker & tracking, but keeps camera open for recording.
+    h.send_param(json!("light"), |_, _| unreachable!("must not reopen"));
+    assert!(h.power_gate.is_light_sleep());
+    assert!(h.vision_worker.is_none());
+    assert!(!h.vision_submission.should_submit_frames());
+    assert_eq!(h.sink.states, vec![TrackingState::Disabled]);
+    assert!(h.camera_opt.is_some());
+    assert_eq!(h.counters.close_calls.load(Ordering::SeqCst), 0);
+    assert!(h.tick(|_, _| unreachable!("camera stays open")).is_some());
+
+    // Once recording releases, camera closes immediately while staying in LightSleep.
+    h.camera_control(Some(CameraAction::Stop), Some(false), |_, _| {
+        unreachable!("stop must not open")
+    });
+    assert!(h.camera_opt.is_none());
+    assert_eq!(h.counters.close_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn light_sleep_recording_wake_ebusy_retries_on_tick_and_stops_on_release() {
+    let mut h = CaptureHarness::new();
+    h.send_param(json!("light"), |_, _| unreachable!("light must not open"));
+
+    let counters = h.counters.clone();
+    h.camera_control(Some(CameraAction::Start), Some(true), |_, _| {
+        counters.open_calls.fetch_add(1, Ordering::SeqCst);
+        Err("EBUSY".into())
+    });
+    assert!(h.camera_opt.is_none());
+    assert_eq!(h.counters.open_calls.load(Ordering::SeqCst), 1);
+
+    h.now += Duration::from_millis(500);
+    let counters = h.counters.clone();
+    assert!(h
+        .tick(|_, _| {
+            counters.open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeCamera::new(counters.clone(), false))
+        })
+        .is_some());
+    assert!(h.camera_opt.is_some());
+    assert_eq!(h.counters.open_calls.load(Ordering::SeqCst), 2);
+
+    // Release closes camera and clears retry state.
+    h.camera_control(Some(CameraAction::Start), Some(false), |_, _| {
+        unreachable!("release closes")
+    });
+    assert!(h.camera_opt.is_none());
+    h.now += Duration::from_secs(60);
+    assert!(h
+        .tick(|_, _| unreachable!("no retry after release"))
+        .is_none());
 }

@@ -99,6 +99,7 @@ fn main() -> Result<()> {
 
     let mut stream_wanted = true;
     let mut power_light_sleep = false;
+    let mut recording_wake = false;
     let mut rebuild_backoff = RebuildBackoff::new();
     let mut override_recheck = OverrideRecheck::new();
     let mut error_summary = ErrorSummaryLimiter::new(Duration::from_secs(5));
@@ -146,7 +147,7 @@ fn main() -> Result<()> {
                         samples_rejected = samples_rejected.saturating_add(rejected);
                         capture_metrics.record_drops(rejected);
                     }
-                    if !power_light_sleep {
+                    if !is_light_sleep_suppressed(power_light_sleep, recording_wake) {
                         if stream_opt.as_ref().is_some_and(|s| s.fault.is_failed()) {
                             let ActiveStream { _stream, fault, .. } = stream_opt.take().unwrap();
                             preflight_probe.log_if_pending("capture_preflight_partial");
@@ -156,7 +157,7 @@ fn main() -> Result<()> {
                             error_summary.record_first_fault(errors, now);
                             clear_capture_buffers(&consumer, &mut audio_buffer);
                             override_recheck.cancel();
-                            if should_open_mic(stream_wanted, power_light_sleep) {
+                            if should_open_mic(stream_wanted, power_light_sleep, recording_wake) {
                                 rebuild_backoff.schedule_after_fault(now);
                             }
                         } else if stream_opt.is_some() {
@@ -169,7 +170,11 @@ fn main() -> Result<()> {
                             });
                             if let Some((target, previous_device)) = switch_target {
                                 if should_switch_to_override(
-                                    should_open_mic(stream_wanted, power_light_sleep),
+                                    should_open_mic(
+                                        stream_wanted,
+                                        power_light_sleep,
+                                        recording_wake,
+                                    ),
                                     Some(target),
                                     &mut override_recheck,
                                     now,
@@ -215,6 +220,7 @@ fn main() -> Result<()> {
                         stream_opt.is_some(),
                         stream_wanted,
                         power_light_sleep,
+                        recording_wake,
                         rebuild_backoff.is_due(now),
                     ) {
                         open_input_stream_with_backoff(
@@ -234,7 +240,7 @@ fn main() -> Result<()> {
                         );
                     }
 
-                    if power_light_sleep {
+                    if is_light_sleep_suppressed(power_light_sleep, recording_wake) {
                         continue;
                     }
 
@@ -346,18 +352,21 @@ fn main() -> Result<()> {
                                 serde_json::from_slice::<AudioControl>(control_bytes)
                             {
                                 tracing::info!(
-                                    "Audio control received: {:?}",
-                                    audio_control.command
+                                    "Audio control received: {:?} (recording_wake={:?})",
+                                    audio_control.command,
+                                    audio_control.light_sleep_recording_wake
                                 );
                                 capture_gate.set_user_enabled(matches!(
                                     audio_control.command,
                                     AudioAction::Start
                                 ));
                                 apply_audio_stream_action(
-                                    audio_control.command,
+                                    Some(audio_control.command),
+                                    audio_control.light_sleep_recording_wake,
                                     &mut stream_opt,
                                     &mut stream_wanted,
                                     power_light_sleep,
+                                    &mut recording_wake,
                                     &mut rebuild_backoff,
                                     &mut override_recheck,
                                     &mut audio_buffer,
@@ -384,17 +393,20 @@ fn main() -> Result<()> {
                                 local_entity_id.as_deref(),
                                 &mut capture_gate,
                             ) {
-                                Ok(Some((entity_id, action))) => {
+                                Ok(Some(applied)) => {
                                     tracing::info!(
-                                        entity_id = %entity_id,
-                                        ?action,
+                                        entity_id = %applied.entity_id,
+                                        action = ?applied.action,
+                                        recording_wake = ?applied.recording_wake,
                                         "Targeted media control audio action"
                                     );
                                     apply_audio_stream_action(
-                                        action,
+                                        applied.action,
+                                        applied.recording_wake,
                                         &mut stream_opt,
                                         &mut stream_wanted,
                                         power_light_sleep,
+                                        &mut recording_wake,
                                         &mut rebuild_backoff,
                                         &mut override_recheck,
                                         &mut audio_buffer,
@@ -435,6 +447,7 @@ fn main() -> Result<()> {
                     apply_power_mode_param_with(
                         mode,
                         &mut power_light_sleep,
+                        recording_wake,
                         &mut stream_opt,
                         stream_wanted,
                         &mut rebuild_backoff,
@@ -522,11 +535,17 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+struct TargetedAudioControl {
+    entity_id: String,
+    action: Option<AudioAction>,
+    recording_wake: Option<bool>,
+}
+
 fn apply_targeted_media_to_capture_gate(
     bytes: &[u8],
     local_entity_id: Option<&str>,
     capture_gate: &mut CaptureGate,
-) -> Result<Option<(String, AudioAction)>> {
+) -> Result<Option<TargetedAudioControl>> {
     let control: TargetedMediaControl = serde_json::from_slice(bytes)?;
     control.validate().map_err(eyre::Report::msg)?;
     if let Some(expected_entity) = local_entity_id.filter(|id| !id.trim().is_empty()) {
@@ -539,16 +558,22 @@ fn apply_targeted_media_to_capture_gate(
             return Ok(None);
         }
     }
-    let Some(enabled) = control.microphone_enabled else {
+    let action = control.microphone_enabled.map(|enabled| {
+        capture_gate.set_user_enabled(enabled);
+        if enabled {
+            AudioAction::Start
+        } else {
+            AudioAction::Stop
+        }
+    });
+    if action.is_none() && control.light_sleep_recording_wake.is_none() {
         return Ok(None);
-    };
-    let action = if enabled {
-        AudioAction::Start
-    } else {
-        AudioAction::Stop
-    };
-    capture_gate.set_user_enabled(enabled);
-    Ok(Some((control.entity_id, action)))
+    }
+    Ok(Some(TargetedAudioControl {
+        entity_id: control.entity_id,
+        action,
+        recording_wake: control.light_sleep_recording_wake,
+    }))
 }
 
 fn record_startup_open_failure(
@@ -666,23 +691,29 @@ fn parse_power_mode_param(key: &str, value: &serde_json::Value) -> Option<NodePo
     }
 }
 
-fn should_open_mic(stream_wanted: bool, power_light_sleep: bool) -> bool {
-    stream_wanted && !power_light_sleep
+fn is_light_sleep_suppressed(power_light_sleep: bool, recording_wake: bool) -> bool {
+    power_light_sleep && !recording_wake
+}
+
+fn should_open_mic(stream_wanted: bool, power_light_sleep: bool, recording_wake: bool) -> bool {
+    stream_wanted && !is_light_sleep_suppressed(power_light_sleep, recording_wake)
 }
 
 fn should_rebuild_on_tick(
     stream_open: bool,
     stream_wanted: bool,
     power_light_sleep: bool,
+    recording_wake: bool,
     backoff_due: bool,
 ) -> bool {
-    !stream_open && should_open_mic(stream_wanted, power_light_sleep) && backoff_due
+    !stream_open && should_open_mic(stream_wanted, power_light_sleep, recording_wake) && backoff_due
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_power_mode_param_with<S, F>(
     mode: NodePowerMode,
     power_light_sleep: &mut bool,
+    recording_wake: bool,
     stream_opt: &mut Option<ActiveStream<S>>,
     stream_wanted: bool,
     rebuild_backoff: &mut RebuildBackoff,
@@ -701,6 +732,14 @@ fn apply_power_mode_param_with<S, F>(
         NodePowerMode::Light => {
             let was_light_sleep = *power_light_sleep;
             *power_light_sleep = true;
+            if should_open_mic(stream_wanted, *power_light_sleep, recording_wake) {
+                if !was_light_sleep {
+                    tracing::info!(
+                        "Entering light sleep with active recording wake; keeping audio capture open"
+                    );
+                }
+                return;
+            }
             rebuild_backoff.cancel();
             override_recheck.cancel();
             if let Some(active) = stream_opt.take() {
@@ -719,7 +758,9 @@ fn apply_power_mode_param_with<S, F>(
         }
         NodePowerMode::Active => {
             *power_light_sleep = false;
-            if should_open_mic(stream_wanted, *power_light_sleep) && stream_opt.is_none() {
+            if should_open_mic(stream_wanted, *power_light_sleep, recording_wake)
+                && stream_opt.is_none()
+            {
                 tracing::info!("Exiting light sleep; resuming audio capture stream");
                 open_input_stream_with(
                     stream_opt,
@@ -742,10 +783,12 @@ fn apply_power_mode_param_with<S, F>(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_audio_stream_action(
-    action: AudioAction,
+    action: Option<AudioAction>,
+    recording_wake_update: Option<bool>,
     stream_opt: &mut Option<ActiveStream>,
     stream_wanted: &mut bool,
     power_light_sleep: bool,
+    recording_wake: &mut bool,
     rebuild_backoff: &mut RebuildBackoff,
     override_recheck: &mut OverrideRecheck,
     audio_buffer: &mut Vec<f32>,
@@ -758,9 +801,11 @@ fn apply_audio_stream_action(
 ) {
     apply_audio_stream_action_with(
         action,
+        recording_wake_update,
         stream_opt,
         stream_wanted,
         power_light_sleep,
+        recording_wake,
         rebuild_backoff,
         override_recheck,
         audio_buffer,
@@ -782,10 +827,12 @@ fn apply_audio_stream_action(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_audio_stream_action_with<S, F>(
-    action: AudioAction,
+    action: Option<AudioAction>,
+    recording_wake_update: Option<bool>,
     stream_opt: &mut Option<ActiveStream<S>>,
     stream_wanted: &mut bool,
     power_light_sleep: bool,
+    recording_wake: &mut bool,
     rebuild_backoff: &mut RebuildBackoff,
     override_recheck: &mut OverrideRecheck,
     audio_buffer: &mut Vec<f32>,
@@ -798,41 +845,52 @@ fn apply_audio_stream_action_with<S, F>(
 ) where
     F: FnOnce() -> Result<ActiveStream<S>>,
 {
-    match action {
-        AudioAction::Start => {
-            *stream_wanted = true;
-            if should_open_mic(*stream_wanted, power_light_sleep) && stream_opt.is_none() {
-                tracing::info!("Starting audio stream");
-                open_input_stream_with(
-                    stream_opt,
-                    rebuild_backoff,
-                    override_recheck,
-                    audio_buffer,
-                    consumer,
-                    sample_rate,
-                    channels,
-                    preflight_probe,
-                    now,
-                    "Audio stream started",
-                    "Failed to start audio stream",
-                    open_stream,
-                );
-            } else if power_light_sleep {
-                tracing::debug!("Deferring audio stream start while in light sleep");
-            }
+    if let Some(action) = action {
+        *stream_wanted = matches!(action, AudioAction::Start);
+    }
+    if let Some(next_wake) = recording_wake_update {
+        *recording_wake = next_wake;
+    }
+
+    if should_open_mic(*stream_wanted, power_light_sleep, *recording_wake) {
+        if stream_opt.is_none() {
+            tracing::info!(
+                power_light_sleep,
+                recording_wake = *recording_wake,
+                "Starting audio stream"
+            );
+            open_input_stream_with(
+                stream_opt,
+                rebuild_backoff,
+                override_recheck,
+                audio_buffer,
+                consumer,
+                sample_rate,
+                channels,
+                preflight_probe,
+                now,
+                "Audio stream started",
+                "Failed to start audio stream",
+                open_stream,
+            );
         }
-        AudioAction::Stop => {
-            *stream_wanted = false;
-            rebuild_backoff.cancel();
-            override_recheck.cancel();
-            if let Some(active) = stream_opt.take() {
-                preflight_probe.log_if_pending("capture_preflight_partial");
-                tracing::info!("Stopping audio stream");
-                drop(active);
-                clear_capture_buffers(consumer, audio_buffer);
-                tracing::info!("Audio stream stopped");
-            } else {
-                clear_capture_buffers(consumer, audio_buffer);
+    } else {
+        rebuild_backoff.cancel();
+        override_recheck.cancel();
+        if let Some(active) = stream_opt.take() {
+            preflight_probe.log_if_pending("capture_preflight_partial");
+            tracing::info!(
+                power_light_sleep,
+                recording_wake = *recording_wake,
+                "Stopping audio stream"
+            );
+            drop(active);
+            clear_capture_buffers(consumer, audio_buffer);
+            tracing::info!("Audio stream stopped");
+        } else {
+            clear_capture_buffers(consumer, audio_buffer);
+            if power_light_sleep && *stream_wanted {
+                tracing::debug!("Deferring audio stream start while in light sleep");
             }
         }
     }
@@ -1319,13 +1377,21 @@ mod tests {
             camera_enabled: None,
             jpeg_enabled: None,
             microphone_enabled: Some(true),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
         let applied =
             apply_targeted_media_to_capture_gate(&enable_payload, Some("rover-kiwi"), &mut gate)
                 .unwrap();
-        assert!(matches!(applied, Some((_, AudioAction::Start))));
+        assert!(matches!(
+            applied,
+            Some(TargetedAudioControl {
+                action: Some(AudioAction::Start),
+                recording_wake: None,
+                ..
+            })
+        ));
         assert!(gate.can_publish(Instant::now()));
 
         let disable_payload = serde_json::to_vec(&TargetedMediaControl {
@@ -1334,13 +1400,21 @@ mod tests {
             camera_enabled: Some(true),
             jpeg_enabled: Some(true),
             microphone_enabled: Some(false),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
         let applied =
             apply_targeted_media_to_capture_gate(&disable_payload, Some("rover-kiwi"), &mut gate)
                 .unwrap();
-        assert!(matches!(applied, Some((_, AudioAction::Stop))));
+        assert!(matches!(
+            applied,
+            Some(TargetedAudioControl {
+                action: Some(AudioAction::Stop),
+                recording_wake: None,
+                ..
+            })
+        ));
         assert!(!gate.can_publish(Instant::now()));
     }
 
@@ -1353,6 +1427,7 @@ mod tests {
             camera_enabled: Some(false),
             jpeg_enabled: Some(false),
             microphone_enabled: None,
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1375,6 +1450,7 @@ mod tests {
             camera_enabled: None,
             jpeg_enabled: None,
             microphone_enabled: Some(true),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1389,7 +1465,14 @@ mod tests {
 
         let applied_unfiltered =
             apply_targeted_media_to_capture_gate(&other_entity_payload, None, &mut gate).unwrap();
-        assert!(matches!(applied_unfiltered, Some((_, AudioAction::Start))));
+        assert!(matches!(
+            applied_unfiltered,
+            Some(TargetedAudioControl {
+                action: Some(AudioAction::Start),
+                recording_wake: None,
+                ..
+            })
+        ));
         assert!(gate.can_publish(Instant::now()));
     }
 
@@ -1496,12 +1579,15 @@ mod tests {
             let mut start_backoff = RebuildBackoff::new();
             let mut start_recheck = OverrideRecheck::new();
             let mut stream_wanted = false;
+            let mut recording_wake = false;
             let mut t_start = Instant::now();
             apply_audio_stream_action_with(
-                AudioAction::Start,
+                Some(AudioAction::Start),
+                None,
                 &mut stream_opt,
                 &mut stream_wanted,
                 false,
+                &mut recording_wake,
                 &mut start_backoff,
                 &mut start_recheck,
                 &mut audio_buffer,
@@ -1665,16 +1751,19 @@ mod tests {
 
     #[test]
     fn should_open_mic_and_tick_rebuild_gate_on_stream_wanted_and_light_sleep() {
-        assert!(should_open_mic(true, false));
-        assert!(!should_open_mic(false, false));
-        assert!(!should_open_mic(true, true));
-        assert!(!should_open_mic(false, true));
+        assert!(should_open_mic(true, false, false));
+        assert!(!should_open_mic(false, false, false));
+        assert!(!should_open_mic(true, true, false));
+        assert!(!should_open_mic(false, true, false));
+        assert!(should_open_mic(true, true, true));
+        assert!(!should_open_mic(false, true, true));
 
-        assert!(should_rebuild_on_tick(false, true, false, true));
-        assert!(!should_rebuild_on_tick(true, true, false, true));
-        assert!(!should_rebuild_on_tick(false, false, false, true));
-        assert!(!should_rebuild_on_tick(false, true, true, true));
-        assert!(!should_rebuild_on_tick(false, true, false, false));
+        assert!(should_rebuild_on_tick(false, true, false, false, true));
+        assert!(!should_rebuild_on_tick(true, true, false, false, true));
+        assert!(!should_rebuild_on_tick(false, false, false, false, true));
+        assert!(!should_rebuild_on_tick(false, true, true, false, true));
+        assert!(should_rebuild_on_tick(false, true, true, true, true));
+        assert!(!should_rebuild_on_tick(false, true, false, false, false));
     }
 
     #[test]
@@ -1704,6 +1793,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Light,
             &mut power_light_sleep,
+            false,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1729,6 +1819,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Light,
             &mut power_light_sleep,
+            false,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1760,12 +1851,14 @@ mod tests {
         let mut stream_opt = Some(fake_active_stream(initial_dropped.clone(), None));
         let mut stream_wanted = true;
         let mut power_light_sleep = false;
+        let mut recording_wake = false;
         let t0 = Instant::now();
 
         // Enter light sleep.
         apply_power_mode_param_with(
             NodePowerMode::Light,
             &mut power_light_sleep,
+            recording_wake,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1787,17 +1880,20 @@ mod tests {
             camera_enabled: None,
             jpeg_enabled: None,
             microphone_enabled: Some(false),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
-        let (_, action) =
+        let applied =
             apply_targeted_media_to_capture_gate(&disable_payload, Some("rover-kiwi"), &mut gate)
                 .unwrap()
                 .unwrap();
         apply_audio_stream_action_with(
-            action,
+            applied.action,
+            applied.recording_wake,
             &mut stream_opt,
             &mut stream_wanted,
             power_light_sleep,
+            &mut recording_wake,
             &mut rebuild_backoff,
             &mut override_recheck,
             &mut audio_buffer,
@@ -1816,6 +1912,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Active,
             &mut power_light_sleep,
+            recording_wake,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1839,6 +1936,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Light,
             &mut power_light_sleep,
+            recording_wake,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1853,10 +1951,12 @@ mod tests {
         );
         gate.set_user_enabled(true);
         apply_audio_stream_action_with(
-            AudioAction::Start,
+            Some(AudioAction::Start),
+            None,
             &mut stream_opt,
             &mut stream_wanted,
             power_light_sleep,
+            &mut recording_wake,
             &mut rebuild_backoff,
             &mut override_recheck,
             &mut audio_buffer,
@@ -1880,6 +1980,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Active,
             &mut power_light_sleep,
+            recording_wake,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1903,6 +2004,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Active,
             &mut power_light_sleep,
+            recording_wake,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1941,6 +2043,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Active,
             &mut power_light_sleep,
+            false,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1964,6 +2067,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Light,
             &mut power_light_sleep,
+            false,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -1982,6 +2086,7 @@ mod tests {
         apply_power_mode_param_with(
             NodePowerMode::Active,
             &mut power_light_sleep,
+            false,
             &mut stream_opt,
             stream_wanted,
             &mut rebuild_backoff,
@@ -2014,11 +2119,125 @@ mod tests {
         let t_due = t0 + OverrideRecheck::RECHECK_INTERVAL;
 
         assert!(!should_switch_to_override(
-            should_open_mic(true, true),
+            should_open_mic(true, true, false),
             Some("USB Audio"),
             &mut override_recheck,
             t_due,
             || panic!("must not enumerate devices while light sleeping"),
         ));
+    }
+
+    #[test]
+    fn recording_wake_opens_mic_during_light_sleep_and_closes_on_release() {
+        let ring = HeapRb::<f32>::new(8);
+        let (_producer, consumer) = ring.split();
+        let consumer = Arc::new(Mutex::new(consumer));
+        let mut audio_buffer = Vec::new();
+        let mut probe = PreflightSignalProbe::new(16_000, 1, 1000);
+        let mut rebuild_backoff = RebuildBackoff::new();
+        let mut override_recheck = OverrideRecheck::new();
+        let mut stream_opt: Option<ActiveStream<FakeStream>> = None;
+        let mut stream_wanted = false;
+        let mut power_light_sleep = true;
+        let mut recording_wake = false;
+        let t0 = Instant::now();
+
+        // Scheduled recording starts during LightSleep -> opens mic.
+        let wake_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        apply_audio_stream_action_with(
+            Some(AudioAction::Start),
+            Some(true),
+            &mut stream_opt,
+            &mut stream_wanted,
+            power_light_sleep,
+            &mut recording_wake,
+            &mut rebuild_backoff,
+            &mut override_recheck,
+            &mut audio_buffer,
+            &consumer,
+            16_000,
+            1,
+            &mut probe,
+            t0,
+            || Ok(fake_active_stream(wake_dropped.clone(), None)),
+        );
+        assert!(stream_wanted);
+        assert!(recording_wake);
+        assert!(!is_light_sleep_suppressed(
+            power_light_sleep,
+            recording_wake
+        ));
+        assert!(stream_opt.is_some());
+
+        // Scheduled recording releases while a browser still wants audio (Start + wake=false):
+        // mic closes immediately while staying in LightSleep, preserving stream_wanted=true.
+        apply_audio_stream_action_with(
+            Some(AudioAction::Start),
+            Some(false),
+            &mut stream_opt,
+            &mut stream_wanted,
+            power_light_sleep,
+            &mut recording_wake,
+            &mut rebuild_backoff,
+            &mut override_recheck,
+            &mut audio_buffer,
+            &consumer,
+            16_000,
+            1,
+            &mut probe,
+            t0 + Duration::from_secs(1),
+            || panic!("release must close stream"),
+        );
+        assert!(stream_wanted);
+        assert!(!recording_wake);
+        assert!(is_light_sleep_suppressed(power_light_sleep, recording_wake));
+        assert!(stream_opt.is_none());
+        assert!(wake_dropped.load(Ordering::SeqCst));
+
+        // Entering LightSleep while recording_wake is already active keeps stream open until release.
+        let mid_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        power_light_sleep = false;
+        recording_wake = true;
+        stream_opt = Some(fake_active_stream(mid_dropped.clone(), None));
+        apply_power_mode_param_with(
+            NodePowerMode::Light,
+            &mut power_light_sleep,
+            recording_wake,
+            &mut stream_opt,
+            stream_wanted,
+            &mut rebuild_backoff,
+            &mut override_recheck,
+            &mut audio_buffer,
+            &consumer,
+            16_000,
+            1,
+            &mut probe,
+            t0 + Duration::from_secs(2),
+            || panic!("already open"),
+        );
+        assert!(power_light_sleep);
+        assert!(stream_opt.is_some());
+        assert!(!mid_dropped.load(Ordering::SeqCst));
+
+        // Releasing recording wake now closes the mic immediately.
+        apply_audio_stream_action_with(
+            Some(AudioAction::Stop),
+            Some(false),
+            &mut stream_opt,
+            &mut stream_wanted,
+            power_light_sleep,
+            &mut recording_wake,
+            &mut rebuild_backoff,
+            &mut override_recheck,
+            &mut audio_buffer,
+            &consumer,
+            16_000,
+            1,
+            &mut probe,
+            t0 + Duration::from_secs(3),
+            || panic!("stop must not open"),
+        );
+        assert!(stream_opt.is_none());
+        assert!(mid_dropped.load(Ordering::SeqCst));
     }
 }

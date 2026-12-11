@@ -953,14 +953,7 @@ impl CycleClipManager {
             let Ok(mut registry) = self.media_demand_registry.lock() else {
                 return;
             };
-            resources
-                .into_iter()
-                .filter_map(|res| {
-                    registry
-                        .acquire(entity_id, consumer_id, res)
-                        .map(|t| t.targeted_control())
-                })
-                .collect()
+            registry.acquire_recording_consumer(entity_id, consumer_id, &resources)
         };
         self.enqueue_media_controls(controls);
     }
@@ -970,11 +963,7 @@ impl CycleClipManager {
             let Ok(mut registry) = self.media_demand_registry.lock() else {
                 return;
             };
-            registry
-                .release_consumer(consumer_id)
-                .into_iter()
-                .map(|t| t.targeted_control())
-                .collect()
+            registry.release_recording_consumer(consumer_id)
         };
         self.enqueue_media_controls(controls);
     }

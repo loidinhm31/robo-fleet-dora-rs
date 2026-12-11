@@ -31,8 +31,15 @@ impl MediaDemandTransition {
             jpeg_enabled: (self.resource == MediaResource::Jpeg).then_some(self.enabled),
             microphone_enabled: (self.resource == MediaResource::Microphone)
                 .then_some(self.enabled),
+            light_sleep_recording_wake: None,
         }
     }
+}
+
+pub fn is_recording_consumer(consumer_id: &str) -> bool {
+    consumer_id.starts_with("scheduled:")
+        || consumer_id.starts_with("recording:")
+        || consumer_id.starts_with("cycle_clip:")
 }
 
 /// In-memory effective-media state. One consumer can hold each resource once.
@@ -137,6 +144,7 @@ impl MediaDemandRegistry {
     }
 
     /// Release a pinned resource without consulting mutable fleet selection.
+    #[cfg(test)]
     pub fn release_consumer_resource(
         &mut self,
         consumer_id: &str,
@@ -245,6 +253,111 @@ impl MediaDemandRegistry {
             .any(|demand| demand.entity_id == entity_id && demand.resource == resource)
     }
 
+    pub fn has_recording_demand(&self, entity_id: &str) -> bool {
+        self.demands.iter().any(|demand| {
+            demand.entity_id == entity_id && is_recording_consumer(&demand.consumer_id)
+        })
+    }
+
+    /// Acquire recording resources for `consumer_id`. When an entity transitions
+    /// from zero to >=1 recording consumers, emits a single `TargetedMediaControl`
+    /// carrying `light_sleep_recording_wake: Some(true)` and full effective demand
+    /// so sleeping rover capture nodes wake camera/JPEG/mic even if a browser
+    /// already held aggregate demand.
+    pub fn acquire_recording_consumer(
+        &mut self,
+        entity_id: &str,
+        consumer_id: &str,
+        resources: &[MediaResource],
+    ) -> Vec<TargetedMediaControl> {
+        let was_recording = self.has_recording_demand(entity_id);
+        let transitions: Vec<_> = resources
+            .iter()
+            .filter_map(|&resource| self.acquire(entity_id, consumer_id, resource))
+            .collect();
+        let now_recording = self.has_recording_demand(entity_id);
+        if !was_recording && now_recording {
+            return vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: entity_id.to_owned(),
+                camera_enabled: Some(self.has_demand(entity_id, MediaResource::Camera)),
+                jpeg_enabled: Some(self.has_demand(entity_id, MediaResource::Jpeg)),
+                microphone_enabled: Some(self.has_demand(entity_id, MediaResource::Microphone)),
+                light_sleep_recording_wake: Some(true),
+            }];
+        }
+        transitions
+            .into_iter()
+            .map(|transition| transition.targeted_control())
+            .collect()
+    }
+
+    /// Release all resources owned by `consumer_id`. When an entity transitions
+    /// from >=1 to zero recording consumers, emits a single `TargetedMediaControl`
+    /// with `light_sleep_recording_wake: Some(false)` and remaining effective
+    /// demand so sleeping rover capture nodes close hardware immediately while
+    /// preserving any browser viewer intent for a future Wake.
+    pub fn release_recording_consumer(&mut self, consumer_id: &str) -> Vec<TargetedMediaControl> {
+        let had_recording: BTreeSet<String> = self
+            .demands
+            .iter()
+            .filter(|demand| demand.consumer_id == consumer_id)
+            .map(|demand| demand.entity_id.clone())
+            .filter(|entity_id| self.has_recording_demand(entity_id))
+            .collect();
+        let transitions = self.release_consumer(consumer_id);
+        let mut wake_cleared_entities = BTreeSet::new();
+        let mut controls = Vec::new();
+        for entity_id in &had_recording {
+            if !self.has_recording_demand(entity_id) {
+                wake_cleared_entities.insert(entity_id.clone());
+                controls.push(TargetedMediaControl {
+                    protocol_version: RECORDING_PROTOCOL_VERSION,
+                    entity_id: entity_id.clone(),
+                    camera_enabled: Some(self.has_demand(entity_id, MediaResource::Camera)),
+                    jpeg_enabled: Some(self.has_demand(entity_id, MediaResource::Jpeg)),
+                    microphone_enabled: Some(self.has_demand(entity_id, MediaResource::Microphone)),
+                    light_sleep_recording_wake: Some(false),
+                });
+            }
+        }
+        for transition in transitions {
+            if !wake_cleared_entities.contains(&transition.entity_id) {
+                controls.push(transition.targeted_control());
+            }
+        }
+        controls
+    }
+
+    /// Release every active consumer and clear `light_sleep_recording_wake` for any
+    /// entity that held recording demand at shutdown.
+    pub fn shutdown_controls(&mut self) -> Vec<TargetedMediaControl> {
+        let recording_entities: BTreeSet<String> = self
+            .demands
+            .iter()
+            .filter(|demand| is_recording_consumer(&demand.consumer_id))
+            .map(|demand| demand.entity_id.clone())
+            .collect();
+        let transitions = self.shutdown();
+        let mut controls = Vec::new();
+        for entity_id in &recording_entities {
+            controls.push(TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: entity_id.clone(),
+                camera_enabled: Some(false),
+                jpeg_enabled: Some(false),
+                microphone_enabled: Some(false),
+                light_sleep_recording_wake: Some(false),
+            });
+        }
+        for transition in transitions {
+            if !recording_entities.contains(&transition.entity_id) {
+                controls.push(transition.targeted_control());
+            }
+        }
+        controls
+    }
+
     /// Snapshot currently demanded resources for `entity_id` as a `TargetedMediaControl`
     /// command suitable for replaying after a rover wake or during cycle-clip warmup.
     pub fn snapshot_entity_controls(&self, entity_id: &str) -> Option<TargetedMediaControl> {
@@ -257,15 +370,19 @@ impl MediaDemandRegistry {
         let microphone_enabled = self
             .has_demand(entity_id, MediaResource::Microphone)
             .then_some(true);
-        (camera_enabled.is_some() || jpeg_enabled.is_some() || microphone_enabled.is_some()).then(
-            || TargetedMediaControl {
-                protocol_version: RECORDING_PROTOCOL_VERSION,
-                entity_id: entity_id.to_owned(),
-                camera_enabled,
-                jpeg_enabled,
-                microphone_enabled,
-            },
-        )
+        let light_sleep_recording_wake = self.has_recording_demand(entity_id).then_some(true);
+        (camera_enabled.is_some()
+            || jpeg_enabled.is_some()
+            || microphone_enabled.is_some()
+            || light_sleep_recording_wake.is_some())
+        .then(|| TargetedMediaControl {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            entity_id: entity_id.to_owned(),
+            camera_enabled,
+            jpeg_enabled,
+            microphone_enabled,
+            light_sleep_recording_wake,
+        })
     }
 }
 
@@ -477,5 +594,102 @@ mod tests {
 
         registry.release_consumer("browser:1:stream");
         assert_eq!(registry.snapshot_entity_controls("rover-a"), None);
+    }
+
+    #[test]
+    fn recording_consumer_emits_light_sleep_wake_transitions_even_with_browser_demand() {
+        let mut registry = MediaDemandRegistry::default();
+        let all_resources = [
+            MediaResource::Camera,
+            MediaResource::Jpeg,
+            MediaResource::Microphone,
+        ];
+        // Browser already holds camera + jpeg.
+        registry.acquire("rover-a", "browser:1:stream", MediaResource::Camera);
+        registry.acquire("rover-a", "browser:1:stream", MediaResource::Jpeg);
+        assert!(!registry.has_recording_demand("rover-a"));
+
+        // Scheduled recording acquires all 3 -> emits single wake=true control with full demand.
+        let wake_controls =
+            registry.acquire_recording_consumer("rover-a", "scheduled:g1:1", &all_resources);
+        assert!(registry.has_recording_demand("rover-a"));
+        assert_eq!(
+            wake_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-a".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(true),
+                light_sleep_recording_wake: Some(true),
+            }]
+        );
+        assert_eq!(
+            registry
+                .snapshot_entity_controls("rover-a")
+                .unwrap()
+                .light_sleep_recording_wake,
+            Some(true)
+        );
+
+        // Second overlapping recording consumer does not flap wake.
+        assert!(registry
+            .acquire_recording_consumer("rover-a", "recording:manual-1", &all_resources)
+            .is_empty());
+
+        // Releasing first consumer keeps recording wake active while second remains.
+        assert!(registry
+            .release_recording_consumer("scheduled:g1:1")
+            .is_empty());
+        assert!(registry.has_recording_demand("rover-a"));
+
+        // Releasing last recording consumer clears wake=false while preserving browser camera/jpeg.
+        let sleep_controls = registry.release_recording_consumer("recording:manual-1");
+        assert!(!registry.has_recording_demand("rover-a"));
+        assert_eq!(
+            sleep_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-a".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(false),
+                light_sleep_recording_wake: Some(false),
+            }]
+        );
+        assert_eq!(
+            registry
+                .snapshot_entity_controls("rover-a")
+                .unwrap()
+                .light_sleep_recording_wake,
+            None
+        );
+    }
+
+    #[test]
+    fn shutdown_controls_clears_light_sleep_recording_wake() {
+        let mut registry = MediaDemandRegistry::default();
+        registry.acquire_recording_consumer(
+            "rover-a",
+            "scheduled:g1:1",
+            &[
+                MediaResource::Camera,
+                MediaResource::Jpeg,
+                MediaResource::Microphone,
+            ],
+        );
+        let controls = registry.shutdown_controls();
+        assert_eq!(
+            controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-a".into(),
+                camera_enabled: Some(false),
+                jpeg_enabled: Some(false),
+                microphone_enabled: Some(false),
+                light_sleep_recording_wake: Some(false),
+            }]
+        );
+        assert!(registry.shutdown_controls().is_empty());
     }
 }

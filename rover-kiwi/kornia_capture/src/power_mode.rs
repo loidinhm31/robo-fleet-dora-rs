@@ -29,11 +29,13 @@ pub fn parse_power_mode_param(key: &str, value: &Value) -> Option<NodePowerMode>
     }
 }
 
-/// Tracks desired camera open demand separately from power light-sleep suppression.
+/// Tracks desired camera open demand separately from power light-sleep suppression
+/// and recording-only light-sleep wake overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerModeGate {
     desired_camera_open: bool,
     light_sleep: bool,
+    recording_wake: bool,
 }
 
 impl Default for PowerModeGate {
@@ -41,6 +43,7 @@ impl Default for PowerModeGate {
         Self {
             desired_camera_open: true,
             light_sleep: false,
+            recording_wake: false,
         }
     }
 }
@@ -50,12 +53,16 @@ impl PowerModeGate {
         self.light_sleep
     }
 
+    pub fn is_recording_wake(&self) -> bool {
+        self.recording_wake
+    }
+
     pub fn desired_camera_open(&self) -> bool {
         self.desired_camera_open
     }
 
     pub fn should_hold_camera_open(&self) -> bool {
-        self.desired_camera_open && !self.light_sleep
+        self.desired_camera_open && (!self.light_sleep || self.recording_wake)
     }
 
     /// Record explicit camera demand from web/voice/targeted controls and return whether hardware should stay open.
@@ -64,6 +71,14 @@ impl PowerModeGate {
             CameraAction::Start => true,
             CameraAction::Stop => false,
         };
+        self.should_hold_camera_open()
+    }
+
+    /// Update recording-only light-sleep wake override when present.
+    pub fn apply_recording_wake(&mut self, wake: Option<bool>) -> bool {
+        if let Some(next_wake) = wake {
+            self.recording_wake = next_wake;
+        }
         self.should_hold_camera_open()
     }
 
@@ -215,5 +230,35 @@ mod tests {
         backoff.reset();
         assert!(!backoff.is_due(cursor + super::Duration::from_secs(60)));
         assert!(backoff.record_failure(cursor));
+    }
+
+    #[test]
+    fn recording_wake_opens_camera_during_light_sleep_and_closes_on_release() {
+        let mut gate = PowerModeGate::default();
+        assert!(gate.apply_power_mode(NodePowerMode::Light));
+        assert!(!gate.should_hold_camera_open());
+        assert!(!gate.is_recording_wake());
+
+        // Scheduled recording wakes camera during LightSleep.
+        assert!(gate.apply_recording_wake(Some(true)));
+        assert!(gate.is_light_sleep());
+        assert!(gate.is_recording_wake());
+        assert!(gate.should_hold_camera_open());
+
+        // Unspecified wake field leaves override untouched.
+        assert!(gate.apply_recording_wake(None));
+        assert!(gate.should_hold_camera_open());
+
+        // Release clears wake and suppresses camera immediately while preserving desired_camera_open.
+        assert!(!gate.apply_recording_wake(Some(false)));
+        assert!(gate.desired_camera_open());
+        assert!(gate.is_light_sleep());
+        assert!(!gate.is_recording_wake());
+        assert!(!gate.should_hold_camera_open());
+
+        // Explicit Stop while recording_wake=true still closes camera.
+        assert!(gate.apply_recording_wake(Some(true)));
+        assert!(!gate.apply_camera_action(&CameraAction::Stop));
+        assert!(!gate.should_hold_camera_open());
     }
 }

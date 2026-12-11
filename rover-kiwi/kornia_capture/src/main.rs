@@ -326,11 +326,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             match serde_json::from_slice::<CameraControl>(binary_array.value(0)) {
                                 Ok(ctrl) => {
                                     tracing::info!(
-                                        "Camera control from {source}: {:?}",
-                                        ctrl.command
-                                    );
-                                    handle_camera_action(
+                                        "Camera control from {source}: {:?} (recording_wake={:?})",
                                         ctrl.command,
+                                        ctrl.light_sleep_recording_wake
+                                    );
+                                    handle_camera_control(
+                                        Some(ctrl.command),
+                                        ctrl.light_sleep_recording_wake,
                                         &mut power_gate,
                                         &mut camera_opt,
                                         &mut reopen_backoff,
@@ -418,19 +420,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 local_entity_id.as_deref(),
                             ) {
                                 Ok(Some(control)) => {
-                                    if let Some(camera_action) =
-                                        apply_targeted_media_control_to_video(
-                                            &control,
-                                            &mut view_output,
-                                        )
+                                    let camera_action = apply_targeted_media_control_to_video(
+                                        &control,
+                                        &mut view_output,
+                                    );
+                                    if camera_action.is_some()
+                                        || control.light_sleep_recording_wake.is_some()
                                     {
                                         tracing::info!(
                                             entity_id = %control.entity_id,
                                             ?camera_action,
+                                            recording_wake = ?control.light_sleep_recording_wake,
                                             "Targeted media control camera action"
                                         );
-                                        handle_camera_action(
+                                        handle_camera_control(
                                             camera_action,
+                                            control.light_sleep_recording_wake,
                                             &mut power_gate,
                                             &mut camera_opt,
                                             &mut reopen_backoff,
@@ -531,7 +536,7 @@ fn capture_tick_frame<C, F>(
     capture_metrics: &mut MetricWindow,
     grab: impl FnOnce(&mut C) -> Result<Option<F>, Box<dyn std::error::Error>>,
 ) -> Result<Option<(Instant, F)>, Box<dyn std::error::Error>> {
-    if power_gate.is_light_sleep() {
+    if power_gate.is_light_sleep() && !power_gate.should_hold_camera_open() {
         return Ok(None);
     }
     let capture_started = Instant::now();
@@ -571,6 +576,7 @@ where
         let mode_changed = power_gate.apply_power_mode(mode);
         match mode {
             NodePowerMode::Light if mode_changed => enter_light_sleep(
+                power_gate,
                 camera_opt,
                 reopen_backoff,
                 vision_worker,
@@ -600,25 +606,29 @@ where
     Ok(())
 }
 
-fn handle_camera_action(
-    action: CameraAction,
+fn handle_camera_control(
+    action: Option<CameraAction>,
+    recording_wake: Option<bool>,
     power_gate: &mut PowerModeGate,
     camera_opt: &mut Option<CameraCapture>,
     reopen_backoff: &mut CameraReopenBackoff,
     source_type: &str,
     source_uri: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    handle_camera_action_with(
+    handle_camera_control_with(
         action,
+        recording_wake,
         power_gate,
         camera_opt,
         reopen_backoff,
         source_type,
         source_uri,
+        Instant::now(),
         build_camera,
     )
 }
 
+#[cfg(test)]
 fn handle_camera_action_with<C, F>(
     action: CameraAction,
     power_gate: &mut PowerModeGate,
@@ -632,19 +642,78 @@ where
     C: CameraDevice,
     F: FnMut(&str, &str) -> Result<C, Box<dyn std::error::Error>>,
 {
-    power_gate.apply_camera_action(&action);
-    if matches!(action, CameraAction::Stop) {
+    handle_camera_control_with(
+        Some(action),
+        None,
+        power_gate,
+        camera_opt,
+        reopen_backoff,
+        source_type,
+        source_uri,
+        Instant::now(),
+        open_camera,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_camera_control_with<C, F>(
+    action: Option<CameraAction>,
+    recording_wake: Option<bool>,
+    power_gate: &mut PowerModeGate,
+    camera_opt: &mut Option<C>,
+    reopen_backoff: &mut CameraReopenBackoff,
+    source_type: &str,
+    source_uri: &str,
+    now: Instant,
+    open_camera: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    C: CameraDevice,
+    F: FnMut(&str, &str) -> Result<C, Box<dyn std::error::Error>>,
+{
+    if let Some(ref action) = action {
+        power_gate.apply_camera_action(action);
+    }
+    power_gate.apply_recording_wake(recording_wake);
+    if !power_gate.should_hold_camera_open() {
         reopen_backoff.reset();
+        if let Some(cam) = camera_opt.take() {
+            cam.close_device()?;
+            tracing::info!(
+                ?action,
+                light_sleep = power_gate.is_light_sleep(),
+                recording_wake = power_gate.is_recording_wake(),
+                "Camera stopped"
+            );
+        } else if power_gate.is_light_sleep() {
+            tracing::info!(
+                ?action,
+                desired_camera_open = power_gate.desired_camera_open(),
+                "Recorded camera demand while in light sleep; keeping camera closed"
+            );
+        }
+        return Ok(());
     }
     if power_gate.is_light_sleep() {
-        tracing::info!(
-            ?action,
-            desired_camera_open = power_gate.desired_camera_open(),
-            "Recorded camera demand while in light sleep; keeping camera closed"
+        try_reopen_demanded_camera_with(
+            power_gate,
+            camera_opt,
+            reopen_backoff,
+            source_type,
+            source_uri,
+            now,
+            open_camera,
+            "Failed to open camera for light-sleep recording wake; keeping node alive",
         );
         return Ok(());
     }
-    apply_camera_action_with(action, camera_opt, source_type, source_uri, open_camera)?;
+    apply_camera_action_with(
+        CameraAction::Start,
+        camera_opt,
+        source_type,
+        source_uri,
+        open_camera,
+    )?;
     if camera_opt.is_some() {
         reopen_backoff.reset();
     }
@@ -652,6 +721,7 @@ where
 }
 
 fn enter_light_sleep<C: CameraDevice, S: TelemetrySink>(
+    power_gate: &PowerModeGate,
     camera_opt: &mut Option<C>,
     reopen_backoff: &mut CameraReopenBackoff,
     vision_worker: &mut Option<VisionWorker>,
@@ -659,18 +729,25 @@ fn enter_light_sleep<C: CameraDevice, S: TelemetrySink>(
     last_capture: &mut Option<Instant>,
     telemetry_sink: &mut S,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    tracing::info!("Entering light sleep power mode");
-    reopen_backoff.reset();
-    if let Some(cam) = camera_opt.take() {
-        if let Err(err) = cam.close_device() {
-            tracing::warn!(error = %err, "Failed to close camera cleanly when entering light sleep");
-        } else {
-            tracing::info!("Camera closed for light sleep");
+    tracing::info!(
+        recording_wake = power_gate.is_recording_wake(),
+        "Entering light sleep power mode"
+    );
+    if !power_gate.should_hold_camera_open() {
+        reopen_backoff.reset();
+        if let Some(cam) = camera_opt.take() {
+            if let Err(err) = cam.close_device() {
+                tracing::warn!(error = %err, "Failed to close camera cleanly when entering light sleep");
+            } else {
+                tracing::info!("Camera closed for light sleep");
+            }
         }
+        *last_capture = None;
+    } else {
+        tracing::info!("Keeping camera open during light sleep for active recording wake");
     }
     shutdown_worker(vision_worker);
     vision_submission.disable();
-    *last_capture = None;
     send_disabled_tracking_telemetry(telemetry_sink)?;
     Ok(())
 }
@@ -1692,6 +1769,7 @@ mod tests {
             camera_enabled: Some(true),
             jpeg_enabled: Some(true),
             microphone_enabled: None,
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1708,6 +1786,7 @@ mod tests {
             camera_enabled: Some(false),
             jpeg_enabled: Some(false),
             microphone_enabled: Some(true),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1730,6 +1809,7 @@ mod tests {
             camera_enabled: None,
             jpeg_enabled: None,
             microphone_enabled: Some(false),
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1749,6 +1829,7 @@ mod tests {
             camera_enabled: Some(true),
             jpeg_enabled: Some(true),
             microphone_enabled: None,
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 
@@ -1771,6 +1852,7 @@ mod tests {
             camera_enabled: None,
             jpeg_enabled: None,
             microphone_enabled: None,
+            light_sleep_recording_wake: None,
         })
         .unwrap();
 

@@ -553,6 +553,7 @@ fn release_and_collect_stops(
                 camera_enabled,
                 jpeg_enabled,
                 microphone_enabled,
+                light_sleep_recording_wake: None,
             });
         }
     }
@@ -2027,15 +2028,17 @@ fn setup_socketio(
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 let target = client_media_entity(&shared_state_clone, &socket_id_clone);
-                if !check_socket_command_allowed(
-                    &shared_state_clone,
-                    &socket,
-                    "camera_control",
-                    &target,
-                ) {
-                    return;
-                }
                 if let Ok(web_cmd) = serde_json::from_value::<WebCameraCommand>(data) {
+                    if camera_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "camera_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     tracing::debug!("Received camera control: {:?}", web_cmd.command);
                     for state in apply_camera_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
@@ -2065,16 +2068,17 @@ fn setup_socketio(
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 let target = client_media_entity(&shared_state_clone, &socket_id_clone);
-                if !check_socket_command_allowed(
-                    &shared_state_clone,
-                    &socket,
-                    "stream_control",
-                    &target,
-                ) {
-                    return;
-                }
-
                 if let Ok(web_cmd) = serde_json::from_value::<WebStreamControlCommand>(data) {
+                    if stream_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "stream_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     for state in apply_stream_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
                             &io_for_media_clone,
@@ -2103,15 +2107,17 @@ fn setup_socketio(
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
                 let target = client_media_entity(&shared_state_clone, &socket_id_clone);
-                if !check_socket_command_allowed(
-                    &shared_state_clone,
-                    &socket,
-                    "audio_control",
-                    &target,
-                ) {
-                    return;
-                }
                 if let Ok(web_cmd) = serde_json::from_value::<WebAudioCommand>(data) {
+                    if audio_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "audio_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     tracing::debug!("Received audio control: {:?}", web_cmd.command);
                     for state in apply_audio_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
@@ -4689,16 +4695,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Event::Stop(_) => {
-                let transitions = state_for_video
+                let controls = state_for_video
                     .media_demand_registry
                     .lock()
                     .ok()
-                    .map(|mut registry| registry.shutdown())
+                    .map(|mut registry| registry.shutdown_controls())
                     .unwrap_or_default();
-                for control in transitions
-                    .into_iter()
-                    .map(|transition| transition.targeted_control())
-                {
+                for control in controls {
                     if let Ok(serialized) = serde_json::to_vec(&control) {
                         let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
                         if let Ok(mut node) = node_handle.lock() {
@@ -5037,26 +5040,21 @@ fn enqueue_recording_demand(
         MediaResource::Jpeg,
         MediaResource::Microphone,
     ];
-    let transitions = shared_state
+    let controls = shared_state
         .media_demand_registry
         .lock()
         .map_err(|_| "media demand unavailable")
         .map(|mut registry| {
-            resources
-                .into_iter()
-                .filter_map(|resource| {
-                    if enabled {
-                        registry.acquire(entity_id, consumer_id, resource)
-                    } else {
-                        registry.release_consumer_resource(consumer_id, resource)
-                    }
-                })
-                .collect::<Vec<_>>()
+            if enabled {
+                registry.acquire_recording_consumer(entity_id, consumer_id, &resources)
+            } else {
+                registry.release_recording_consumer(consumer_id)
+            }
         })?;
-    enqueue_media_transitions(
+    enqueue_media_controls(
         &shared_state.targeted_media_control_queue,
         &shared_state.targeted_media_control_notify,
-        transitions,
+        controls,
     );
     Ok(())
 }
@@ -5071,16 +5069,18 @@ fn rename_recording_demand(shared_state: &SharedState, request_id: &str, recordi
 }
 
 fn release_recording_demand(shared_state: &SharedState, recording_id: &str) {
-    let transitions = shared_state
+    let controls = shared_state
         .media_demand_registry
         .lock()
         .ok()
-        .map(|mut registry| registry.release_consumer(&recording_consumer_id(recording_id)))
+        .map(|mut registry| {
+            registry.release_recording_consumer(&recording_consumer_id(recording_id))
+        })
         .unwrap_or_default();
-    enqueue_media_transitions(
+    enqueue_media_controls(
         &shared_state.targeted_media_control_queue,
         &shared_state.targeted_media_control_notify,
-        transitions,
+        controls,
     );
 }
 
@@ -5546,6 +5546,30 @@ fn client_media_entity(shared_state: &SharedState, socket_id: &str) -> String {
         .unwrap_or_else(|| selected_target_entity(shared_state))
 }
 
+fn camera_control_requires_active_power(cmd: &WebCameraCommand) -> bool {
+    !matches!(
+        convert_web_command_to_camera_command(cmd),
+        Some(CameraAction::Stop)
+    )
+}
+
+fn audio_control_requires_active_power(cmd: &WebAudioCommand) -> bool {
+    !matches!(
+        convert_web_command_to_audio_command(cmd),
+        Some(AudioAction::Stop)
+    )
+}
+
+fn stream_control_requires_active_power(cmd: &WebStreamControlCommand) -> bool {
+    let starts_video = match cmd.command.as_str() {
+        "start" | "resume" => cmd.video_enabled != Some(false),
+        "stop" | "pause" => false,
+        _ => true,
+    };
+    let starts_audio = cmd.audio_enabled == Some(true);
+    starts_video || starts_audio
+}
+
 fn check_socket_command_allowed(
     shared_state: &SharedState,
     socket: &SocketRef,
@@ -5998,6 +6022,26 @@ fn spawn_wake_media_resync_with_delays(
 fn handle_power_transition(shared_state: &SharedState, transition: PowerStateTransition) {
     shared_state.cycle_clip.on_power_state(&transition.snapshot);
 
+    if transition.snapshot.mode == PowerMode::LightSleep {
+        let entity_id = &transition.snapshot.entity_id;
+        let active_recording_controls =
+            shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .and_then(|registry| {
+                    registry
+                        .has_recording_demand(entity_id)
+                        .then(|| registry.snapshot_entity_controls(entity_id))
+                        .flatten()
+                });
+        enqueue_media_controls(
+            &shared_state.targeted_media_control_queue,
+            &shared_state.targeted_media_control_notify,
+            active_recording_controls,
+        );
+    }
+
     if transition.snapshot.mode == PowerMode::Active
         && matches!(
             transition.previous_mode,
@@ -6382,6 +6426,7 @@ mod tests {
                 camera_enabled: Some(false),
                 jpeg_enabled: Some(false),
                 microphone_enabled: None,
+                light_sleep_recording_wake: None,
             }]
         );
     }
@@ -6435,6 +6480,7 @@ mod tests {
                 camera_enabled: None,
                 jpeg_enabled: None,
                 microphone_enabled: Some(false),
+                light_sleep_recording_wake: None,
             }]
         );
     }
@@ -6474,6 +6520,7 @@ mod tests {
                     camera_enabled: Some(false),
                     jpeg_enabled: Some(false),
                     microphone_enabled: None,
+                    light_sleep_recording_wake: None,
                 },
                 TargetedMediaControl {
                     protocol_version: RECORDING_PROTOCOL_VERSION,
@@ -6481,6 +6528,7 @@ mod tests {
                     camera_enabled: None,
                     jpeg_enabled: None,
                     microphone_enabled: Some(false),
+                    light_sleep_recording_wake: None,
                 },
             ]
         );
@@ -6601,6 +6649,7 @@ mod tests {
                 camera_enabled: None,
                 jpeg_enabled: Some(false),
                 microphone_enabled: None,
+                light_sleep_recording_wake: None,
             }]
         );
 
@@ -6817,6 +6866,14 @@ mod tests {
 
         // Recorder demand also keeps media_state active when the last browser stops.
         enqueue_recording_demand(&state, "rover-kiwi", "recording:rec-1", true).unwrap();
+        let wake_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(wake_controls.len(), 1);
+        assert_eq!(wake_controls[0].light_sleep_recording_wake, Some(true));
         let after_s2_stop = apply_stream_control(
             &state,
             "s2",
@@ -8633,5 +8690,206 @@ mod tests {
             .lock()
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_recording_during_light_sleep_emits_wake_and_release_while_preserving_browser_demand(
+    ) {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(false),
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        // Enter LightSleep before scheduled recording fires.
+        let light_snap = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::LightSleep,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_001_000,
+            boot_id: None,
+        };
+        state.power_client.apply_snapshot(light_snap.clone());
+        handle_power_transition(
+            &state,
+            PowerStateTransition {
+                previous_mode: Some(PowerMode::Active),
+                snapshot: light_snap,
+            },
+        );
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
+
+        // Complete the reconciliation snapshot barrier as media_recorder does on startup.
+        state
+            .scheduled_coordinator
+            .lock()
+            .unwrap()
+            .reconcile_snapshot(&RecordingReconciliationSnapshot {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                sessions: Vec::new(),
+            });
+
+        // Scheduled Acquire during LightSleep must NOT be rejected and must emit wake=true.
+        let now_ms = unix_now_ms();
+        let acquire_intent = ScheduledRecordingIntent {
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            occurrence_id: uuid::Uuid::new_v4().to_string(),
+            group_id: "group-ls".into(),
+            generation: 1,
+            entity_id: "rover-kiwi".into(),
+            start_request_id: uuid::Uuid::new_v4().to_string(),
+            planned_start_ms: now_ms,
+            planned_end_ms: now_ms + 60_000,
+            relative_directory: "scheduled".into(),
+            action: ScheduledRecordingIntentAction::Acquire,
+        };
+        handle_scheduled_recording_intent(&state, acquire_intent);
+
+        let acquire_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            acquire_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(true),
+                light_sleep_recording_wake: Some(true),
+            }]
+        );
+
+        // Releasing scheduled consumer clears wake=false while keeping browser camera/jpeg demand.
+        enqueue_recording_demand(&state, "", "scheduled:group-ls:1", false).unwrap();
+        let release_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            release_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(false),
+                light_sleep_recording_wake: Some(false),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn entering_light_sleep_during_active_scheduled_recording_replays_recording_wake() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        enqueue_recording_demand(&state, "rover-kiwi", "scheduled:group-mid:1", true).unwrap();
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let light_snap = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::LightSleep,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_002_000,
+            boot_id: None,
+        };
+        handle_power_transition(
+            &state,
+            PowerStateTransition {
+                previous_mode: Some(PowerMode::Active),
+                snapshot: light_snap,
+            },
+        );
+
+        let replayed: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(true),
+                light_sleep_recording_wake: Some(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn media_stop_commands_bypass_power_sleep_gate_while_starts_remain_blocked() {
+        assert!(!audio_control_requires_active_power(&WebAudioCommand {
+            command: "stop".into(),
+        }));
+        assert!(audio_control_requires_active_power(&WebAudioCommand {
+            command: "start".into(),
+        }));
+        assert!(audio_control_requires_active_power(&WebAudioCommand {
+            command: "unknown".into(),
+        }));
+
+        assert!(!camera_control_requires_active_power(&WebCameraCommand {
+            command: "stop".into(),
+        }));
+        assert!(camera_control_requires_active_power(&WebCameraCommand {
+            command: "start".into(),
+        }));
+
+        assert!(!stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: Some(false),
+                audio_enabled: Some(false),
+                target_fps: None,
+            }
+        ));
+        assert!(stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: Some(false),
+                audio_enabled: Some(true),
+                target_fps: None,
+            }
+        ));
+        assert!(stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: None,
+                target_fps: None,
+            }
+        ));
     }
 }
