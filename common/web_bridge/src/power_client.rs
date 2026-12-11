@@ -151,46 +151,42 @@ impl PowerClient {
     }
 
     /// Atomically apply a validated snapshot if monotonic (`boot_id` changed or `updated_at_ms >= existing`)
-    /// and emit a `PowerStateTransition` when `mode` or `active_cycle_id` changes.
+    /// and emit a `PowerStateTransition` in FIFO order while holding the `states` write guard.
     pub fn apply_snapshot(&self, snapshot: PowerStateSnapshot) -> bool {
-        let transition = {
-            let Ok(mut guard) = self.states.write() else {
-                return false;
-            };
-            if let Some(existing) = guard.get(&snapshot.entity_id) {
-                if existing.boot_id == snapshot.boot_id
-                    && snapshot.updated_at_ms < existing.updated_at_ms
-                {
-                    debug!(
-                        entity_id = %snapshot.entity_id,
-                        existing_updated_at_ms = existing.updated_at_ms,
-                        incoming_updated_at_ms = snapshot.updated_at_ms,
-                        "ignoring stale power state snapshot"
-                    );
-                    return false;
-                }
-            }
-            let previous = guard.insert(snapshot.entity_id.clone(), snapshot.clone());
-            let previous_mode = previous.as_ref().map(|prev| prev.mode);
-            let previous_active_cycle_id = previous
-                .as_ref()
-                .and_then(|prev| prev.active_cycle_id.as_deref());
-            let changed = previous_mode != Some(snapshot.mode)
-                || previous_active_cycle_id != snapshot.active_cycle_id.as_deref();
-            changed.then_some(PowerStateTransition {
-                previous_mode,
-                snapshot,
-            })
+        let sender = self
+            .transition_tx
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Ok(mut guard) = self.states.write() else {
+            return false;
         };
-
-        if let Some(transition) = transition {
-            let sender = self
-                .transition_tx
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone());
+        if let Some(existing) = guard.get(&snapshot.entity_id) {
+            if existing.boot_id == snapshot.boot_id
+                && snapshot.updated_at_ms < existing.updated_at_ms
+            {
+                debug!(
+                    entity_id = %snapshot.entity_id,
+                    existing_updated_at_ms = existing.updated_at_ms,
+                    incoming_updated_at_ms = snapshot.updated_at_ms,
+                    "ignoring stale power state snapshot"
+                );
+                return false;
+            }
+        }
+        let previous = guard.insert(snapshot.entity_id.clone(), snapshot.clone());
+        let previous_mode = previous.as_ref().map(|prev| prev.mode);
+        let previous_active_cycle_id = previous
+            .as_ref()
+            .and_then(|prev| prev.active_cycle_id.as_deref());
+        let changed = previous_mode != Some(snapshot.mode)
+            || previous_active_cycle_id != snapshot.active_cycle_id.as_deref();
+        if changed {
             if let Some(tx) = sender {
-                let _ = tx.send(transition);
+                let _ = tx.send(PowerStateTransition {
+                    previous_mode,
+                    snapshot,
+                });
             }
         }
         true
@@ -966,5 +962,57 @@ mod tests {
         assert_eq!(parsed.mode, PowerMode::CycleClip);
         assert_eq!(buf, "event: power_state\ndata: {\"partial\"");
         assert!(take_next_sse_snapshot(&mut buf).is_none());
+    }
+
+    #[test]
+    fn apply_snapshot_concurrent_updates_preserve_fifo_transition_ordering() {
+        let boot_id = Uuid::new_v4().to_string();
+        for round in 0..200u64 {
+            let client = Arc::new(PowerClient::with_base_url("http://127.0.0.1:3031"));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            client.set_transition_sender(tx);
+
+            let base_ts = (round + 1) * 10;
+            let mut initial = sample_snapshot("rover-kiwi", PowerMode::Active);
+            initial.boot_id = Some(boot_id.clone());
+            initial.updated_at_ms = base_ts;
+            assert!(client.apply_snapshot(initial));
+            let _ = rx.try_recv().unwrap();
+
+            let mut s1 = sample_snapshot("rover-kiwi", PowerMode::Standby);
+            s1.boot_id = Some(boot_id.clone());
+            s1.updated_at_ms = base_ts + 1;
+
+            let mut s2 = sample_snapshot("rover-kiwi", PowerMode::LightSleep);
+            s2.boot_id = Some(boot_id.clone());
+            s2.updated_at_ms = base_ts + 2;
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let c1 = client.clone();
+            let b1 = barrier.clone();
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                c1.apply_snapshot(s1);
+            });
+            let c2 = client.clone();
+            let b2 = barrier.clone();
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                c2.apply_snapshot(s2);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let mut transitions = Vec::new();
+            while let Ok(tr) = rx.try_recv() {
+                transitions.push(tr);
+            }
+            assert!(!transitions.is_empty());
+            assert_eq!(transitions[0].previous_mode, Some(PowerMode::Active));
+            for pair in transitions.windows(2) {
+                assert_eq!(pair[1].previous_mode, Some(pair[0].snapshot.mode));
+                assert!(pair[0].snapshot.updated_at_ms < pair[1].snapshot.updated_at_ms);
+            }
+        }
     }
 }

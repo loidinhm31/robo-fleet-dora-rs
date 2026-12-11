@@ -1562,7 +1562,7 @@ fn setup_socketio(
             tokio::spawn(async move {
                 let reply = execute_power_command(&state, req).await;
                 emit_power_command_result(&socket, &reply);
-                if let Some(snapshot) = &reply.snapshot {
+                if let Some(snapshot) = accepted_reply_snapshot(&reply) {
                     broadcast_power_state(&io_broadcast, &state.session_registry, snapshot);
                 }
             });
@@ -5439,6 +5439,10 @@ fn emit_power_state(socket: &SocketRef, snapshot: &PowerStateSnapshot) {
     }
 }
 
+fn accepted_reply_snapshot(reply: &PowerCommandReply) -> Option<&PowerStateSnapshot> {
+    reply.accepted.then_some(reply.snapshot.as_ref()).flatten()
+}
+
 fn broadcast_power_state(
     io: &SocketIo,
     session_registry: &SessionRegistry,
@@ -5684,7 +5688,15 @@ async fn drain_active_recordings_for_standby(
             break;
         }
         let stop_req_id = uuid::Uuid::new_v4().to_string();
-        let _ = shared_state.recording.admit_internal(&stop_req_id);
+        if let Err(err) = shared_state.recording.admit_internal(&stop_req_id) {
+            tracing::warn!(
+                entity_id,
+                recording_id = %rec_id,
+                stop_request_id = %stop_req_id,
+                %err,
+                "failed to admit standby pre-stop recording command"
+            );
+        }
         let stop_cmd = RecordingSessionCommand {
             protocol_version: RECORDING_PROTOCOL_VERSION,
             request_id: stop_req_id.clone(),
@@ -8464,5 +8476,52 @@ mod tests {
 
         sse_handle.abort();
         server_handle.abort();
+    }
+
+    #[test]
+    fn accepted_reply_snapshot_filters_out_rejected_replies() {
+        let snapshot = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::Standby,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+
+        let rejected = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: false,
+            reason_code: Some(PowerReasonCode::BusyTransition),
+            detail: Some("busy".into()),
+            snapshot: Some(snapshot.clone()),
+        };
+        assert!(accepted_reply_snapshot(&rejected).is_none());
+
+        let accepted = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: true,
+            reason_code: None,
+            detail: None,
+            snapshot: Some(snapshot.clone()),
+        };
+        assert_eq!(accepted_reply_snapshot(&accepted), Some(&snapshot));
+
+        let accepted_no_snap = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: true,
+            reason_code: None,
+            detail: None,
+            snapshot: None,
+        };
+        assert!(accepted_reply_snapshot(&accepted_no_snap).is_none());
     }
 }

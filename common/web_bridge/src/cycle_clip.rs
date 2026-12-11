@@ -25,7 +25,7 @@ pub const CYCLE_CLIP_RELATIVE_DIR: &str = "standby-cycles";
 #[derive(Debug)]
 enum CyclePhase {
     WaitingFirstFrame {
-        replay_abort: AbortHandle,
+        replay_abort: Option<AbortHandle>,
     },
     Starting {
         known_recording_id: Option<String>,
@@ -130,11 +130,15 @@ impl CycleClipManager {
                     request_ids.push(id);
                 }
                 match cycle.phase {
-                    CyclePhase::WaitingFirstFrame { replay_abort } => aborts.push(replay_abort),
+                    CyclePhase::WaitingFirstFrame {
+                        replay_abort: Some(replay_abort),
+                    } => aborts.push(replay_abort),
                     CyclePhase::Recording {
                         stop_timer_abort, ..
                     } => aborts.push(stop_timer_abort),
-                    CyclePhase::Starting { .. } | CyclePhase::Stopping { .. } => {}
+                    CyclePhase::WaitingFirstFrame { replay_abort: None }
+                    | CyclePhase::Starting { .. }
+                    | CyclePhase::Stopping { .. } => {}
                 }
             }
             (aborts, request_ids)
@@ -190,7 +194,7 @@ impl CycleClipManager {
                 stale_consumer_to_release = Some(old.consumer_id);
                 stale_request_ids = (old.request_id, old.stop_request_id);
                 stale_abort = match old.phase {
-                    CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
+                    CyclePhase::WaitingFirstFrame { replay_abort } => replay_abort,
                     CyclePhase::Recording {
                         stop_timer_abort, ..
                     } => Some(stop_timer_abort),
@@ -212,44 +216,24 @@ impl CycleClipManager {
         let consumer_id = format!("cycle-clip:{cycle_id}");
         self.acquire_cycle_demand(entity_id, &consumer_id);
 
-        let replay_manager = self.clone();
-        let entity_owned = entity_id.to_owned();
-        let cycle_owned = cycle_id.to_owned();
-        let first_frame_timeout = self.first_frame_timeout;
-        let replay_interval = self.media_replay_interval;
-        let replay_handle = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + first_frame_timeout;
-            loop {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    replay_manager
-                        .on_first_frame_timeout(&entity_owned, &cycle_owned)
-                        .await;
-                    break;
-                }
-                let sleep_dur = deadline.saturating_duration_since(now).min(replay_interval);
-                tokio::time::sleep(sleep_dur).await;
-                if tokio::time::Instant::now() >= deadline {
-                    replay_manager
-                        .on_first_frame_timeout(&entity_owned, &cycle_owned)
-                        .await;
-                    break;
-                }
-                replay_manager.replay_entity_media_controls(&entity_owned);
-            }
-        });
-
         let mut replace_abort = None;
         let mut replace_request_ids: (Option<String>, Option<String>) = (None, None);
+        let mut replace_consumer_to_release: Option<String> = None;
+        let mut started = false;
         if let Ok(mut cycles) = self.cycles.lock() {
+            if cycles
+                .get(entity_id)
+                .is_some_and(|c| c.cycle_id == cycle_id)
+            {
+                return;
+            }
+            // Insert ActiveCycle before spawning so first-frame timeout cannot race ahead of insertion.
             if let Some(old) = cycles.insert(
                 entity_id.to_owned(),
                 ActiveCycle {
                     cycle_id: cycle_id.to_owned(),
-                    consumer_id,
-                    phase: CyclePhase::WaitingFirstFrame {
-                        replay_abort: replay_handle.abort_handle(),
-                    },
+                    consumer_id: consumer_id.clone(),
+                    phase: CyclePhase::WaitingFirstFrame { replay_abort: None },
                     request_id: None,
                     stop_request_id: None,
                     clip_duration: self.clip_duration,
@@ -258,16 +242,55 @@ impl CycleClipManager {
                 },
             ) {
                 replace_request_ids = (old.request_id, old.stop_request_id);
+                if old.consumer_id != consumer_id {
+                    replace_consumer_to_release = Some(old.consumer_id);
+                }
                 replace_abort = match old.phase {
-                    CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
+                    CyclePhase::WaitingFirstFrame { replay_abort } => replay_abort,
                     CyclePhase::Recording {
                         stop_timer_abort, ..
                     } => Some(stop_timer_abort),
                     _ => None,
                 };
             }
-        } else {
-            replay_handle.abort();
+
+            let replay_manager = self.clone();
+            let entity_owned = entity_id.to_owned();
+            let cycle_owned = cycle_id.to_owned();
+            let first_frame_timeout = self.first_frame_timeout;
+            let replay_interval = self.media_replay_interval;
+            let replay_handle = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + first_frame_timeout;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        replay_manager
+                            .on_first_frame_timeout(&entity_owned, &cycle_owned)
+                            .await;
+                        break;
+                    }
+                    let sleep_dur = deadline.saturating_duration_since(now).min(replay_interval);
+                    tokio::time::sleep(sleep_dur).await;
+                    if tokio::time::Instant::now() >= deadline {
+                        replay_manager
+                            .on_first_frame_timeout(&entity_owned, &cycle_owned)
+                            .await;
+                        break;
+                    }
+                    replay_manager.replay_entity_media_controls(&entity_owned);
+                }
+            });
+
+            if let Some(cycle) = cycles.get_mut(entity_id) {
+                if let CyclePhase::WaitingFirstFrame { replay_abort } = &mut cycle.phase {
+                    *replay_abort = Some(replay_handle.abort_handle());
+                }
+            }
+            started = true;
+        }
+        if !started {
+            self.release_cycle_demand(&consumer_id);
+            return;
         }
         if let Some(abort) = replace_abort {
             abort.abort();
@@ -276,6 +299,9 @@ impl CycleClipManager {
             replace_request_ids.0.as_deref(),
             replace_request_ids.1.as_deref(),
         );
+        if let Some(old_consumer) = replace_consumer_to_release {
+            self.release_cycle_demand(&old_consumer);
+        }
         info!(entity_id, cycle_id, "started CycleClip first-frame wait");
     }
 
@@ -287,7 +313,7 @@ impl CycleClipManager {
                 cycle_id: String,
                 consumer_id: String,
                 request_id: String,
-                replay_abort: AbortHandle,
+                replay_abort: Option<AbortHandle>,
             },
         }
 
@@ -330,13 +356,34 @@ impl CycleClipManager {
             return;
         };
 
-        replay_abort.abort();
-        if let Err(err) = self.recording.admit_internal(&request_id) {
+        if let Some(abort) = replay_abort {
+            abort.abort();
+        }
+        self.admit_and_enqueue_cycle_start(entity_id, &cycle_id, &consumer_id, &request_id);
+    }
+
+    fn admit_and_enqueue_cycle_start(
+        &self,
+        entity_id: &str,
+        cycle_id: &str,
+        consumer_id: &str,
+        request_id: &str,
+    ) {
+        if let Err(err) = self.recording.admit_internal(request_id) {
             warn!(entity_id, cycle_id, request_id = %request_id, %err, "failed to admit CycleClip Start command");
+        }
+        let still_starting = self.cycles.lock().is_ok_and(|cycles| {
+            cycles
+                .get(entity_id)
+                .is_some_and(|c| c.request_id.as_deref() == Some(request_id))
+        });
+        if !still_starting {
+            self.recording.release_internal(request_id);
+            return;
         }
         let cmd = RecordingSessionCommand {
             protocol_version: RECORDING_PROTOCOL_VERSION,
-            request_id: request_id.clone(),
+            request_id: request_id.to_owned(),
             action: RecordingSessionAction::Start {
                 entity_id: entity_id.to_owned(),
                 relative_directory: CYCLE_CLIP_RELATIVE_DIR.to_owned(),
@@ -344,7 +391,7 @@ impl CycleClipManager {
         };
         if let Err(err) = self.recording.enqueue_command(cmd) {
             warn!(entity_id, cycle_id, %err, "failed to enqueue CycleClip Start command");
-            self.recording.release_internal(&request_id);
+            self.recording.release_internal(request_id);
             let removed = self
                 .cycles
                 .lock()
@@ -358,10 +405,10 @@ impl CycleClipManager {
                 })
                 .is_some();
             if removed {
-                self.release_cycle_demand(&consumer_id);
+                self.release_cycle_demand(consumer_id);
                 self.spawn_notify_cycle_done(
                     entity_id,
-                    &cycle_id,
+                    cycle_id,
                     None,
                     false,
                     Some("recording_queue_unavailable".to_string()),
@@ -615,7 +662,7 @@ impl CycleClipManager {
                         .remove(&status.entity_id)
                         .expect("checked cycle exists");
                     let abort = match removed.phase {
-                        CyclePhase::WaitingFirstFrame { replay_abort } => Some(replay_abort),
+                        CyclePhase::WaitingFirstFrame { replay_abort } => replay_abort,
                         CyclePhase::Recording {
                             stop_timer_abort, ..
                         } => Some(stop_timer_abort),
@@ -762,7 +809,7 @@ impl CycleClipManager {
                 consumer_id: String,
                 request_id: Option<String>,
                 stop_request_id: Option<String>,
-                replay_abort: AbortHandle,
+                replay_abort: Option<AbortHandle>,
             },
             EnqueueStop {
                 recording_id: String,
@@ -844,7 +891,9 @@ impl CycleClipManager {
                 stop_request_id,
                 replay_abort,
             } => {
-                replay_abort.abort();
+                if let Some(abort) = replay_abort {
+                    abort.abort();
+                }
                 self.release_internal_ids(request_id.as_deref(), stop_request_id.as_deref());
                 self.release_cycle_demand(&consumer_id);
                 self.spawn_notify_cycle_done(
@@ -1465,5 +1514,90 @@ mod tests {
 
         manager.shutdown();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cycle_clip_zero_first_frame_timeout_inserts_cycle_before_task_runs() {
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (base_url, server_handle) = spawn_cycle_done_server(done_tx).await;
+
+        let power_client = Arc::new(PowerClient::with_base_url(base_url));
+        let recording = RecordingState::from_env();
+        let media_registry = Arc::new(Mutex::new(MediaDemandRegistry::default()));
+        let media_queue = Arc::new(Mutex::new(Vec::new()));
+        let media_notify = Arc::new(Notify::new());
+
+        let manager = CycleClipManager::new(
+            power_client,
+            recording.clone(),
+            media_registry.clone(),
+            media_queue,
+            media_notify,
+            Duration::from_secs(10),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+
+        for idx in 0..50 {
+            let cycle_id = format!("cycle-zero-{idx}");
+            manager.on_power_state(&cycle_snapshot(
+                "rover-kiwi",
+                PowerMode::CycleClip,
+                Some(&cycle_id),
+            ));
+
+            let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+                .await
+                .expect("zero-timeout cycle must still notify cycle-done")
+                .unwrap();
+            assert_eq!(done.cycle_id, cycle_id);
+            assert!(!done.succeeded);
+            assert_eq!(done.detail.as_deref(), Some("first_frame_timeout"));
+            assert!(!manager.has_active_cycle("rover-kiwi"));
+            assert!(!media_registry
+                .lock()
+                .unwrap()
+                .has_demand("rover-kiwi", MediaResource::Camera));
+        }
+
+        manager.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn on_video_frame_start_releases_admitted_request_id_after_concurrent_shutdown() {
+        let power_client = Arc::new(PowerClient::with_base_url("http://127.0.0.1:3031"));
+        let recording = RecordingState::from_env();
+        let media_registry = Arc::new(Mutex::new(MediaDemandRegistry::default()));
+        let media_queue = Arc::new(Mutex::new(Vec::new()));
+        let media_notify = Arc::new(Notify::new());
+
+        let manager = CycleClipManager::new(
+            power_client,
+            recording.clone(),
+            media_registry,
+            media_queue,
+            media_notify,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        );
+
+        manager.on_power_state(&cycle_snapshot(
+            "rover-kiwi",
+            PowerMode::CycleClip,
+            Some("cycle-shutdown-race"),
+        ));
+        manager.shutdown();
+
+        manager.admit_and_enqueue_cycle_start(
+            "rover-kiwi",
+            "cycle-shutdown-race",
+            "cycle-clip:cycle-shutdown-race",
+            "req-after-shutdown",
+        );
+
+        assert_eq!(recording.internal_pending_len(), 0);
+        assert!(recording.next_command().is_none());
     }
 }
