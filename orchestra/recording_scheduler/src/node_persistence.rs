@@ -60,6 +60,40 @@ pub(crate) fn adopt<C: Clock>(
     }
 }
 
+pub(crate) fn persist(
+    tokio: &tokio::runtime::Runtime,
+    repository: &MongoRepository,
+    scheduler: &mut SchedulerRuntime<SystemClock>,
+) -> Result<()> {
+    for occurrence in scheduler.occurrences.values().cloned().collect::<Vec<_>>() {
+        let expected = scheduler.occurrence_revisions[&occurrence.occurrence_id];
+        let revision = tokio
+            .block_on(repository.save_occurrence(&occurrence, expected))
+            .map_err(eyre::Report::msg)?
+            .ok_or_else(|| eyre::eyre!("recording occurrence changed concurrently"))?;
+        scheduler
+            .occurrence_revisions
+            .insert(occurrence.occurrence_id, revision);
+    }
+    for group in scheduler.groups.values().cloned().collect::<Vec<_>>() {
+        let expected = scheduler.group_revisions[&group.group_id];
+        let revision = tokio
+            .block_on(repository.save_group(&group, expected))
+            .map_err(eyre::Report::msg)?
+            .ok_or_else(|| eyre::eyre!("recording group changed concurrently"))?;
+        scheduler.group_revisions.insert(group.group_id, revision);
+    }
+    for (group_id, revision) in std::mem::take(&mut scheduler.removed_group_revisions) {
+        let deleted = tokio
+            .block_on(repository.delete_group_cas(&group_id, revision))
+            .map_err(eyre::Report::msg)?;
+        if !deleted && revision != 0 {
+            return Err(eyre::eyre!("recording group changed concurrently"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,38 +243,4 @@ mod tests {
             updated_by: "test".into(),
         }
     }
-}
-
-pub(crate) fn persist(
-    tokio: &tokio::runtime::Runtime,
-    repository: &MongoRepository,
-    scheduler: &mut SchedulerRuntime<SystemClock>,
-) -> Result<()> {
-    for occurrence in scheduler.occurrences.values().cloned().collect::<Vec<_>>() {
-        let expected = scheduler.occurrence_revisions[&occurrence.occurrence_id];
-        let revision = tokio
-            .block_on(repository.save_occurrence(&occurrence, expected))
-            .map_err(eyre::Report::msg)?
-            .ok_or_else(|| eyre::eyre!("recording occurrence changed concurrently"))?;
-        scheduler
-            .occurrence_revisions
-            .insert(occurrence.occurrence_id, revision);
-    }
-    for group in scheduler.groups.values().cloned().collect::<Vec<_>>() {
-        let expected = scheduler.group_revisions[&group.group_id];
-        let revision = tokio
-            .block_on(repository.save_group(&group, expected))
-            .map_err(eyre::Report::msg)?
-            .ok_or_else(|| eyre::eyre!("recording group changed concurrently"))?;
-        scheduler.group_revisions.insert(group.group_id, revision);
-    }
-    for (group_id, revision) in std::mem::take(&mut scheduler.removed_group_revisions) {
-        let deleted = tokio
-            .block_on(repository.delete_group_cas(&group_id, revision))
-            .map_err(eyre::Report::msg)?;
-        if !deleted && revision != 0 {
-            return Err(eyre::eyre!("recording group changed concurrently"));
-        }
-    }
-    Ok(())
 }

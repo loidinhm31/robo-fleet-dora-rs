@@ -4,7 +4,7 @@ use robo_rover_lib::{
     RecordingScheduleReasonCode,
 };
 use uuid::Uuid;
-type ServiceError = (RecordingScheduleReasonCode, Option<RecordingSchedule>);
+type ServiceError = (RecordingScheduleReasonCode, Option<Box<RecordingSchedule>>);
 
 impl<C: Clock> ScheduleService<C> {
     pub(crate) async fn execute_valid(
@@ -167,9 +167,14 @@ impl<C: Clock> ScheduleService<C> {
             .await
             .map_err(unavailable)?
             .ok_or((RecordingScheduleReasonCode::NotFound, None))?;
-        (schedule.revision == expected)
-            .then_some(schedule.clone())
-            .ok_or((RecordingScheduleReasonCode::Conflict, Some(schedule)))
+        if schedule.revision == expected {
+            Ok(schedule)
+        } else {
+            Err((
+                RecordingScheduleReasonCode::Conflict,
+                Some(Box::new(schedule)),
+            ))
+        }
     }
 
     async fn replace(
@@ -199,7 +204,8 @@ impl<C: Clock> ScheduleService<C> {
             self.repository
                 .find_schedule(schedule_id)
                 .await
-                .map_err(unavailable)?,
+                .map_err(unavailable)?
+                .map(Box::new),
         ))
     }
 }

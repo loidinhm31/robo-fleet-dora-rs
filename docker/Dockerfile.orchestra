@@ -26,6 +26,7 @@ COPY robo_rover_lib/Cargo.toml robo_rover_lib/
 
 # Copy orchestra node Cargo.toml files
 COPY common/web_bridge/Cargo.toml common/web_bridge/
+COPY common/power_service/Cargo.toml common/power_service/
 COPY orchestra/central_speech_recognizer/Cargo.toml orchestra/central_speech_recognizer/
 COPY orchestra/command_parser/Cargo.toml orchestra/command_parser/
 COPY orchestra/media_recorder/Cargo.toml orchestra/media_recorder/
@@ -40,6 +41,7 @@ COPY orchestra orchestra/
 # Build all orchestra nodes
 RUN cargo build --release \
     -p web_bridge \
+    -p power_service \
     -p central_speech_recognizer \
     -p command_parser \
     -p media_recorder \
@@ -58,6 +60,7 @@ ARG FFMPEG_DEBIAN_VERSION=7:5.1.9-0+deb12u1
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
+    curl \
     "ffmpeg=${FFMPEG_DEBIAN_VERSION}" \
     libssl3 \
     libasound2 \
@@ -80,6 +83,7 @@ WORKDIR /app
 
 # Copy binaries from builder
 COPY --from=builder /build/target/release/web_bridge ./bin/
+COPY --from=builder /build/target/release/power_service ./bin/
 COPY --from=builder /build/target/release/central_speech_recognizer ./bin/
 COPY --from=builder /build/target/release/command_parser ./bin/
 COPY --from=builder /build/target/release/media_recorder ./bin/
@@ -92,13 +96,16 @@ COPY orchestra/orchestra-dataflow.yml ./dataflow/orchestra-dataflow.yml
 COPY orchestra/zenoh_bridge/zenoh_config.json5 ./config/zenoh_config.json5
 COPY models/scripts/model-manifest.sh ./scripts/model-manifest.sh
 COPY docker/scripts/sherpa-stt-profile-files.sh ./scripts/sherpa-stt-profile-files.sh
+COPY scripts/prune-dora-out.sh ./scripts/prune-dora-out.sh
 
 # Create directories for models and runtime data. The marker makes an absent
 # recording bind mount fail closed instead of silently writing to the image.
 RUN mkdir -p /models/sherpa-onnx/asr && \
     mkdir -p /recordings && \
+    mkdir -p /var/lib/robo-fleet && \
     touch /recordings/.image-layer-recording-root-marker && \
-    chown -R dora:dora /app
+    chmod +x /app/scripts/prune-dora-out.sh && \
+    chown -R dora:dora /app /var/lib/robo-fleet
 
 # Add entrypoint script
 COPY docker/scripts/entrypoint-orchestra.sh /entrypoint.sh
@@ -108,7 +115,7 @@ RUN chmod +x /entrypoint.sh
 ENV PATH="/app/bin:${PATH}"
 
 # Expose ports
-EXPOSE 3030 7447
+EXPOSE 3030 7447 7449
 
 USER dora
 

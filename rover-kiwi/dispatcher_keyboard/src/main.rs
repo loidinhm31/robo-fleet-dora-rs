@@ -10,7 +10,6 @@ use robo_rover_lib::{
 };
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let _guard = init_tracing();

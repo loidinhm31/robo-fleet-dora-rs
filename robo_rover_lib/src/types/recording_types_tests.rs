@@ -56,6 +56,7 @@ fn targeted_media_control_is_sparse_and_versioned() {
         camera_enabled: None,
         jpeg_enabled: Some(true),
         microphone_enabled: None,
+        light_sleep_recording_wake: None,
     };
     control.validate().unwrap();
     assert_eq!(
@@ -67,10 +68,60 @@ fn targeted_media_control_is_sparse_and_versioned() {
     );
     assert!(TargetedMediaControl {
         jpeg_enabled: None,
-        ..control
+        ..control.clone()
     }
     .validate()
     .is_err());
+
+    // Backwards-compatible deserialization when light_sleep_recording_wake is omitted.
+    let legacy: TargetedMediaControl = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "entity_id": "rover-a",
+        "camera_enabled": true,
+        "jpeg_enabled": null,
+        "microphone_enabled": null
+    }))
+    .unwrap();
+    assert_eq!(legacy.light_sleep_recording_wake, None);
+
+    // Explicit light_sleep_recording_wake alone validates and serializes cleanly.
+    let wake_only = TargetedMediaControl {
+        protocol_version: 1,
+        entity_id: "rover-a".into(),
+        camera_enabled: None,
+        jpeg_enabled: None,
+        microphone_enabled: None,
+        light_sleep_recording_wake: Some(true),
+    };
+    wake_only.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&wake_only).unwrap()["light_sleep_recording_wake"],
+        json!(true)
+    );
+
+    // CameraControl and AudioControl remain backwards-compatible when wake field is omitted.
+    let cam: crate::CameraControl = serde_json::from_value(json!({
+        "command": "start",
+        "timestamp": 123
+    }))
+    .unwrap();
+    assert_eq!(cam.light_sleep_recording_wake, None);
+    assert!(serde_json::to_value(&cam)
+        .unwrap()
+        .get("light_sleep_recording_wake")
+        .is_none());
+
+    let audio: crate::AudioControl = serde_json::from_value(json!({
+        "command": "start",
+        "timestamp": 456,
+        "light_sleep_recording_wake": true
+    }))
+    .unwrap();
+    assert_eq!(audio.light_sleep_recording_wake, Some(true));
+    assert_eq!(
+        serde_json::to_value(&audio).unwrap()["light_sleep_recording_wake"],
+        json!(true)
+    );
 }
 
 #[test]

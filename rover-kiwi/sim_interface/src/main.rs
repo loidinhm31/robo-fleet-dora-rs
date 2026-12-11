@@ -10,7 +10,6 @@ use robo_rover_lib::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio;
 
 // Joint positions structure for LeKiwi arm (6 DOF)
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
@@ -215,6 +214,12 @@ impl UnifiedRobotController {
         telemetry.wheel_positions = Some(self.current_rover_position);
         telemetry.wheel_velocities = Some([0.0, 0.0, 0.0]); // Simplified - not tracking velocities
         telemetry
+    }
+}
+
+impl Default for UnifiedRobotController {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -111,9 +111,17 @@ impl WorkerHandle {
         self.cancel(VoiceReasonCode::Cancelled);
         let _ = self.tx.send(WorkerCommand::Stop);
     }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_state(&self) -> (bool, Option<VoiceReasonCode>) {
+        let reason = self.cancel_reason.lock().ok().and_then(|slot| *slot);
+        (self.cancel_requested.load(Ordering::SeqCst), reason)
+    }
 }
 
-pub fn spawn(config: DeploymentConfig) -> (WorkerHandle, Receiver<WorkerEvent>) {
+pub fn spawn(
+    config: DeploymentConfig,
+) -> (WorkerHandle, Receiver<WorkerEvent>, thread::JoinHandle<()>) {
     let (command_tx, command_rx) = mpsc::sync_channel(WORKER_COMMAND_CAPACITY);
     let (event_tx, event_rx) = mpsc::sync_channel(WORKER_EVENT_CAPACITY);
     let cancel_requested = Arc::new(AtomicBool::new(false));
@@ -121,7 +129,9 @@ pub fn spawn(config: DeploymentConfig) -> (WorkerHandle, Receiver<WorkerEvent>) 
 
     let worker_cancel = cancel_requested.clone();
     let worker_reason = cancel_reason.clone();
-    thread::spawn(move || run_worker(config, command_rx, event_tx, worker_cancel, worker_reason));
+    let join = thread::spawn(move || {
+        run_worker(config, command_rx, event_tx, worker_cancel, worker_reason)
+    });
 
     (
         WorkerHandle {
@@ -130,6 +140,36 @@ pub fn spawn(config: DeploymentConfig) -> (WorkerHandle, Receiver<WorkerEvent>) 
             cancel_reason,
         },
         event_rx,
+        join,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_with_engine<E, F>(
+    engine: E,
+    on_synthesize: F,
+) -> (WorkerHandle, Receiver<WorkerEvent>, thread::JoinHandle<()>)
+where
+    E: Send + 'static,
+    F: FnMut(&E, TtsCommand, TtsRuntimeConfig, u64) + Send + 'static,
+{
+    let (command_tx, command_rx) = mpsc::sync_channel(WORKER_COMMAND_CAPACITY);
+    let (event_tx, event_rx) = mpsc::sync_channel(WORKER_EVENT_CAPACITY);
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let cancel_reason = Arc::new(Mutex::new(None));
+
+    let join = thread::spawn(move || {
+        run_worker_with_commands(engine, command_rx, &event_tx, on_synthesize);
+    });
+
+    (
+        WorkerHandle {
+            tx: command_tx,
+            cancel_requested,
+            cancel_reason,
+        },
+        event_rx,
+        join,
     )
 }
 
@@ -158,24 +198,44 @@ fn run_worker(
         }
     };
 
-    while let Ok(command) = command_rx.recv() {
-        match command {
-            WorkerCommand::Synthesize {
-                command,
-                config,
-                revision,
-            } => synthesize(
-                &engine,
+    run_worker_with_commands(
+        engine,
+        command_rx,
+        &event_tx,
+        |engine, command, config, revision| {
+            synthesize(
+                engine,
                 command,
                 config,
                 revision,
                 &event_tx,
                 &cancel_requested,
                 &cancel_reason,
-            ),
+            )
+        },
+    );
+}
+
+fn run_worker_with_commands<E, F>(
+    engine: E,
+    command_rx: Receiver<WorkerCommand>,
+    event_tx: &SyncSender<WorkerEvent>,
+    mut on_synthesize: F,
+) where
+    F: FnMut(&E, TtsCommand, TtsRuntimeConfig, u64),
+{
+    while let Ok(command) = command_rx.recv() {
+        match command {
+            WorkerCommand::Synthesize {
+                command,
+                config,
+                revision,
+            } => on_synthesize(&engine, command, config, revision),
             WorkerCommand::Stop => break,
         }
     }
+    // Drop sherpa_onnx::OfflineTts before signaling Stopped so callers observe freed memory.
+    drop(engine);
     let _ = event_tx.send(WorkerEvent::Stopped);
 }
 
@@ -527,5 +587,43 @@ mod tests {
             ..Default::default()
         };
         assert!(synthesis_options(&config).is_err());
+    }
+
+    #[test]
+    fn stop_command_drops_engine_before_emitting_stopped() {
+        struct DropTracker {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("engine_dropped");
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tracker = DropTracker {
+            events: events.clone(),
+        };
+        let (command_tx, command_rx) = mpsc::sync_channel(WORKER_COMMAND_CAPACITY);
+        let (event_tx, event_rx) = mpsc::sync_channel(WORKER_EVENT_CAPACITY);
+        let handle = WorkerHandle {
+            tx: command_tx,
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_reason: Arc::new(Mutex::new(None)),
+        };
+
+        let join = thread::spawn(move || {
+            run_worker_with_commands(tracker, command_rx, &event_tx, |_, _, _, _| {});
+        });
+
+        handle.stop();
+        let worker_event = event_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(worker_event, WorkerEvent::Stopped));
+        join.join().unwrap();
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["engine_dropped"]);
     }
 }

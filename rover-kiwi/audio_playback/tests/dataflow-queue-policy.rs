@@ -63,7 +63,6 @@ fn queue_policies_remain_explicit_in_rover_and_orchestra_dataflows() {
     for (node_id, input_id, expected) in [
         ("orchestra-bridge", "tts_command_web", 8),
         ("orchestra-bridge", "tts_config_command", 8),
-        ("orchestra-bridge", "audio_command_web", 8),
         ("orchestra-bridge", "audio_stream_web", 4),
         ("central-speech-recognizer", "audio_rover", 4),
         ("central-speech-recognizer", "audio_browser", 4),

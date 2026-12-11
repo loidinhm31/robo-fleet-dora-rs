@@ -22,6 +22,7 @@ impl SttProfile {
 pub enum SttState {
     Loading,
     Ready,
+    Standby,
     Error,
 }
 

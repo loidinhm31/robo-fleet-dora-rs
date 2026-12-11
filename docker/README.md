@@ -160,13 +160,29 @@ The Docker setup uses docker-compose profiles to support two deployment scenario
 
 ### Network Configuration
 
-Both containers use **host networking mode**. The workstation override also
-forces loopback Zenoh endpoints so the local amd64 stack avoids collisions with
-native dataflows on the default Zenoh TCP port.
+Both containers use **host networking**. The workstation override changes the
+**dataflow bridge** TCP endpoint to loopback `:7448` instead of the default
+`:7447`; power-service Zenoh uses the separate `:7449` endpoint described below.
 
-**Exposed Ports:**
-- `3030` - Socket.IO web UI (orchestra)
-- `7447` - Zenoh TCP (fallback)
+**Service ports** (host-networked containers; loopback-only power-service listeners are not browser endpoints):
+- `:3030` - Orchestra web bridge Socket.IO
+- `127.0.0.1:3031` / `127.0.0.1:3032` - Orchestra / Rover power-service HTTP and health
+- `:6013` / `:6014` - Orchestra / Rover Dora coordinators
+- `:7447` - Zenoh bridge TCP fallback
+- `:7448` - Workstation Zenoh bridge override
+- `:7449` - Power-service Zenoh
+
+### Standby Power Service (Rev 9 variant `a-alt`)
+
+Both profile entrypoints prepare their dataflow and then `exec /app/bin/power_service`; both Compose services use `init: true` and set `POWER_MANAGE_DAEMON=true` because they use distinct container daemons. The Orchestra coordinator uses `DORA_COORDINATOR_PORT=6013`, and Rover uses `DORA_COORDINATOR_PORT=6014`.
+
+The `docker-compose.workstation.yml` override sets Orchestra `POWER_ZENOH_LISTEN=tcp/127.0.0.1:7449` and Rover `POWER_ZENOH_CONNECT=tcp/127.0.0.1:7449`, keeping the unauthenticated power-service link loopback-only on a single workstation (F4). Native Make targets and workstation Docker both default to `tcp/127.0.0.1:7449`, so they share `:7449` unless overridden; this differs from the dataflow bridge's `:7447` → `:7448` workstation override.
+
+Compose persists power state in the named volumes `orchestra-power-state` and `rover-power-state`, mounted at `/var/lib/robo-fleet`; each service uses `/var/lib/robo-fleet/power-state.json` by default. To change that path, override `POWER_STATE_FILE` in the corresponding Compose service environment; exporting a host variable alone does not replace the hard-coded Compose value.
+
+The role health endpoints are `127.0.0.1:3031/health` (Orchestra) and `127.0.0.1:3032/health` (Rover). A healthy Rover in Standby returns `200 OK` when its dataflow is stopped; Orchestra remains healthy while its graph is running and no managed Rover is in Error. The Orchestra Compose healthcheck also validates recording storage and FFmpeg, so those checks can fail independently of power-service Standby health.
+
+The services prune old Dora run logs using `/app/scripts/prune-dora-out.sh`; the repository maintenance command is `./scripts/prune-dora-out.sh --keep 10` (use `--dry-run` to preview).
 
 ### Volume Mounts
 
@@ -334,9 +350,9 @@ docker/
 | `make clean` | Remove containers and images |
 | `make check-models` | Validate pinned model/runtime artifacts and fail on missing, corrupt, or unverified assets |
 
-For the current verified Docker workflow, prefer `docker ps`, container
-healthchecks, `docker top`, and service logs over `dora list` inside the
-containers.
+For container inspection, prefer `docker ps`, healthchecks, `docker top`, and
+service logs. `dora list` without `DORA_COORDINATOR_PORT=6013|6014` is unreliable
+in-container; for Rover inspection use `DORA_COORDINATOR_PORT=6014 dora list --format json`.
 
 ## Troubleshooting
 

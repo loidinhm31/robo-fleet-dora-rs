@@ -115,6 +115,7 @@ impl ArmController {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_cartesian_move(
         &mut self,
         x: f64,

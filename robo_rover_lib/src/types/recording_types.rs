@@ -169,6 +169,8 @@ pub struct TargetedMediaControl {
     pub camera_enabled: Option<bool>,
     pub jpeg_enabled: Option<bool>,
     pub microphone_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_sleep_recording_wake: Option<bool>,
 }
 
 impl RecordingSessionCommand {
@@ -197,6 +199,7 @@ impl TargetedMediaControl {
         if self.camera_enabled.is_none()
             && self.jpeg_enabled.is_none()
             && self.microphone_enabled.is_none()
+            && self.light_sleep_recording_wake.is_none()
         {
             return Err("targeted media control has no resource change".into());
         }

@@ -483,7 +483,7 @@ fn integer(metadata: &MetadataParameters, key: &str) -> Result<u64, String> {
     }
 }
 
-fn string<'a>(metadata: &'a MetadataParameters, key: &str) -> Result<String, String> {
+fn string(metadata: &MetadataParameters, key: &str) -> Result<String, String> {
     match metadata.get(key) {
         Some(Parameter::String(value)) if !value.is_empty() => Ok(value.clone()),
         _ => Err(format!("missing {key}")),

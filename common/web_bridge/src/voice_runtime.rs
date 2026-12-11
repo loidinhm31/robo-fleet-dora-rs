@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use robo_rover_lib::{
     TtsConfigCommand, TtsConfigState, TtsConfigUpdate, TtsRuntimeConfig, VoiceReasonCode,
     VoiceState, VoiceStatus,
 };
+
+pub const DEFAULT_TTS_REPLAY_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub enum ConfigUpdateOutcome {
     Accepted {
@@ -21,6 +24,8 @@ pub struct VoiceRuntimeState {
     desired_config: TtsRuntimeConfig,
     active_rovers: BTreeSet<String>,
     rover_statuses: BTreeMap<String, VoiceStatus>,
+    pending_config_replay: BTreeSet<String>,
+    replay_throttle: BTreeMap<String, (u64, Instant)>,
 }
 
 impl VoiceRuntimeState {
@@ -30,6 +35,8 @@ impl VoiceRuntimeState {
             desired_config,
             active_rovers: active_rovers.into_iter().collect(),
             rover_statuses: BTreeMap::new(),
+            pending_config_replay: BTreeSet::new(),
+            replay_throttle: BTreeMap::new(),
         }
     }
 
@@ -111,10 +118,60 @@ impl VoiceRuntimeState {
     pub fn commit_config_command(&mut self, command: TtsConfigCommand) -> ConfigUpdateOutcome {
         self.desired_revision = command.revision;
         self.desired_config = command.config.clone();
+        self.replay_throttle.clear();
         ConfigUpdateOutcome::Accepted {
             command,
             state: self.config_state(current_timestamp_ms()),
         }
+    }
+
+    /// Clear stale voice status after a rover wakes from Standby/CycleClip and
+    /// mark `pending_config_replay` when a non-zero TTS config revision exists (F8).
+    pub fn reset_rover_for_wake(&mut self, entity_id: &str) {
+        self.rover_statuses.remove(entity_id);
+        self.replay_throttle.remove(entity_id);
+        if self.desired_revision > 0 {
+            self.pending_config_replay.insert(entity_id.to_owned());
+        } else {
+            self.pending_config_replay.remove(entity_id);
+        }
+    }
+
+    /// Return the desired `TtsConfigCommand` to replay when `entity_id` has a pending
+    /// post-wake replay and reports `applied_revision < desired_revision` (F8).
+    pub fn pending_replay_command(
+        &self,
+        entity_id: &str,
+        applied_revision: u64,
+    ) -> Option<TtsConfigCommand> {
+        (self.pending_config_replay.contains(entity_id)
+            && self.desired_revision > 0
+            && applied_revision < self.desired_revision)
+            .then(|| TtsConfigCommand {
+                revision: self.desired_revision,
+                config: self.desired_config.clone(),
+            })
+    }
+
+    /// Rate-limited variant of [`Self::pending_replay_command`] so repeated `voice_status`
+    /// frames do not spam `edge-voice` while it applies the replayed revision.
+    pub fn take_due_replay_command(
+        &mut self,
+        entity_id: &str,
+        applied_revision: u64,
+        now: Instant,
+        min_interval: Duration,
+    ) -> Option<TtsConfigCommand> {
+        let cmd = self.pending_replay_command(entity_id, applied_revision)?;
+        if let Some((last_rev, last_sent)) = self.replay_throttle.get(entity_id) {
+            if *last_rev == cmd.revision && now.saturating_duration_since(*last_sent) < min_interval
+            {
+                return None;
+            }
+        }
+        self.replay_throttle
+            .insert(entity_id.to_owned(), (cmd.revision, now));
+        Some(cmd)
     }
 
     pub fn record_voice_status(&mut self, status: VoiceStatus) -> bool {
@@ -135,6 +192,12 @@ impl VoiceRuntimeState {
         };
 
         if should_replace {
+            if status.applied_revision >= self.desired_revision
+                && status.state != VoiceState::Unavailable
+            {
+                self.pending_config_replay.remove(&status.entity_id);
+                self.replay_throttle.remove(&status.entity_id);
+            }
             self.rover_statuses.insert(status.entity_id.clone(), status);
         }
 
@@ -147,6 +210,10 @@ impl VoiceRuntimeState {
             return false;
         }
         self.rover_statuses
+            .retain(|entity_id, _| next.contains(entity_id));
+        self.pending_config_replay
+            .retain(|entity_id| next.contains(entity_id));
+        self.replay_throttle
             .retain(|entity_id, _| next.contains(entity_id));
         self.active_rovers = next;
         true
@@ -377,5 +444,60 @@ mod tests {
             .expect("rover-a should be present");
         assert_eq!(rover_a.state, VoiceState::Unavailable);
         assert_eq!(config.applied_rovers, 0);
+    }
+
+    #[test]
+    fn reset_rover_for_wake_replays_until_applied_revision_catches_up_with_rate_limit() {
+        let mut state = runtime();
+        // Revision 0 requires no replay on wake.
+        state.reset_rover_for_wake("rover-a");
+        assert_eq!(state.pending_replay_command("rover-a", 0), None);
+
+        // Advance desired_revision to 1 with Vietnamese config.
+        let custom_cfg = TtsRuntimeConfig {
+            language: TtsLanguage::Vi,
+            ..TtsRuntimeConfig::default()
+        };
+        let _ = state.handle_config_update(
+            TtsConfigUpdate {
+                base_revision: 0,
+                config: custom_cfg.clone(),
+            },
+            timestamp(10),
+        );
+        assert!(state.record_voice_status(ready_status("rover-a", 1, timestamp(20))));
+        assert_eq!(state.pending_replay_command("rover-a", 0), None);
+
+        // Simulate wake from Standby: stale status cleared, replay armed.
+        state.reset_rover_for_wake("rover-a");
+        let statuses = state.active_voice_statuses(timestamp(30));
+        assert_eq!(statuses[0].state, VoiceState::Unavailable);
+
+        let replay = state
+            .pending_replay_command("rover-a", 0)
+            .expect("wake should arm replay for revision 1");
+        assert_eq!(replay.revision, 1);
+        assert_eq!(replay.config, custom_cfg);
+
+        // Bounded per-revision rate limit prevents spamming while edge-voice applies.
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(2);
+        assert_eq!(
+            state.take_due_replay_command("rover-a", 0, t0, cooldown),
+            Some(replay.clone())
+        );
+        assert_eq!(
+            state.take_due_replay_command("rover-a", 0, t0 + Duration::from_millis(500), cooldown),
+            None
+        );
+        assert_eq!(
+            state.take_due_replay_command("rover-a", 0, t0 + Duration::from_secs(3), cooldown),
+            Some(replay)
+        );
+
+        // Once rover reports applied_revision == desired_revision, replay clears.
+        assert!(state.record_voice_status(ready_status("rover-a", 1, timestamp(40))));
+        assert_eq!(state.pending_replay_command("rover-a", 1), None);
+        assert_eq!(state.pending_replay_command("rover-a", 0), None);
     }
 }
