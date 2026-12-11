@@ -5948,6 +5948,53 @@ fn maybe_replay_tts_config_on_voice_status(
     }
 }
 
+const WAKE_MEDIA_RESYNC_DELAYS_MS: &[u64] = &[500, 1_000, 2_000, 3_000, 5_000];
+
+fn spawn_wake_media_resync_with_delays(
+    shared_state: SharedState,
+    entity_id: String,
+    delays_ms: &'static [u64],
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        for (idx, delay_ms) in delays_ms.iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+            if shared_state.power_client.cached_mode(&entity_id) != Some(PowerMode::Active) {
+                break;
+            }
+            let controls = shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .and_then(|registry| registry.snapshot_entity_controls(&entity_id));
+            let Some(control) = controls else {
+                break;
+            };
+            let video_wanted =
+                control.camera_enabled == Some(true) || control.jpeg_enabled == Some(true);
+            let video_resumed = shared_state
+                .video_sequences
+                .lock()
+                .ok()
+                .map(|seqs| seqs.contains_key(&entity_id))
+                .unwrap_or(false);
+            if video_wanted && video_resumed {
+                break;
+            }
+            enqueue_media_controls(
+                &shared_state.targeted_media_control_queue,
+                &shared_state.targeted_media_control_notify,
+                Some(control),
+            );
+            if !video_wanted && idx >= 2 {
+                break;
+            }
+        }
+    });
+}
+
 fn handle_power_transition(shared_state: &SharedState, transition: PowerStateTransition) {
     shared_state.cycle_clip.on_power_state(&transition.snapshot);
 
@@ -5969,11 +6016,21 @@ fn handle_power_transition(shared_state: &SharedState, transition: PowerStateTra
             .lock()
             .ok()
             .and_then(|registry| registry.snapshot_entity_controls(entity_id));
+        let has_controls = controls.is_some();
         enqueue_media_controls(
             &shared_state.targeted_media_control_queue,
             &shared_state.targeted_media_control_notify,
             controls,
         );
+        // Replay demand briefly while the newly booted rover Zenoh bridge finishes peering
+        // so open viewers resume automatically once the rover subscribes (SE8).
+        if has_controls {
+            spawn_wake_media_resync_with_delays(
+                shared_state.clone(),
+                entity_id.clone(),
+                WAKE_MEDIA_RESYNC_DELAYS_MS,
+            );
+        }
     }
 }
 
@@ -8523,5 +8580,58 @@ mod tests {
             snapshot: None,
         };
         assert!(accepted_reply_snapshot(&accepted_no_snap).is_none());
+    }
+
+    #[tokio::test]
+    async fn wake_media_resync_replays_until_video_resumes() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        state.power_client.apply_snapshot(PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::Active,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        });
+        {
+            let mut reg = state.media_demand_registry.lock().unwrap();
+            reg.acquire("rover-kiwi", "browser:s1:stream", MediaResource::Camera);
+            reg.acquire("rover-kiwi", "browser:s1:stream", MediaResource::Jpeg);
+        }
+
+        const FAST_DELAYS: &[u64] = &[20, 40, 40];
+        spawn_wake_media_resync_with_delays(state.clone(), "rover-kiwi".into(), FAST_DELAYS);
+
+        // Wait for the first replay.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let first_len = {
+            let mut q = state.targeted_media_control_queue.lock().unwrap();
+            let n = q.len();
+            q.clear();
+            n
+        };
+        assert_eq!(first_len, 1);
+
+        // Simulate first post-wake video frame arriving -> subsequent replays must stop.
+        state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .entry("rover-kiwi".into())
+            .or_default()
+            .observe(1)
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
     }
 }
