@@ -160,29 +160,29 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 - **Resolved — `boot_id` validation (review W4):** When present, `boot_id` must be a UUID; invalid snapshots are rejected.
 - **Resolved — future clock skew (review W2):** `MAX_ROVER_CLOCK_FUTURE_SKEW_MS` is now 24 hours.
 - **Resolved — clock rollback across Rover restarts:** Snapshots carry an optional `boot_id`; timestamps are only ordered within one `boot_id`, and a restarting Rover clamps a saved future `updated_at_ms` to now. Phase 04 TypeScript types should include `boot_id?: string`.
-- **Remaining clock limitation:** If a Rover clock more than 24 hours ahead is corrected while its power service keeps running, reports stay ignored until that service restarts.
-- **Open — Standby STT recovery (review W3):** Orchestra in `Error` does not recover from a later healthy `Standby` report; recovery needs a command or an `Active` report.
-- **Open — Standby-to-LightSleep reconciliation (review S1):** Orchestra holding stale `Standby` does not adopt the Rover's `LightSleep`, so scheduled cycle clips keep being rejected.
-- **Open — Rover clock correction (review S2):** After a clock correction and Rover restart, `updated_at_ms` is clamped but `next_cycle_at_ms` can remain far in the future; likely cosmetic because Orchestra computes its own deadline.
-- **Open — delayed report from an unknown boot (review W2):** A delayed report from an older, not-yet-retired `boot_id` can be accepted and retire the live boot. Its reports are then ignored until a Rover command reply carrying that `entity_id`'s `Rover` snapshot and `boot_id` (accepted, `Error`, or rejected non-`Error`) reclaims that boot; a Rover restart uses a fresh ID, and an Orchestra restart clears the in-memory retired list.
-- **Shared actor:** One hung Rover Wake can block other rovers because commands share an actor; review isolation/bounding before multi-rover operation.
-- **Zenoh security:** Zenoh transport has no authentication; assess the trust boundary before exposing it beyond the trusted network.
-- **Deferred runtime acceptance (not verified):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker, and ARM acceptance. Keep these acceptance checks open; no live/hardware result is claimed by the Phase 02/03 approval.
+- **Remaining clock limitation:** If a Rover clock more than 24 hours ahead is corrected while its power service keeps running, reports stay ignored until that service restarts and generates a new `boot_id`.
+- **Resolved — Standby STT recovery (review W3):** Orchestra in `Error` now recovers cleanly from a later healthy `Standby` report (adopting interval, computing `next_cycle_at_ms`, clearing `last_error`, and confirming STT `"standby"` once all managed rovers are in `Standby`).
+- **Resolved — Standby-to-LightSleep reconciliation (review S1):** Orchestra holding stale `Standby` now adopts a Rover's `LightSleep` report, cancels any standby cycle timer (`next_cycle_at_ms = None`), adopts the interval, and restores STT `"active"`.
+- **Resolved — Rover clock correction `next_cycle_at_ms` (review S2):** On Rover restart after clock rollback, far-future `next_cycle_at_ms` is clamped/reset alongside `updated_at_ms`.
+- **Resolved — delayed report from an unknown boot (review W2):** When Orchestra tracks an active `boot_id`, an unretired report from a different `boot_id` retires the active boot only if its `updated_at_ms` is strictly newer, Orchestra is `Unreachable`, or the active boot has had no heartbeat/reply for `>= ACTIVE_BOOT_STALE_MS` (65 s). Delayed packets from older unseen `boot_id`s are rejected while the live boot is active; genuine Rover restarts and direct command replies still reconcile/reclaim cleanly.
+- **Resolved — Per-rover actor isolation:** Per-rover command/scheduler/subscriber lanes in `common/power_service` isolate managed rovers so one slow or hung Rover command cannot block commands, heartbeats, or reconciliation for other managed rovers while preserving per-rover serialization.
+- **Resolved — Zenoh loopback default & trust boundary:** `POWER_ZENOH_LISTEN` defaults to loopback `tcp/127.0.0.1:7449` and emits a startup `warn!` when configured on a non-loopback address (`0.0.0.0` or LAN IP) reminding operators that Zenoh `:7449` has no built-in transport authentication; configure TLS/auth via `POWER_ZENOH_CONFIG` before exposing beyond a trusted LAN/VPN.
+- **Deferred runtime acceptance (in progress):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker workstation Scenario 6; ARM64/Pi 5 hardware acceptance remains deferred out of scope.
 
-- **Open — Cycle 2 Suggestion 1:** `common/web_bridge/src/power_client.rs:155-196` should clone `Option<UnboundedSender>` before acquiring `states.write()` and send before dropping the guard for strict FIFO ordering under microsecond HTTP/SSE races.
-- **Open — Cycle 2 Suggestion 2:** `common/web_bridge/src/cycle_clip.rs:334-345` should mirror the `still_stopping` re-check from `enqueue_cycle_stop` in `on_video_frame` after `admit_internal(&request_id)`, releasing `request_id` immediately on concurrent shutdown instead of at the 15 s sweep.
-- **Open — Deferred S1:** `common/web_bridge/src/main.rs:1565-1567` should broadcast `reply.snapshot` to all sockets only when `reply.accepted` is `true`.
-- **Open — Deferred S2:** `common/web_bridge/src/main.rs:5687` should log a warning on `admit_internal` failure instead of ignoring it; `cycle_clip.rs` already logs `warn!`.
-- **Open — Deferred S3:** `robo-control-app/src/components/pages/RoboRoverControl.tsx:1226` and `TranscriptionDisplay.tsx:102` should allow stopping already-active audio in `TranscriptionDisplay` during Light Sleep / Standby.
-- **Open — Deferred S5:** `common/web_bridge/src/cycle_clip.rs:220-271` should insert `ActiveCycle` into `cycles` before spawning the first-frame replay task.
+- **Resolved — Cycle 2 Suggestion 1:** `common/web_bridge/src/power_client.rs` clones `Option<UnboundedSender>` before acquiring `states.write()` and sends while holding the guard for strict FIFO ordering.
+- **Resolved — Cycle 2 Suggestion 2:** `common/web_bridge/src/cycle_clip.rs` mirrors the `still_starting` re-check in `on_video_frame` after `admit_internal(&request_id)`, releasing `request_id` immediately on concurrent shutdown.
+- **Resolved — Deferred S1:** `common/web_bridge/src/main.rs` broadcasts `reply.snapshot` to all sockets only when `reply.accepted` is `true`.
+- **Resolved — Deferred S2:** `common/web_bridge/src/main.rs` logs `tracing::warn!` on `admit_internal` failure instead of ignoring it.
+- **External Repo (Item #13) — Deferred S3:** `robo-control-app/src/components/pages/RoboRoverControl.tsx:1226` and `TranscriptionDisplay.tsx:102` handled in external repo `robo-control-app`.
+- **Resolved — Deferred S5:** `common/web_bridge/src/cycle_clip.rs` inserts `ActiveCycle` into `cycles` before spawning the first-frame replay task.
 
 ### Phase 05 Non-Blocking Follow-Ups (Tracked for Phase 06)
 
-1. `docker/docker-compose.yml:114,214`: add `--max-time 5` to `curl -fsS` healthcheck probes.
-2. `docker/scripts/entrypoint-rover.sh:292`: fall back `POWER_DATAFLOW_NAME` to `${ENTITY_ID:-rover-kiwi}`.
-3. `Makefile:295,308`: optionally check for `./target/release/power_service` before execution and provide a build hint.
-4. `Makefile`, `docker/Cargo.orchestra.toml`, `docker/Dockerfile.orchestra`, `docker/Dockerfile.rover-kiwi`: normalize pre-existing mixed CRLF/LF line endings.
-5. `Makefile:49-52`: document the `POWER_STATE_FILE` override in `make help` and Phase 06 runbooks.
+1. **Resolved:** `docker/docker-compose.yml:114,214`: added `--max-time 5` to both `curl -fsS` healthcheck probes.
+2. **Resolved:** `docker/scripts/entrypoint-rover.sh:292`: fell back `POWER_DATAFLOW_NAME` to `${ENTITY_ID:-rover-kiwi}`.
+3. **Resolved:** `Makefile:295,308`: added executable check for `./target/release/power_service` with build hint before execution.
+4. **Resolved:** `Makefile`, `docker/Cargo.orchestra.toml`, `docker/Dockerfile.orchestra`, `docker/Dockerfile.rover-kiwi`: normalized mixed CRLF/LF line endings to LF.
+5. **Resolved:** `Makefile:49-52`: documented `POWER_STATE_FILE` override in `make help` and Phase 06 runbooks.
 6. Runtime acceptance: explicitly assert exit code `0` for `docker exec robo-rover-kiwi env DORA_COORDINATOR_PORT=6014 dora list --format json` during Standby.
 
 ## Risk Assessment
