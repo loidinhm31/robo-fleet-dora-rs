@@ -17,6 +17,7 @@
 # Keep wrapper compatible with Podman's compose provider on Fedora hosts.
 COMPOSE := docker compose -f docker/docker-compose.yml
 WORKSTATION_COMPOSE := docker compose -f docker/docker-compose.yml -f docker/docker-compose.workstation.yml
+CHECK_POWER_SERVICE_BIN := test -x ./target/release/power_service || { echo "Error: ./target/release/power_service not found or not executable. Build with: cargo build --release -p power_service" >&2; exit 1; }
 
 # =============================================================================
 # Help
@@ -47,8 +48,9 @@ help:
 	@echo "  make down            - Stop all containers"
 	@echo ""
 	@echo "Run Native Power Service (shared :6013 daemon):"
-	@echo "  make run-power-orchestra - Run native orchestra power_service"
-	@echo "  make run-power-rover     - Run native rover power_service"
+	@echo "  make run-power-orchestra [POWER_STATE_FILE=path] - Run native orchestra power_service"
+	@echo "  make run-power-rover     [POWER_STATE_FILE=path] - Run native rover power_service"
+	@echo '  Default POWER_STATE_FILE: $${XDG_STATE_HOME:-$$HOME/.local/state}/robo-fleet/{orchestra,rover}-power-state.json'
 	@echo ""
 	@echo "Logs & Monitoring:"
 	@echo "  make logs-mongodb    - View MongoDB logs (follow mode)"
@@ -281,6 +283,7 @@ check-models:
 	@./models/scripts/setup-models.sh check
 
 run-power-orchestra:
+	@$(CHECK_POWER_SERVICE_BIN)
 	@echo "Starting native Orchestra power_service (shared :6013 daemon)..."
 	DORA_ZENOH_MULTICAST=off \
 	DORA_COORDINATOR_PORT=6013 \
@@ -295,6 +298,7 @@ run-power-orchestra:
 	exec ./target/release/power_service
 
 run-power-rover:
+	@$(CHECK_POWER_SERVICE_BIN)
 	@echo "Starting native Rover power_service (shared :6013 daemon)..."
 	DORA_ZENOH_MULTICAST=off \
 	DORA_COORDINATOR_PORT=6013 \

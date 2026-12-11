@@ -289,7 +289,7 @@ echo "==================================================================="
 
 export DORA_ZENOH_MULTICAST=off
 export POWER_ROLE="${POWER_ROLE:-rover}"
-export POWER_DATAFLOW_NAME="${POWER_DATAFLOW_NAME:-rover-kiwi}"
+export POWER_DATAFLOW_NAME="${POWER_DATAFLOW_NAME:-${ENTITY_ID:-rover-kiwi}}"
 export POWER_DATAFLOW_YAML="$DATAFLOW_TMP"
 export POWER_PRUNE_SCRIPT="/app/scripts/prune-dora-out.sh"
 export POWER_DORA_OUT_DIR="/tmp/out"
