@@ -1,17 +1,17 @@
 # Phase 06 Runtime Acceptance Report: Standby Power Service (Rev 9, Variant `a-alt`)
 
 - **Date**: `2026-12-11` (`261211`)
-- **Branch**: `standby-phase06-acceptance` (base `eb33006` -> commits `41f673b`, `8223b51`, `bf6e396`, `881cf6e`, `dfdae20`)
+- **Branch**: `standby-phase06-acceptance` (base `eb33006` -> commits `41f673b`, `8223b51`, `bf6e396`, `881cf6e`, `dfdae20`, `c278122`, `2eea6a2`)
 - **Host**: Linux x86_64 workstation (`dora-cli 1.2.0`, `lsof`, `ffprobe`, `ffmpeg`, `docker`)
-- **Scope**: Option B (Phase 05 infra #1–#5) + Option C1 (`web_bridge` 5 Rust items) + Option C2 (`power_service` 6 FSM/actor/Zenoh items) + SE8 live-discovered wake media-resync fix (`dfdae20`) + Task 2 live native & Docker workstation acceptance suite (Scenarios 1–7)
+- **Scope**: Option B (Phase 05 infra #1–#5) + Option C1 (`web_bridge` 5 Rust items) + Option C2 (`power_service` 6 FSM/actor/Zenoh items) + SE8 live-discovered wake media-resync fix (`dfdae20`) + Cycle 2 full-workspace Rust 1.100 clippy cleanup (`2eea6a2`, 10 non-standby crates, zero behavior change) + Task 2 live native & Docker workstation acceptance suite (Scenarios 1–7)
 - **Safety**: Zero `.env` reads/dumps; `models/scripts/setup-models.sh` untouched; `glean-hub-app` (`:3001`) and `glean-hub-server` (`:3000`) untouched throughout; checked-in defaults (`900 s` / `1800 s`) preserved; temporary symlinks/dirs/containers cleaned up.
 
 ## 1. Build, Test, Lint & Format Gate
 
 | Check | Scope | Result | Notes |
 |---|---|---|---|
-| `cargo test --workspace` | All workspace crates | **PASS** (622 passed, 0 failed, 3 ignored) | Includes 100 `power_service` tests (88 unit, 10 integration, 2 shutdown) + 159 `web_bridge` tests (incl. new SE8 replay test) |
-| `cargo clippy --all-targets -- -D warnings` | Standby crates (`power_service`, `web_bridge`, `robo_rover_lib`, `kornia_capture`, `audio_capture`, `audio_playback`, `edge_voice`, `central_speech_recognizer`, `rover_controller`) | **PASS** (0 errors) | Full `--workspace` clippy under Rust `1.100` hits pre-existing lints only in untouched crates (`recording_scheduler`, `rover_zenoh_bridge`, `media_recorder`, `command_parser`, `performance_monitor`, `dispatcher_keyboard`, `audio_converter`, `orchestra_zenoh_bridge` example) |
+| `cargo test --workspace` | All workspace crates | **PASS** (622 passed, 0 failed, 3 ignored) | Re-verified by `evc-tester` (`ctx_22634f605b22`) at `2eea6a2`; includes 100 `power_service` tests (88 unit, 10 integration, 2 shutdown) + 159 `web_bridge` tests (incl. new SE8 replay test) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | All workspace crates | **PASS** (exit 0, 0 diagnostics) | Re-verified by `evc-tester` (`ctx_22634f605b22`) at `2eea6a2` after Cycle 2 clippy cleanup across 10 untouched non-standby crates (only 2 pre-existing Cargo manifest unused-dep notes in `object_tracker` / `web_bridge`) |
 | `cargo fmt --all -- --check` | Workspace | **PASS** (exit 0) | — |
 | `cargo build --release --workspace` | Workspace | **PASS** (exit 0) | Release binaries built for native Task 2 suite |
 | Option B infra checks | `Makefile`, `docker/*` | **PASS** | Zero CRLF in `Makefile`, `docker/Cargo.orchestra.toml`, `docker/Dockerfile.orchestra`, `docker/Dockerfile.rover-kiwi`; `bash -n docker/scripts/entrypoint-rover.sh` exit 0; `docker compose config -q` exit 0 |
