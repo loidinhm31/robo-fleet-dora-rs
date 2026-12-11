@@ -5,16 +5,18 @@ use tracing::warn;
 
 use super::actor::SnapshotPublisher;
 use super::helpers::{make_reply, unchanged_ok_outcome, EntityUpdate};
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::OrchestraShared;
 use super::types::{TransitionOutcome, POWER_MODE_ACTIVE_JSON};
 
-impl OrchestraPowerCoordinator {
+impl OrchestraShared {
     pub(super) async fn cmd_wake(
-        &mut self,
+        &self,
         req: PowerCommandRequest,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
-        let current = self.rovers[&req.entity_id].clone();
+        let current = self
+            .rover_snapshot(&req.entity_id)
+            .expect("validated entity_id");
         match current.mode {
             PowerMode::Active => unchanged_ok_outcome(
                 req.request_id,
@@ -86,6 +88,7 @@ impl OrchestraPowerCoordinator {
                 }
                 match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
+                        let _stt_guard = self.stt_mu.lock().await;
                         if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
                             return self
                                 .fail_ctl_to_error(&req.entity_id, req.request_id, reason, err, tx)

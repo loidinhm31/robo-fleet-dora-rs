@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,6 +9,7 @@ use robo_rover_lib::types::{
     power_cmd_key, validate_power_entity_id, PowerAction, PowerCommandReply, PowerCommandRequest,
 };
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::config::PowerConfig;
 use crate::dora_ctl::{
@@ -182,9 +184,65 @@ pub fn build_zenoh_config(cfg: &ZenohLinkConfig) -> eyre::Result<zenoh::Config> 
     Ok(zcfg)
 }
 
+/// Returns `true` when a Zenoh locator endpoint (e.g. `tcp/127.0.0.1:7449` or `tcp/[::1]:7449`)
+/// resolves to a loopback host address.
+pub fn is_loopback_zenoh_endpoint(endpoint: &str) -> bool {
+    let without_query = endpoint.split('?').next().unwrap_or(endpoint).trim();
+    let host_port = without_query
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_query);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((host, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        return host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    if let Ok(sock) = host_port.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn warn_non_loopback_listeners(cfg: &ZenohLinkConfig, zcfg: &zenoh::Config) {
+    let mut listeners: Vec<String> = Vec::new();
+    if cfg.config_file.is_none() {
+        if let Some(ep) = &cfg.listen {
+            listeners.push(ep.clone());
+        }
+    } else if let Ok(json) = serde_json::from_str::<serde_json::Value>(&zcfg.to_string()) {
+        if let Some(arr) = json["listen"]["endpoints"].as_array() {
+            for val in arr {
+                if let Some(ep) = val.as_str() {
+                    listeners.push(ep.to_string());
+                }
+            }
+        }
+    }
+    for endpoint in listeners {
+        if !is_loopback_zenoh_endpoint(&endpoint) {
+            warn!(
+                listen_endpoint = %endpoint,
+                "Zenoh power-service listener binds a non-loopback address; Zenoh :7449 has no built-in transport authentication — expose only on loopback or a trusted LAN/VPN, or configure transport TLS/auth via POWER_ZENOH_CONFIG"
+            );
+        }
+    }
+}
+
 /// Open a Zenoh peer session from [`ZenohLinkConfig`].
 pub async fn open_zenoh_session(cfg: &ZenohLinkConfig) -> eyre::Result<Arc<zenoh::Session>> {
     let zcfg = build_zenoh_config(cfg)?;
+    warn_non_loopback_listeners(cfg, &zcfg);
     let session = zenoh::open(zcfg)
         .await
         .map_err(|err| eyre!("failed to open zenoh session: {err}"))?;
@@ -530,5 +588,34 @@ mod tests {
         })
         .await
         .expect("timeout bounds test timed out");
+    }
+
+    #[test]
+    fn loopback_endpoint_detection_distinguishes_loopback_and_exposed_listeners() {
+        for loopback in [
+            "tcp/127.0.0.1:7449",
+            "tcp/127.0.0.2:7449",
+            "tcp/localhost:7449",
+            "tcp/[::1]:7449",
+            "tls/127.0.0.1:7449?prio=1",
+        ] {
+            assert!(
+                is_loopback_zenoh_endpoint(loopback),
+                "expected loopback for {loopback}"
+            );
+        }
+        for non_loopback in [
+            "tcp/0.0.0.0:7449",
+            "tcp/[::]:7449",
+            "tcp/192.168.1.50:7449",
+            "tls/10.0.0.5:7449",
+            "tcp/orchestra.lan:7449",
+            "",
+        ] {
+            assert!(
+                !is_loopback_zenoh_endpoint(non_loopback),
+                "expected non-loopback for {non_loopback}"
+            );
+        }
     }
 }

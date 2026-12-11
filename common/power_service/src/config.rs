@@ -13,7 +13,7 @@ use parse::{
 
 const DEFAULT_ORCHESTRA_HTTP_PORT: u16 = 3031;
 const DEFAULT_ROVER_HTTP_PORT: u16 = 3032;
-const DEFAULT_ORCHESTRA_ZENOH_LISTEN: &str = "tcp/0.0.0.0:7449";
+const DEFAULT_ORCHESTRA_ZENOH_LISTEN: &str = "tcp/127.0.0.1:7449";
 const DEFAULT_ROVER_ZENOH_CONNECT: &str = "tcp/127.0.0.1:7449";
 
 /// Runtime configuration for `power_service`, loaded and validated from environment.
@@ -223,7 +223,7 @@ mod tests {
             PathBuf::from("orchestra/orchestra-dataflow.yml")
         );
         assert_eq!(cfg.http_port, 3031);
-        assert_eq!(cfg.zenoh_listen.as_deref(), Some("tcp/0.0.0.0:7449"));
+        assert_eq!(cfg.zenoh_listen.as_deref(), Some("tcp/127.0.0.1:7449"));
         assert_eq!(cfg.zenoh_connect, None);
         assert!(cfg.manage_daemon);
         assert_eq!(cfg.dora_out_dir, PathBuf::from("orchestra/out"));

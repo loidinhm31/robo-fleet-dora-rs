@@ -207,9 +207,20 @@ pub(super) fn restore_snapshot(
         }
         PowerMode::Standby => {
             snap.active_cycle_id = None;
-            if snap.next_cycle_at_ms.is_none() {
-                snap.next_cycle_at_ms = Some(deadline_after_secs(now_ms, snap.cycle_interval_s));
-            }
+            let max_next = deadline_after_secs(now_ms, snap.cycle_interval_s);
+            snap.next_cycle_at_ms = Some(match snap.next_cycle_at_ms {
+                Some(next) if next <= max_next => next,
+                Some(next) => {
+                    warn!(
+                        entity_id = %entity_id,
+                        persisted_next_cycle_at_ms = next,
+                        clamped_next_cycle_at_ms = max_next,
+                        "clamping future persisted next_cycle_at_ms to current clock deadline"
+                    );
+                    max_next
+                }
+                None => max_next,
+            });
         }
     }
     snap

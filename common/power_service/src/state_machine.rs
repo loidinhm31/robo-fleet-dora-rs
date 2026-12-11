@@ -63,7 +63,7 @@ pub use rover::RoverPowerController;
 pub(crate) use rover_wake_clip::set_heavy_nodes_power_with;
 pub use types::{
     Clock, ManualClock, PowerEvent, RoverCommandSink, RoverTransportError, SystemClock,
-    TransitionOutcome, CYCLE_CLIP_GUARD_SECS, DEFAULT_STOP_GRACE_DURATION,
+    TransitionOutcome, ACTIVE_BOOT_STALE_MS, CYCLE_CLIP_GUARD_SECS, DEFAULT_STOP_GRACE_DURATION,
     MAX_ROVER_CLOCK_FUTURE_SKEW_MS, ORCHESTRA_STT_NODE_ID, POWER_MODE_ACTIVE_JSON,
     POWER_MODE_LIGHT_JSON, POWER_MODE_PARAM_KEY, POWER_MODE_STANDBY_JSON, ROVER_HEAVY_NODE_IDS,
 };

@@ -7,12 +7,12 @@ use super::actor::SnapshotPublisher;
 use super::helpers::{
     reject_outcome, unchanged_ok_outcome, validate_command_request, validate_cycle_id_str,
 };
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::OrchestraShared;
 use super::types::{PowerEvent, TransitionOutcome};
 
-impl OrchestraPowerCoordinator {
+impl OrchestraShared {
     pub(super) async fn handle_event_with_tx(
-        &mut self,
+        &self,
         event: PowerEvent,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
@@ -24,7 +24,7 @@ impl OrchestraPowerCoordinator {
                 clip_seconds,
             } => {
                 let req_id = Uuid::new_v4().to_string();
-                if !self.rovers.contains_key(&entity_id) {
+                if !self.has_rover(&entity_id) {
                     return reject_outcome(
                         req_id,
                         PowerReasonCode::InvalidEntity,
@@ -91,7 +91,7 @@ impl OrchestraPowerCoordinator {
                 self.handle_rover_unreachable(&entity_id, detail, tx).await
             }
             PowerEvent::PartitionAutoWake { entity_id } => {
-                let snap = self.rovers.get(&entity_id).cloned();
+                let snap = self.rover_snapshot(&entity_id);
                 reject_outcome(
                     Uuid::new_v4().to_string(),
                     PowerReasonCode::InvalidRequest,
@@ -103,22 +103,23 @@ impl OrchestraPowerCoordinator {
     }
 
     async fn handle_command(
-        &mut self,
+        &self,
         req: PowerCommandRequest,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
-        if let Err((code, msg)) = validate_command_request(&req, |id| self.rovers.contains_key(id))
-        {
+        if let Err((code, msg)) = validate_command_request(&req, |id| self.has_rover(id)) {
             return reject_outcome(
                 req.request_id,
                 code,
                 msg,
-                self.rovers.get(&req.entity_id).cloned(),
+                self.rover_snapshot(&req.entity_id),
             );
         }
         match &req.action {
             PowerAction::GetState => {
-                let snap = self.rovers[&req.entity_id].clone();
+                let snap = self
+                    .rover_snapshot(&req.entity_id)
+                    .expect("validated entity_id");
                 unchanged_ok_outcome(req.request_id, None, snap)
             }
             PowerAction::SetLightSleep => self.cmd_light_sleep(req, tx).await,
@@ -140,9 +141,10 @@ impl OrchestraPowerCoordinator {
                 .await
             }
             PowerAction::StopToStandby => {
-                let active_id = self.rovers[&req.entity_id]
+                let active_id = self
+                    .rover_snapshot(&req.entity_id)
+                    .expect("validated entity_id")
                     .active_cycle_id
-                    .clone()
                     .unwrap_or_default();
                 self.finish_cycle(
                     req.request_id,

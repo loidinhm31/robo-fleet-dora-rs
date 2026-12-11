@@ -978,7 +978,8 @@ async fn w7_idempotency_busy_rejections_and_light_sleep_interval() {
     }
 
     // Waking BusyTransition rejections
-    h.coord.rovers.get_mut("rover-kiwi").unwrap().mode = PowerMode::Waking;
+    h.coord
+        .mutate_rover_for_test("rover-kiwi", |s| s.mode = PowerMode::Waking);
     for action in [
         PowerAction::SetLightSleep,
         PowerAction::SetStandby {

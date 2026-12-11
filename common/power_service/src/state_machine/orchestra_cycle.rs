@@ -9,12 +9,12 @@ use super::helpers::{
     deadline_after_secs, make_reply, reason_code_from_transport_err, reject_outcome,
     unchanged_ok_outcome, EntityUpdate,
 };
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::OrchestraShared;
 use super::types::{TransitionOutcome, CYCLE_CLIP_GUARD_SECS};
 
-impl OrchestraPowerCoordinator {
+impl OrchestraShared {
     pub(super) async fn start_cycle_clip(
-        &mut self,
+        &self,
         entity_id: &str,
         req_id: String,
         cycle_id: String,
@@ -22,7 +22,7 @@ impl OrchestraPowerCoordinator {
         reason: PowerReason,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
-        let current = self.rovers[entity_id].clone();
+        let current = self.rover_snapshot(entity_id).expect("validated entity_id");
         match current.mode {
             PowerMode::Standby => {
                 let cmd = PowerCommandRequest {
@@ -116,7 +116,7 @@ impl OrchestraPowerCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     async fn fail_cycle_start_in_standby(
-        &mut self,
+        &self,
         entity_id: &str,
         req_id: String,
         reason: PowerReason,
@@ -150,7 +150,7 @@ impl OrchestraPowerCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_cycle(
-        &mut self,
+        &self,
         req_id: String,
         entity_id: &str,
         cycle_id: &str,
@@ -159,7 +159,7 @@ impl OrchestraPowerCoordinator {
         wait_drain: bool,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
-        let Some(current) = self.rovers.get(entity_id).cloned() else {
+        let Some(current) = self.rover_snapshot(entity_id) else {
             return reject_outcome(
                 req_id,
                 PowerReasonCode::InvalidEntity,
@@ -216,12 +216,9 @@ impl OrchestraPowerCoordinator {
                             .as_ref()
                             .map(|s| s.cycle_interval_s)
                             .unwrap_or(current.cycle_interval_s);
-                        if let Some(rover) = self.rovers.get_mut(entity_id) {
-                            rover.cycle_interval_s = secs;
-                        }
                         let next_at = deadline_after_secs(self.clock.now_ms(), secs);
                         let snap = self
-                            .commit_entity(
+                            .commit_entity_with_interval(
                                 entity_id,
                                 EntityUpdate {
                                     mode: PowerMode::Standby,
@@ -230,6 +227,7 @@ impl OrchestraPowerCoordinator {
                                     active_cycle_id: None,
                                     last_error: err_msg,
                                 },
+                                Some(secs),
                                 tx,
                             )
                             .await;

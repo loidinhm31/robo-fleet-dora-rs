@@ -1252,3 +1252,178 @@ async fn w1_far_future_timestamps_neither_change_state_nor_latch_watermark() {
     assert!(skew_out.state_changed);
     assert_eq!(actor.latest_snapshot().mode, PowerMode::Active);
 }
+
+#[tokio::test]
+async fn hung_rover_a_command_does_not_block_rover_b_commands_or_reconciliation() {
+    struct GatedEntitySink {
+        gated_entity: String,
+        gated_action_wake: bool,
+        entered_tx: AsyncMutex<Option<oneshot::Sender<()>>>,
+        release_rx: AsyncMutex<Option<oneshot::Receiver<()>>>,
+        inner: MockRoverCommandSink,
+    }
+
+    #[async_trait]
+    impl RoverCommandSink for GatedEntitySink {
+        async fn send_command(&self, req: &PowerCommandRequest) -> eyre::Result<PowerCommandReply> {
+            if req.entity_id == self.gated_entity
+                && (!self.gated_action_wake || matches!(req.action, PowerAction::Wake))
+            {
+                if let Some(tx) = self.entered_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            }
+            self.inner.send_command(req).await
+        }
+    }
+
+    let req_for = |entity_id: &str, action: PowerAction| PowerCommandRequest {
+        protocol_version: POWER_PROTOCOL_VERSION,
+        request_id: Uuid::new_v4().to_string(),
+        entity_id: entity_id.into(),
+        reason: None,
+        action,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let sink = Arc::new(GatedEntitySink {
+        gated_entity: "rover-a".into(),
+        gated_action_wake: true,
+        entered_tx: AsyncMutex::new(Some(entered_tx)),
+        release_rx: AsyncMutex::new(Some(release_rx)),
+        inner: MockRoverCommandSink::new(),
+    });
+    let orch = OrchestraPowerCoordinator::new(
+        "orchestra",
+        vec!["rover-a".into(), "rover-b".into()],
+        Arc::new(MockDoraCtl::new()),
+        sink,
+        PowerStateStore::new(dir.path().join("orch-state.json")),
+        clock.clone(),
+    );
+    let actor = PowerActor::spawn(orch);
+
+    assert!(
+        actor
+            .command(req_for(
+                "rover-a",
+                PowerAction::SetStandby {
+                    cycle_interval_s: Some(300),
+                }
+            ))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert!(
+        actor
+            .command(req_for(
+                "rover-b",
+                PowerAction::SetStandby {
+                    cycle_interval_s: Some(300),
+                }
+            ))
+            .await
+            .unwrap()
+            .accepted
+    );
+
+    // Launch hung Wake on rover-a and wait until rover-a's sink call is in-flight.
+    let a_actor = actor.clone();
+    let a_wake_task = tokio::spawn(async move {
+        a_actor
+            .command(req_for("rover-a", PowerAction::Wake))
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("rover-a Wake did not enter sink")
+        .unwrap();
+
+    // Also queue a second command on rover-a to prove per-rover serialization still holds.
+    let a_actor2 = actor.clone();
+    let a_standby_task = tokio::spawn(async move {
+        a_actor2
+            .command(req_for(
+                "rover-a",
+                PowerAction::SetStandby {
+                    cycle_interval_s: None,
+                },
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    assert!(!a_standby_task.is_finished());
+
+    // While rover-a's Wake is hung, rover-b's commands and state reports MUST complete promptly.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let wake_b = actor
+            .command(req_for("rover-b", PowerAction::Wake))
+            .await
+            .unwrap();
+        assert!(wake_b.accepted);
+        assert_eq!(wake_b.snapshot.unwrap().mode, PowerMode::Active);
+
+        let sleep_b = actor
+            .command(req_for("rover-b", PowerAction::SetLightSleep))
+            .await
+            .unwrap();
+        assert!(sleep_b.accepted);
+        assert_eq!(sleep_b.snapshot.unwrap().mode, PowerMode::LightSleep);
+
+        clock.advance_secs(5);
+        let rep_b = actor
+            .report_rover_state(robo_rover_lib::types::PowerStateSnapshot {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                entity_id: "rover-b".into(),
+                role: robo_rover_lib::types::PowerRole::Rover,
+                mode: PowerMode::Standby,
+                reason: PowerReason::Manual,
+                cycle_interval_s: 450,
+                next_cycle_at_ms: None,
+                active_cycle_id: None,
+                last_error: None,
+                updated_at_ms: clock.now_ms(),
+                boot_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(rep_b.state_changed);
+        assert_eq!(rep_b.snapshot.unwrap().mode, PowerMode::Standby);
+    })
+    .await
+    .expect("rover-b commands/reports must not block behind hung rover-a command");
+
+    // Unknown entity rejection also returns promptly without waiting on rover-a.
+    let bad = tokio::time::timeout(
+        Duration::from_millis(250),
+        actor.command(req_for("rover-unknown", PowerAction::GetState)),
+    )
+    .await
+    .expect("unknown entity must not block behind rover-a")
+    .unwrap();
+    assert!(!bad.accepted);
+    assert_eq!(bad.reason_code, Some(PowerReasonCode::InvalidEntity));
+
+    // Releasing rover-a lets Wake finish first, then serialized SetStandby runs right after.
+    let _ = release_tx.send(());
+    let (a_wake_reply, a_standby_reply) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(a_wake_task, a_standby_task)
+    })
+    .await
+    .expect("rover-a tasks did not finish after release");
+    let a_wake_reply = a_wake_reply.unwrap();
+    let a_standby_reply = a_standby_reply.unwrap();
+    assert!(a_wake_reply.accepted);
+    assert_eq!(a_wake_reply.snapshot.unwrap().mode, PowerMode::Active);
+    assert!(a_standby_reply.accepted);
+    assert_eq!(a_standby_reply.snapshot.unwrap().mode, PowerMode::Standby);
+}

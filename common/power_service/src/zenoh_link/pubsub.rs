@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use robo_rover_lib::types::{
     PowerCommandReply, PowerCommandRequest, PowerReasonCode, PowerRole, PowerStateSnapshot,
     POWER_PROTOCOL_VERSION,
 };
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 use crate::http_server::HttpServerHandle;
 use crate::state_machine::{
     validate_power_command_fields, Clock, PowerActorHandle, PowerValidationError,
+    DEFAULT_ACTOR_MAILBOX_CAPACITY,
 };
 
 use super::{OrchestraHeartbeat, POWER_ALL_STATES_KEY, POWER_ORCHESTRA_HEARTBEAT_KEY};
@@ -305,11 +307,21 @@ async fn serve_orchestra_state_subscriber(
     actor: PowerActorHandle,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Route each known rover's state reports through a dedicated bounded forwarder so a slow
+    // command on Rover A's actor lane never stalls Rover B's incoming Zenoh state reports.
+    let mut forwarders: HashMap<String, mpsc::Sender<PowerStateSnapshot>> = HashMap::new();
+    let mut workers: JoinSet<()> = JoinSet::new();
+
     loop {
         tokio::select! {
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            Some(res) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(err) = res {
+                    warn!(error = %err, "orchestra state forwarder task panicked");
                 }
             }
             recv = subscriber.recv_async() => {
@@ -342,12 +354,49 @@ async fn serve_orchestra_state_subscriber(
                     );
                     continue;
                 }
-                if let Err(err) = actor.report_rover_state(snapshot).await {
-                    warn!(error = %err, "failed to report rover state to orchestra actor");
+                if !actor.is_known_entity(&snapshot.entity_id) {
+                    if let Err(err) = actor.report_rover_state(snapshot).await {
+                        warn!(error = %err, "failed to report rover state to orchestra actor");
+                    }
+                    continue;
+                }
+                let entity_id = snapshot.entity_id.clone();
+                let tx = forwarders.entry(entity_id.clone()).or_insert_with(|| {
+                    let (tx, mut rx) = mpsc::channel::<PowerStateSnapshot>(DEFAULT_ACTOR_MAILBOX_CAPACITY);
+                    let actor_clone = actor.clone();
+                    workers.spawn(async move {
+                        while let Some(snap) = rx.recv().await {
+                            if let Err(err) = actor_clone.report_rover_state(snap).await {
+                                warn!(entity_id = %entity_id, error = %err, "failed to report rover state to orchestra actor");
+                                break;
+                            }
+                        }
+                    });
+                    tx
+                });
+                if let Err(err) = tx.try_send(snapshot) {
+                    match err {
+                        mpsc::error::TrySendError::Full(snap) => {
+                            warn!(entity_id = %snap.entity_id, "dropping rover state snapshot because per-entity forwarder queue is full");
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            forwarders.remove(&entity_id_from_key(sample.key_expr().as_str()));
+                        }
+                    }
                 }
             }
         }
     }
+
+    drop(forwarders);
+    workers.shutdown().await;
+}
+
+fn entity_id_from_key(key: &str) -> String {
+    key.strip_prefix("power/")
+        .and_then(|rest| rest.strip_suffix("/state"))
+        .unwrap_or(key)
+        .to_string()
 }
 
 /// Declare and spawn the Orchestra heartbeat publisher before returning.

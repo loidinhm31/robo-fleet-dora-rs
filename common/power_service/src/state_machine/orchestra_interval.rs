@@ -2,16 +2,18 @@ use robo_rover_lib::types::{PowerAction, PowerCommandRequest, PowerMode, PowerRe
 
 use super::actor::SnapshotPublisher;
 use super::helpers::{deadline_after_secs, EntityUpdate};
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::OrchestraShared;
 use super::types::TransitionOutcome;
 
-impl OrchestraPowerCoordinator {
+impl OrchestraShared {
     pub(super) async fn cmd_set_interval(
-        &mut self,
+        &self,
         req: PowerCommandRequest,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
-        let current = self.rovers[&req.entity_id].clone();
+        let current = self
+            .rover_snapshot(&req.entity_id)
+            .expect("validated entity_id");
         let secs = match req.action {
             PowerAction::SetCycleInterval { cycle_interval_s } => cycle_interval_s,
             _ => current.cycle_interval_s,
@@ -20,14 +22,10 @@ impl OrchestraPowerCoordinator {
             PowerMode::Active | PowerMode::LightSleep | PowerMode::Standby => {
                 match self.send_rover_command(&req).await {
                     Ok(reply) if reply.accepted => {
-                        self.rovers
-                            .get_mut(&req.entity_id)
-                            .unwrap()
-                            .cycle_interval_s = secs;
                         let next_at = (current.mode == PowerMode::Standby)
                             .then(|| deadline_after_secs(self.clock.now_ms(), secs));
                         let snap = self
-                            .commit_entity(
+                            .commit_entity_with_interval(
                                 &req.entity_id,
                                 EntityUpdate {
                                     mode: current.mode,
@@ -36,6 +34,7 @@ impl OrchestraPowerCoordinator {
                                     active_cycle_id: None,
                                     last_error: current.last_error,
                                 },
+                                Some(secs),
                                 tx,
                             )
                             .await;

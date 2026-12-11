@@ -195,14 +195,22 @@ fn direct_sink(rover: &PowerActorHandle) -> Arc<LostReplySink> {
 #[tokio::test]
 async fn rover_restarted_without_saved_state_and_with_clock_behind_is_still_heard() {
     let dir = TempDir::new().unwrap();
-    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut clock = Arc::new(ManualClock::new(START_MS));
     let rover = PowerActor::spawn(new_rover(&dir.path().join("rover.json"), clock.clone()));
-    let orch = spawn_orchestra(&dir.path().join("orch.json"), direct_sink(&rover), clock);
+    let orch = spawn_orchestra(
+        &dir.path().join("orch.json"),
+        direct_sink(&rover),
+        clock.clone(),
+    );
     let standby = PowerAction::SetStandby {
         cycle_interval_s: Some(300),
     };
     assert!(orch.command(req(standby)).await.unwrap().accepted);
 
+    // Advance Orchestra past ACTIVE_BOOT_STALE_MS (65 s) so the old boot is stale, while the
+    // restarted Rover's clock is 1 hour behind.
+    clock.advance_secs(70);
+    let _ = &mut clock;
     let behind = Arc::new(ManualClock::new(START_MS - 3_600_000));
     let restarted = new_rover(&dir.path().join("fresh-rover.json"), behind);
     let outcome = orch
@@ -379,7 +387,9 @@ async fn interval_only_update_in_active_and_light_sleep_preserves_last_error() {
                     .accepted
             );
         }
-        coord.rovers.get_mut("rover-kiwi").unwrap().last_error = Some("standing err".into());
+        coord.mutate_rover_for_test("rover-kiwi", |s| {
+            s.last_error = Some("standing err".into());
+        });
 
         clock.advance_secs(5);
         let out = coord
@@ -516,7 +526,9 @@ async fn late_report_from_retired_boot_id_is_ignored_in_both_directions() {
         let old_standby = rover1.latest_snapshot();
         let b1 = old_standby.boot_id.clone().expect("rover1 boot_id");
 
-        // Rover restarts fresh as B2 in Active with an older timestamp; Orchestra accepts B2 and retires B1.
+        // Rover restarts fresh as B2 in Active with an older timestamp after B1 goes silent;
+        // Orchestra accepts B2 and retires B1.
+        clock.advance_secs(70);
         let behind_clock = Arc::new(ManualClock::new(START_MS - 60_000));
         let rover2 = new_rover(&dir.path().join("rover2.json"), behind_clock);
         let b2_snap = rover2.snapshot().clone();
@@ -560,6 +572,7 @@ async fn late_report_from_retired_boot_id_is_ignored_in_both_directions() {
         let old_active = rover1.latest_snapshot();
         orch.report_rover_state(old_active.clone()).await.unwrap();
 
+        clock.advance_secs(70);
         let behind_clock = Arc::new(ManualClock::new(START_MS - 60_000));
         let rover2 = PowerActor::spawn(new_rover(&dir.path().join("rover2.json"), behind_clock));
         assert!(
@@ -643,7 +656,7 @@ async fn retired_boot_ids_are_bounded_at_16_per_rover() {
             "rover-kiwi",
             PowerMode::Standby,
             900,
-            START_MS,
+            START_MS + 18_000,
             Some(boots[0].clone()),
         ))
         .await
@@ -846,11 +859,11 @@ async fn multi_rover_reconcile_to_standby_calls_stt_only_when_both_are_standby()
 }
 
 #[tokio::test]
-async fn command_reply_unretires_live_boot_id_after_older_unseen_boot_report() {
+async fn command_reply_unretires_live_boot_id_after_boot_takeover() {
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let sink = Arc::new(MockRoverCommandSink::new());
-    let orch = spawn_orchestra(&dir.path().join("orch.json"), sink.clone(), clock);
+    let orch = spawn_orchestra(&dir.path().join("orch.json"), sink.clone(), clock.clone());
 
     let b1 = Uuid::new_v4().to_string();
     let b0 = Uuid::new_v4().to_string();
@@ -869,7 +882,22 @@ async fn command_reply_unretires_live_boot_id_after_older_unseen_boot_report() {
     assert!(out_b1.state_changed);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
 
-    // 2. Delayed report from a never-seen older boot B0 is accepted, retiring B1.
+    // 2. Delayed report from an older unseen boot B0 while B1 is live is REJECTED (does not retire B1).
+    let delayed_b0 = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Active,
+            900,
+            START_MS + 1_000,
+            Some(b0.clone()),
+        ))
+        .await
+        .unwrap();
+    assert!(!delayed_b0.state_changed);
+    assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
+
+    // 3. Once B1 goes stale (> ACTIVE_BOOT_STALE_MS), B0 takes over and retires B1.
+    clock.advance_secs(70);
     let out_b0 = orch
         .report_rover_state(rover_report(
             "rover-kiwi",
@@ -883,14 +911,14 @@ async fn command_reply_unretires_live_boot_id_after_older_unseen_boot_report() {
     assert!(out_b0.state_changed);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::Active);
 
-    // 3. Direct command reply carries B1, moving watermark back to B1.
+    // 4. Direct command reply carries B1, moving watermark back to B1 and un-retiring B1.
     sink.set_boot_id(Some(b1.clone()));
     sink.set_updated_at_ms(START_MS + 20_000);
     let reply = orch.command(req(PowerAction::SetLightSleep)).await.unwrap();
     assert!(reply.accepted);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::LightSleep);
 
-    // 4. Newer B1 report must be applied, not dropped as retired.
+    // 5. Newer B1 report must be applied, not dropped as retired.
     let newer_b1 = orch
         .report_rover_state(rover_report(
             "rover-kiwi",
@@ -939,7 +967,7 @@ async fn rejected_non_error_command_reply_unretires_live_boot_without_advancing_
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let sink = Arc::new(MockRoverCommandSink::new());
-    let orch = spawn_orchestra(&dir.path().join("orch.json"), sink.clone(), clock);
+    let orch = spawn_orchestra(&dir.path().join("orch.json"), sink.clone(), clock.clone());
 
     let b1 = Uuid::new_v4().to_string();
     let b0 = Uuid::new_v4().to_string();
@@ -955,7 +983,21 @@ async fn rejected_non_error_command_reply_unretires_live_boot_without_advancing_
     .await
     .unwrap();
 
-    // 2. Delayed report from a never-seen older boot B0 is accepted, retiring B1.
+    // 2. Delayed report from older boot B0 while B1 is fresh is rejected.
+    let delayed_b0 = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Standby,
+            300,
+            START_MS + 1_000,
+            Some(b0.clone()),
+        ))
+        .await
+        .unwrap();
+    assert!(!delayed_b0.state_changed);
+
+    // 3. After B1 goes stale, B0 takes over and retires B1.
+    clock.advance_secs(70);
     let out_b0 = orch
         .report_rover_state(rover_report(
             "rover-kiwi",
@@ -969,7 +1011,7 @@ async fn rejected_non_error_command_reply_unretires_live_boot_without_advancing_
     assert!(out_b0.state_changed);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
 
-    // 3. B1 rejects a command with a non-Error snapshot carrying B1.
+    // 4. B1 rejects a command with a non-Error snapshot carrying B1.
     sink.set_boot_id(Some(b1.clone()));
     sink.set_updated_at_ms(START_MS + 20_000);
     sink.reject_next(
@@ -981,7 +1023,7 @@ async fn rejected_non_error_command_reply_unretires_live_boot_without_advancing_
     assert!(!tick.reply.accepted);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
 
-    // 4. B1 heartbeat with the same updated_at_ms as the rejected reply must be applied.
+    // 5. B1 heartbeat with the same updated_at_ms as the rejected reply must be applied.
     let hb_b1 = orch
         .report_rover_state(rover_report(
             "rover-kiwi",
@@ -1023,4 +1065,323 @@ async fn rejected_non_error_command_reply_unretires_live_boot_without_advancing_
         .unwrap();
     assert!(!stale_b1.state_changed);
     assert_eq!(orch.latest_snapshot().mode, PowerMode::Active);
+}
+
+#[tokio::test]
+async fn w3_error_mode_recovers_on_healthy_standby_report_and_handles_stt_failure() {
+    // Part 1: Single-rover Error -> healthy Standby report sets STT standby, adopts interval, persists, broadcasts.
+    {
+        let dir = TempDir::new().unwrap();
+        let orch_path = dir.path().join("orch.json");
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let ctl = Arc::new(MockDoraCtl::new());
+        let sink = Arc::new(MockRoverCommandSink::new());
+        let orch = spawn_orchestra_with_ctl(&orch_path, sink.clone(), clock.clone(), ctl.clone());
+        let mut events_rx = orch.subscribe_events();
+
+        // Seed Orchestra Error via rejected command.
+        sink.reject_next(
+            PowerReasonCode::DoraCliError,
+            "rover fault",
+            Some(PowerMode::Error),
+        );
+        assert!(
+            !orch
+                .command(req(PowerAction::SetLightSleep))
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(orch.latest_snapshot().mode, PowerMode::Error);
+        assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Error);
+
+        // First Standby report fails STT param_set -> stays safely in Error without emitting Standby.
+        ctl.fail_next(MockOp::ParamSet, MockFailureKind::Cli("stt offline".into()));
+        let report_ts = START_MS + 5_000;
+        let failed = orch
+            .report_rover_state(rover_report(
+                "rover-kiwi",
+                PowerMode::Standby,
+                450,
+                report_ts,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(!failed.reply.accepted);
+        assert_eq!(orch.latest_snapshot().mode, PowerMode::Error);
+        assert!(orch
+            .latest_snapshot()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("stt offline")));
+        let evt_err = events_rx.recv().await.unwrap();
+        assert_eq!(evt_err.mode, PowerMode::Error);
+
+        // Next healthy Standby report (even with equal timestamp) retries STT standby and recovers cleanly.
+        ctl.clear_calls();
+        clock.advance_secs(5);
+        let recovered = orch
+            .report_rover_state(rover_report(
+                "rover-kiwi",
+                PowerMode::Standby,
+                450,
+                report_ts,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(recovered.reply.accepted);
+        assert!(recovered.state_changed);
+        let snap = orch.latest_snapshot();
+        assert_eq!(snap.mode, PowerMode::Standby);
+        assert_eq!(snap.cycle_interval_s, 450);
+        assert_eq!(snap.next_cycle_at_ms, Some(clock.now_ms() + 450_000));
+        assert_eq!(snap.last_error, None);
+        assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Standby);
+        assert_eq!(
+            ctl.calls(),
+            vec![MockCall::ParamSet {
+                dataflow: "orchestra".into(),
+                node: ORCHESTRA_STT_NODE_ID.into(),
+                key: "power_mode".into(),
+                json_value: POWER_MODE_STANDBY_JSON.into(),
+            }]
+        );
+
+        let persisted = PowerStateStore::new(&orch_path).load();
+        assert_eq!(
+            persisted.get("rover-kiwi").unwrap().mode,
+            PowerMode::Standby
+        );
+        assert_eq!(persisted.get("rover-kiwi").unwrap().cycle_interval_s, 450);
+    }
+
+    // Part 2: Multi-rover Error -> Standby recovery skips STT standby when another rover is Active.
+    {
+        let dir = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let ctl = Arc::new(MockDoraCtl::new());
+        let mut coord = OrchestraPowerCoordinator::new(
+            "orchestra",
+            vec!["rover-kiwi".into(), "rover-2".into()],
+            ctl.clone(),
+            Arc::new(MockRoverCommandSink::new()),
+            PowerStateStore::new(dir.path().join("orch.json")),
+            clock.clone(),
+        );
+        coord.mutate_rover_for_test("rover-kiwi", |s| s.mode = PowerMode::Error);
+        ctl.clear_calls();
+
+        let out = coord
+            .handle_event_direct(PowerEvent::RoverStateReported {
+                snapshot: rover_report(
+                    "rover-kiwi",
+                    PowerMode::Standby,
+                    360,
+                    START_MS + 1_000,
+                    None,
+                ),
+            })
+            .await;
+        assert!(out.reply.accepted);
+        assert!(out.state_changed);
+        assert_eq!(
+            coord.snapshot("rover-kiwi").unwrap().mode,
+            PowerMode::Standby
+        );
+        assert!(
+            ctl.calls().is_empty(),
+            "STT must stay active while rover-2 is Active"
+        );
+    }
+}
+
+#[tokio::test]
+async fn s1_stale_standby_adopts_rover_light_sleep_cancels_timer_and_restores_stt() {
+    let dir = TempDir::new().unwrap();
+    let orch_path = dir.path().join("orch.json");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let ctl = Arc::new(MockDoraCtl::new());
+    let sink = Arc::new(MockRoverCommandSink::new());
+    let orch = spawn_orchestra_with_ctl(&orch_path, sink, clock.clone(), ctl.clone());
+    let mut events_rx = orch.subscribe_events();
+
+    assert!(
+        orch.command(req(PowerAction::SetStandby {
+            cycle_interval_s: Some(300),
+        }))
+        .await
+        .unwrap()
+        .accepted
+    );
+    assert!(orch.latest_snapshot().next_cycle_at_ms.is_some());
+    assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Standby);
+
+    // STT failure during Standby -> LightSleep transitions safely to Error and recovers on retry.
+    ctl.clear_calls();
+    ctl.fail_next(MockOp::ParamSet, MockFailureKind::Cli("stt busy".into()));
+    let light_ts = START_MS + 5_000;
+    let err_out = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::LightSleep,
+            420,
+            light_ts,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(!err_out.reply.accepted);
+    assert_eq!(orch.latest_snapshot().mode, PowerMode::Error);
+    assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Error);
+
+    // Next LightSleep report (re-seeded Standby first to test direct Standby -> LightSleep path).
+    assert!(
+        orch.command(req(PowerAction::SetStandby {
+            cycle_interval_s: Some(300),
+        }))
+        .await
+        .unwrap()
+        .accepted
+    );
+    assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::Standby);
+
+    ctl.clear_calls();
+    let adopted = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::LightSleep,
+            420,
+            START_MS + 10_000,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(adopted.reply.accepted);
+    assert!(adopted.state_changed);
+    assert!(adopted.cancel_cycle_timer);
+    let snap = orch.latest_snapshot();
+    assert_eq!(snap.mode, PowerMode::LightSleep);
+    assert_eq!(snap.next_cycle_at_ms, None);
+    assert_eq!(snap.cycle_interval_s, 420);
+    assert_eq!(snap.last_error, None);
+    assert_eq!(events_rx.recv().await.unwrap().mode, PowerMode::LightSleep);
+    assert_eq!(
+        ctl.calls(),
+        vec![MockCall::ParamSet {
+            dataflow: "orchestra".into(),
+            node: ORCHESTRA_STT_NODE_ID.into(),
+            key: "power_mode".into(),
+            json_value: super::types::POWER_MODE_ACTIVE_JSON.into(),
+        }]
+    );
+
+    let persisted = PowerStateStore::new(&orch_path).load();
+    let saved = persisted.get("rover-kiwi").unwrap();
+    assert_eq!(saved.mode, PowerMode::LightSleep);
+    assert_eq!(saved.next_cycle_at_ms, None);
+    assert_eq!(saved.cycle_interval_s, 420);
+}
+
+#[tokio::test]
+async fn w2_delayed_unknown_boot_rejected_while_steady_state_heartbeats_keep_live_boot_fresh() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let orch = spawn_orchestra(
+        &dir.path().join("orch.json"),
+        Arc::new(MockRoverCommandSink::new()),
+        clock.clone(),
+    );
+
+    let live_b1 = Uuid::new_v4().to_string();
+    let delayed_b0 = Uuid::new_v4().to_string();
+
+    // B1 enters Standby at START_MS + 10_000.
+    let b1_snap = rover_report(
+        "rover-kiwi",
+        PowerMode::Standby,
+        300,
+        START_MS + 10_000,
+        Some(live_b1.clone()),
+    );
+    assert!(
+        orch.report_rover_state(b1_snap.clone())
+            .await
+            .unwrap()
+            .state_changed
+    );
+
+    // Steady-state equal-timestamp B1 heartbeats every 40 s keep B1 fresh beyond 65 s total elapsed.
+    clock.advance_secs(40);
+    assert!(
+        !orch
+            .report_rover_state(b1_snap.clone())
+            .await
+            .unwrap()
+            .state_changed
+    );
+    clock.advance_secs(40);
+
+    // Now 80 s total elapsed since first report, but only 40 s (< 65 s) since last B1 heartbeat:
+    // delayed report from unseen older boot B0 MUST be rejected and MUST NOT retire B1.
+    let hijack = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Active,
+            900,
+            START_MS + 1_000,
+            Some(delayed_b0.clone()),
+        ))
+        .await
+        .unwrap();
+    assert!(!hijack.state_changed);
+    assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
+
+    // B1 continues reporting normally without being retired.
+    let b1_wake = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Active,
+            300,
+            START_MS + 20_000,
+            Some(live_b1),
+        ))
+        .await
+        .unwrap();
+    assert!(b1_wake.state_changed);
+    assert_eq!(orch.latest_snapshot().mode, PowerMode::Active);
+
+    // Genuine restart B2 with strictly newer timestamp is adopted immediately without waiting 65 s.
+    let genuine_b2 = Uuid::new_v4().to_string();
+    let b2_out = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Standby,
+            600,
+            START_MS + 25_000,
+            Some(genuine_b2),
+        ))
+        .await
+        .unwrap();
+    assert!(b2_out.state_changed);
+    assert_eq!(orch.latest_snapshot().mode, PowerMode::Standby);
+    assert_eq!(orch.latest_snapshot().cycle_interval_s, 600);
+
+    // Invalid non-UUID boot_id is rejected cleanly (W4).
+    let invalid_out = orch
+        .report_rover_state(rover_report(
+            "rover-kiwi",
+            PowerMode::Active,
+            300,
+            START_MS + 30_000,
+            Some("not-a-uuid".into()),
+        ))
+        .await
+        .unwrap();
+    assert!(!invalid_out.reply.accepted);
+    assert_eq!(
+        invalid_out.reply.reason_code,
+        Some(PowerReasonCode::InvalidRequest)
+    );
 }

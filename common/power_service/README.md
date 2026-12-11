@@ -36,7 +36,7 @@ Both HTTP servers bind to `127.0.0.1`. The Orchestra service exposes the control
 | `:7448` | Existing bridge TCP endpoint in the workstation Compose override. |
 | `:7449` | Power-service Zenoh; Orchestra listens, Rover connects. |
 
-The service defaults Orchestra Zenoh listen to `tcp/0.0.0.0:7449`; Rover connects to `tcp/127.0.0.1:7449`. Use the workstation override for same-host Docker. For separate machines, set Rover's `POWER_ZENOH_CONNECT` to the Orchestra host and restrict the listener to the trusted network. The power-service code does not add Zenoh authentication; do not expose `:7449` to an untrusted network. A supplied `POWER_ZENOH_CONFIG` replaces the programmatic defaults.
+The service defaults Orchestra Zenoh listen to `tcp/127.0.0.1:7449` (loopback-only); Rover connects to `tcp/127.0.0.1:7449`. Use the workstation override for same-host Docker. For separate machines, set Orchestra `POWER_ZENOH_LISTEN` to a trusted LAN/VPN interface and Rover's `POWER_ZENOH_CONNECT` to the Orchestra host. Binding `POWER_ZENOH_LISTEN` (or `POWER_ZENOH_CONFIG` `listen/endpoints`) to a non-loopback address such as `0.0.0.0` emits a startup `warn!` reminding operators that Zenoh `:7449` has no built-in transport authentication; configure transport-level TLS/auth via `POWER_ZENOH_CONFIG` before exposing it on an untrusted network. A supplied `POWER_ZENOH_CONFIG` replaces the programmatic defaults.
 
 ## State and transitions
 
@@ -51,14 +51,18 @@ The serialized actor publishes and persists versioned `PowerStateSnapshot` value
 | `CycleClip` + `Wake` | Orchestra waits up to 18 seconds for the active clip to finish/drain, then proceeds even if the drain times out. Rover stops the cycle dataflow, prunes logs best-effort, and restarts with `--env POWER_BOOT_MODE=awake`; Orchestra restores STT to `power_mode="active"` after Rover accepts Wake (`orchestra_wake.rs`). |
 | `Standby` + cycle tick | Prunes logs and starts the named dataflow with `--env POWER_BOOT_MODE=cycle_clip`. The web bridge records the configured clip (default 10 seconds); cycle completion or the 60-second guard stops the dataflow and returns it to `Standby`. |
 | `Active`, `LightSleep`, or `Standby` + `SetCycleInterval` | Stores the new interval without changing mode. In `Standby`, recomputes the next-cycle deadline immediately; in `Active`/`LightSleep`, carries the interval into the next Standby. `CycleClip`/`Waking` reject interval changes as busy. |
-| Orchestra receives `RoverStateReported(Active)` | A newer Rover report reconciles Orchestra from `Standby`, `LightSleep`, `Unreachable`, or `Error` to `Active`, cancels the cycle deadline, and restores STT to active. This is the partition auto-wake reconciliation path. |
+| Orchestra receives `RoverStateReported(Active)` | A newer Rover report reconciles Orchestra from `Standby`, `LightSleep`, `Unreachable`, or `Error` to `Active`, cancels the cycle deadline, adopts the Rover interval, and restores STT to `"active"`. This is the partition auto-wake reconciliation path. |
+| Orchestra receives `RoverStateReported(Standby)` | Adopts `Standby` from `Active`, `LightSleep`, `Unreachable`, or `Error`, adopts the Rover interval, recomputes `next_cycle_at_ms` from Orchestra's clock, clears `last_error`, and sets STT to `"standby"` once all managed rovers are in `Standby` (retrying cleanly on subsequent heartbeats if STT fails). Interval-only updates in `Standby` skip STT calls. |
+| Orchestra receives `RoverStateReported(LightSleep)` | Adopts `LightSleep` from `Active`, `Standby`, `Unreachable`, or `Error`, cancels any standby cycle timer (`next_cycle_at_ms = None`), adopts the Rover interval, and restores STT to `"active"` when leaving `Standby`, `Unreachable`, or `Error`. |
 | Rover misses Orchestra contact in `Standby` or `LightSleep` | `POWER_PARTITION_WAKE_SECS` triggers `PartitionAutoWake`; Orchestra later adopts the Rover's `Active` report. |
 
-The default standby cycle interval is 900 seconds (15 minutes), validated to `300..=86_400` seconds. It is **not** a `POWER_*` environment variable: set it with `SetCycleInterval` (or the optional interval on `SetStandby`). `POWER_CYCLE_CLIP_SECONDS` is the clip duration, default 10 seconds and valid from 1 to 60 seconds. A cycle timer is armed only in Standby.
+The default standby cycle interval is 900 seconds (15 minutes), validated to `300..=86_400` seconds. It is **not** a `POWER_*` environment variable: set it with `SetCycleInterval` (or the optional interval on `SetStandby`). `POWER_CYCLE_CLIP_SECONDS` is the clip duration, default 10 seconds and valid from 1 to 60 seconds. A cycle timer is armed only in Standby. On Orchestra, `PowerActor` isolates managed rovers into per-`entity_id` bounded `mpsc` lanes (alongside per-rover state subscriber forwarders and non-blocking cycle scheduler dispatch) so a hung or slow command on one Rover never blocks commands, heartbeats, or reconciliation for other managed rovers while preserving strict single-rover serialization.
 
 ### `boot_id` and clock skew
 
-Each Rover `power_service` process creates a UUID `boot_id`; it clamps a persisted future `updated_at_ms` to the current clock when starting a new boot. Orchestra compares timestamps only within the same `boot_id`, ignores stale same-boot reports, and remembers up to 16 retired boot IDs per Rover. Reports more than 24 hours ahead of Orchestra time are ignored and do not advance the watermark. Equal timestamps are normally stale, but may recover an Orchestra state in `Unreachable` or `Error`. A Rover clock corrected by more than 24 hours while that same service process is still running can leave its reports ignored until the service restarts.
+Each Rover `power_service` process generates a UUID `boot_id` (validated as a UUID per W4); on restart it clamps both a future persisted `updated_at_ms` to `now` and any future `Standby` `next_cycle_at_ms` to `now + cycle_interval_s` so clock rollbacks do not leave absurd future deadlines in snapshots. Orchestra compares timestamps only within the same `boot_id`, ignores stale same-boot reports (`<=`, except `==` recovers `Unreachable` or `Error`, and steady-state `==` heartbeats refresh active-boot freshness), and remembers up to 16 retired boot IDs per Rover. Reports more than 24 hours ahead of Orchestra time (`MAX_ROVER_CLOCK_FUTURE_SKEW_MS`) are ignored and do not advance the watermark.
+
+When Orchestra already tracks an active `boot_id`, an unretired report from a different `boot_id` retires the active boot only if its `updated_at_ms` is strictly newer, OR Orchestra is `Unreachable`, OR the active boot has had no heartbeat/reply for at least `ACTIVE_BOOT_STALE_MS` (65 seconds). Delayed packets from an older unseen `boot_id` are therefore rejected while the active boot is live, while genuine Rover restarts (including clock-rollback restarts once stale or `Unreachable`) still reconcile cleanly; direct Rover command replies also reclaim/un-retire the responding `boot_id`. **Remaining clock limit:** if a Rover clock more than 24 hours ahead is corrected backwards while that same `power_service` process keeps running, its reports stay ignored until that service restarts and generates a new `boot_id`.
 
 ## Environment reference
 
@@ -73,7 +77,7 @@ Defaults below are from `PowerConfig` and its parsers unless noted. `POWER_BOOT_
 | `POWER_DATAFLOW_YAML` | `orchestra/orchestra-dataflow.yml` or `rover-kiwi/rover-kiwi-dataflow.yml`. | Dataflow file used by `dora start`. |
 | `POWER_STATE_FILE` | `power-state.json`. | Atomic persisted snapshots. Native Make targets choose separate `XDG_STATE_HOME` paths; Compose sets `/var/lib/robo-fleet/power-state.json` on a role-specific named volume. Override this variable to select another path. |
 | `POWER_HTTP_PORT` | Orchestra `3031`; Rover `3032`; must be nonzero. | Loopback HTTP server port. |
-| `POWER_ZENOH_LISTEN` | Orchestra `tcp/0.0.0.0:7449`; absent for Rover. | Orchestra power-service listener. |
+| `POWER_ZENOH_LISTEN` | Orchestra `tcp/127.0.0.1:7449`; absent for Rover. | Orchestra power-service listener (emits startup `warn!` if bound to a non-loopback address). |
 | `POWER_ZENOH_CONNECT` | Rover `tcp/127.0.0.1:7449`; absent for Orchestra. | Rover power-service peer endpoint. |
 | `POWER_ZENOH_CONFIG` | Unset. | Optional JSON5 Zenoh config file; when set, it replaces the generated config. |
 | `POWER_MANAGE_DAEMON` | Orchestra `true`; Rover `false`. Docker sets both `true` because containers have separate daemons. | Whether this process calls `dora up`. |
@@ -116,7 +120,7 @@ All payloads use JSON and shared version-1 types from `robo_rover_lib/src/types/
 | `power/{entity}/state` | Rover publishes on transitions and every 30-second heartbeat; Orchestra subscribes to `power/*/state`. | `PowerStateSnapshot` JSON. |
 | `power/orchestra/heartbeat` | Orchestra publishes every 30 seconds; Rover listens for contact. | `OrchestraHeartbeat` JSON: `protocol_version`, `entity_id`, `ts_ms`. |
 
-Zenoh transport is a trusted-network boundary. The service validates protocol versions, IDs, and payloads; that is not peer authentication. Keep workstation endpoints loopback-only and explicitly configure trusted addresses and any required transport security for multi-host use.
+Zenoh transport is a trusted-network boundary. The service validates protocol versions, IDs, and payloads; that is not peer authentication. Keep workstation endpoints loopback-only (`tcp/127.0.0.1:7449`, the service default) and configure explicit trusted addresses plus transport-level TLS/authentication via `POWER_ZENOH_CONFIG` before exposing `:7449` over untrusted networks.
 
 ## Loopback HTTP/SSE API
 
@@ -145,7 +149,7 @@ There is no Rover HTTP command route and no browser-facing `:3031` endpoint. The
 
 The Compose entrypoints prepare each dataflow YAML, then `exec /app/bin/power_service`; both services use `init: true`. The Orchestra container uses Dora coordinator `6013`, HTTP `3031`, state volume `orchestra-power-state`, and `POWER_MANAGE_DAEMON=true`. Rover uses coordinator `6014`, HTTP `3032`, state volume `rover-power-state`, and `POWER_MANAGE_DAEMON=true` because it owns a separate container daemon. Both Compose roles persist `/var/lib/robo-fleet/power-state.json`; override `POWER_STATE_FILE` through a Compose override if changing the container path.
 
-For same-host workstation runs, `docker-compose.workstation.yml` defaults Orchestra `POWER_ZENOH_LISTEN` and Rover `POWER_ZENOH_CONNECT` to `tcp/127.0.0.1:7449`. The default service Zenoh listener is otherwise `0.0.0.0:7449`; do not expose it beyond a trusted network. The UI remains on `:3030`, and the power-service loopback APIs are not published as browser endpoints.
+For same-host workstation runs, `docker-compose.workstation.yml` sets Orchestra `POWER_ZENOH_LISTEN` and Rover `POWER_ZENOH_CONNECT` to `tcp/127.0.0.1:7449`. The base `docker-compose.yml` sets Orchestra `POWER_ZENOH_LISTEN` to `tcp/0.0.0.0:7449` for multi-host containers (which triggers the non-loopback startup `warn!`); do not expose `:7449` beyond a trusted LAN/VPN without transport-level TLS/auth via `POWER_ZENOH_CONFIG`. The UI remains on `:3030`, and the power-service loopback APIs are not published as browser endpoints.
 
 ## Single-selected-rover limit (OQ1)
 

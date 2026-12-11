@@ -6,20 +6,20 @@ use uuid::Uuid;
 
 use super::actor::SnapshotPublisher;
 use super::helpers::{deadline_after_secs, reject_outcome, unchanged_ok_outcome, EntityUpdate};
-use super::orchestra::OrchestraPowerCoordinator;
+use super::orchestra::OrchestraShared;
 use super::types::{
-    TransitionOutcome, MAX_ROVER_CLOCK_FUTURE_SKEW_MS, POWER_MODE_ACTIVE_JSON,
-    POWER_MODE_STANDBY_JSON,
+    TransitionOutcome, ACTIVE_BOOT_STALE_MS, MAX_ROVER_CLOCK_FUTURE_SKEW_MS,
+    POWER_MODE_ACTIVE_JSON, POWER_MODE_STANDBY_JSON,
 };
 
-impl OrchestraPowerCoordinator {
+impl OrchestraShared {
     pub(super) async fn handle_rover_state_reported(
-        &mut self,
+        &self,
         reported: PowerStateSnapshot,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
         let req_id = Uuid::new_v4().to_string();
-        let Some(current) = self.rovers.get(&reported.entity_id).cloned() else {
+        let Some(current) = self.rover_snapshot(&reported.entity_id) else {
             return reject_outcome(
                 req_id,
                 PowerReasonCode::InvalidEntity,
@@ -27,7 +27,16 @@ impl OrchestraPowerCoordinator {
                 None,
             );
         };
-        // Reject implausibly far-future timestamps so they neither change state nor latch the watermark.
+        if let Err(err) = reported.validate() {
+            warn!(
+                entity_id = %reported.entity_id,
+                error = %err,
+                "ignoring invalid rover state snapshot"
+            );
+            return reject_outcome(req_id, PowerReasonCode::InvalidRequest, err, Some(current));
+        }
+        // Reject implausibly far-future timestamps (> 24 h ahead of Orchestra) so they neither
+        // change state nor latch the watermark.
         if self.is_implausible_future_timestamp(reported.updated_at_ms) {
             warn!(
                 entity_id = %reported.entity_id,
@@ -47,30 +56,58 @@ impl OrchestraPowerCoordinator {
             );
             return unchanged_ok_outcome(req_id, None, current);
         }
-        // Ignore stale asynchronous pubsub snapshots older than the latest one from the same Rover
-        // process; a restarted Rover starts a new sequence. While Orchestra is Unreachable or in
-        // Error, allow equal timestamps (`==`) so unchanged Rover heartbeats recover transient
-        // transport or local STT faults.
-        if reported.updated_at_ms > 0 {
-            if let Some(last_rover_ms) = self
-                .rover_watermarks
-                .get(&reported.entity_id)
-                .filter(|mark| mark.boot_id == reported.boot_id)
-                .map(|mark| mark.updated_at_ms)
-            {
-                let is_stale = if matches!(current.mode, PowerMode::Unreachable | PowerMode::Error)
-                {
-                    reported.updated_at_ms < last_rover_ms
-                } else {
-                    reported.updated_at_ms <= last_rover_ms
-                };
-                if is_stale {
+        // W2 boot_id & watermark gating:
+        // - Same boot_id: timestamps are strictly monotonic (`<=` is stale), except `==` is
+        //   accepted in Unreachable/Error to recover transient transport or STT faults.
+        //   Equal-timestamp steady-state heartbeats refresh `last_seen_orchestra_ms` so a live
+        //   boot never looks stale.
+        // - Different unretired boot_id when active watermark has a boot_id: allow retiring the
+        //   active boot only if incoming `updated_at_ms` is strictly newer, OR Orchestra is already
+        //   Unreachable, OR the active boot has been silent for >= ACTIVE_BOOT_STALE_MS (65 s,
+        //   e.g. genuine restart after clock rollback). Otherwise reject the delayed unknown-boot
+        //   report without retiring the live active boot.
+        if let Some(mark) = self.current_watermark(&reported.entity_id) {
+            if mark.boot_id == reported.boot_id {
+                if reported.updated_at_ms > 0 {
+                    let is_stale =
+                        if matches!(current.mode, PowerMode::Unreachable | PowerMode::Error) {
+                            reported.updated_at_ms < mark.updated_at_ms
+                        } else {
+                            reported.updated_at_ms <= mark.updated_at_ms
+                        };
+                    if is_stale {
+                        if reported.updated_at_ms == mark.updated_at_ms {
+                            self.touch_watermark_last_seen(
+                                &reported.entity_id,
+                                reported.boot_id.as_deref(),
+                            );
+                        }
+                        debug!(
+                            entity_id = %reported.entity_id,
+                            reported_mode = ?reported.mode,
+                            reported_updated_at_ms = reported.updated_at_ms,
+                            last_rover_ms = mark.updated_at_ms,
+                            "ignoring stale rover state snapshot"
+                        );
+                        return unchanged_ok_outcome(req_id, None, current);
+                    }
+                }
+            } else if mark.boot_id.is_some() {
+                let newer_ts = reported.updated_at_ms > mark.updated_at_ms;
+                let active_unreachable = current.mode == PowerMode::Unreachable;
+                let active_stale = self
+                    .clock
+                    .now_ms()
+                    .saturating_sub(mark.last_seen_orchestra_ms)
+                    >= ACTIVE_BOOT_STALE_MS;
+                if !(newer_ts || active_unreachable || active_stale) {
                     debug!(
                         entity_id = %reported.entity_id,
-                        reported_mode = ?reported.mode,
-                        reported_updated_at_ms = reported.updated_at_ms,
-                        last_rover_ms,
-                        "ignoring stale rover state snapshot"
+                        active_boot_id = ?mark.boot_id,
+                        incoming_boot_id = ?reported.boot_id,
+                        active_updated_at_ms = mark.updated_at_ms,
+                        incoming_updated_at_ms = reported.updated_at_ms,
+                        "ignoring delayed/older report from unknown boot_id while active boot is live"
                     );
                     return unchanged_ok_outcome(req_id, None, current);
                 }
@@ -89,6 +126,7 @@ impl OrchestraPowerCoordinator {
                         | PowerMode::Error
                 ))
         {
+            let _stt_guard = self.stt_mu.lock().await;
             if !active_interval_changed {
                 if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
                     return self
@@ -107,19 +145,28 @@ impl OrchestraPowerCoordinator {
                 .await;
             return self.ok_changed(req_id, snap, None, !active_interval_changed);
         }
-        // The report passed the staleness check, so the rover is authoritative. Adopting it from
-        // settled modes too recovers a command whose reply was lost after an older heartbeat had
-        // already moved Orchestra back to the previous mode.
-        // The same applies to a lost interval change while both sides are already in Standby.
+        // The report passed staleness/boot checks, so the rover is authoritative. Adopting Standby
+        // from settled/Error/Unreachable modes recovers lost replies and transient STT faults (W3).
         let interval_changed = current.mode == PowerMode::Standby
             && reported.cycle_interval_s != current.cycle_interval_s;
         if reported.mode == PowerMode::Standby
             && (interval_changed
                 || matches!(
                     current.mode,
-                    PowerMode::Active | PowerMode::LightSleep | PowerMode::Unreachable
+                    PowerMode::Active
+                        | PowerMode::LightSleep
+                        | PowerMode::Unreachable
+                        | PowerMode::Error
                 ))
         {
+            let _stt_guard = self.stt_mu.lock().await;
+            if !interval_changed && self.all_other_rovers_in_standby(&reported.entity_id) {
+                if let Err(err) = self.set_stt_power_mode(POWER_MODE_STANDBY_JSON).await {
+                    return self
+                        .fail_ctl_to_error(&reported.entity_id, req_id, reported.reason, err, tx)
+                        .await;
+                }
+            }
             // Recompute next_cycle_at_ms from Orchestra's clock to avoid rover clock skew.
             let next_at = Some(deadline_after_secs(
                 self.clock.now_ms(),
@@ -134,21 +181,33 @@ impl OrchestraPowerCoordinator {
                     tx,
                 )
                 .await;
-            if !interval_changed && self.all_rovers_in_standby() {
-                if let Err(err) = self.set_stt_power_mode(POWER_MODE_STANDBY_JSON).await {
+            return self.ok_changed(req_id, snap, None, false);
+        }
+        // S1: Adopt Rover LightSleep from stale Standby/Unreachable/Error (restoring STT active and
+        // cancelling any standby cycle deadline) as well as Active and LightSleep interval sync.
+        let light_sleep_interval_changed = current.mode == PowerMode::LightSleep
+            && reported.cycle_interval_s != current.cycle_interval_s;
+        if reported.mode == PowerMode::LightSleep
+            && (light_sleep_interval_changed
+                || matches!(
+                    current.mode,
+                    PowerMode::Active
+                        | PowerMode::Standby
+                        | PowerMode::Unreachable
+                        | PowerMode::Error
+                ))
+        {
+            let _stt_guard = self.stt_mu.lock().await;
+            if matches!(
+                current.mode,
+                PowerMode::Standby | PowerMode::Unreachable | PowerMode::Error
+            ) {
+                if let Err(err) = self.set_stt_power_mode(POWER_MODE_ACTIVE_JSON).await {
                     return self
                         .fail_ctl_to_error(&reported.entity_id, req_id, reported.reason, err, tx)
                         .await;
                 }
             }
-            return self.ok_changed(req_id, snap, None, false);
-        }
-        let light_sleep_interval_changed = current.mode == PowerMode::LightSleep
-            && reported.cycle_interval_s != current.cycle_interval_s;
-        if reported.mode == PowerMode::LightSleep
-            && (light_sleep_interval_changed
-                || matches!(current.mode, PowerMode::Active | PowerMode::Unreachable))
-        {
             let snap = self
                 .commit_reconciled_state(
                     &reported,
@@ -158,7 +217,7 @@ impl OrchestraPowerCoordinator {
                     tx,
                 )
                 .await;
-            return self.ok_changed(req_id, snap, None, false);
+            return self.ok_changed(req_id, snap, None, !light_sleep_interval_changed);
         }
         if reported.mode == PowerMode::Error && current.mode != PowerMode::Error {
             self.record_rover_watermark(&reported);
@@ -184,7 +243,7 @@ impl OrchestraPowerCoordinator {
     }
 
     async fn commit_reconciled_state(
-        &mut self,
+        &self,
         reported: &PowerStateSnapshot,
         mode: PowerMode,
         next_cycle_at_ms: Option<u64>,
@@ -193,10 +252,7 @@ impl OrchestraPowerCoordinator {
     ) -> PowerStateSnapshot {
         self.record_rover_watermark(reported);
         // Orchestra schedules the cycle clips, so it must adopt the interval the rover saved.
-        if let Some(rover) = self.rovers.get_mut(&reported.entity_id) {
-            rover.cycle_interval_s = reported.cycle_interval_s;
-        }
-        self.commit_entity(
+        self.commit_entity_with_interval(
             &reported.entity_id,
             EntityUpdate {
                 mode,
@@ -205,19 +261,20 @@ impl OrchestraPowerCoordinator {
                 active_cycle_id: None,
                 last_error,
             },
+            Some(reported.cycle_interval_s),
             tx,
         )
         .await
     }
 
     pub(super) async fn handle_rover_unreachable(
-        &mut self,
+        &self,
         entity_id: &str,
         detail: Option<String>,
         tx: Option<&SnapshotPublisher>,
     ) -> TransitionOutcome {
         let req_id = Uuid::new_v4().to_string();
-        let Some(current) = self.rovers.get(entity_id).cloned() else {
+        let Some(current) = self.rover_snapshot(entity_id) else {
             return reject_outcome(
                 req_id,
                 PowerReasonCode::InvalidEntity,
@@ -246,7 +303,7 @@ impl OrchestraPowerCoordinator {
     }
 
     pub(super) async fn mirror_rover_rejection(
-        &mut self,
+        &self,
         entity_id: &str,
         prev_snapshot: PowerStateSnapshot,
         reason: PowerReason,
@@ -284,15 +341,23 @@ impl OrchestraPowerCoordinator {
                 cancel_cycle_timer: true,
             };
         }
-        let reverted_from_transient = self
-            .rovers
-            .get(entity_id)
-            .is_some_and(|s| s != &prev_snapshot);
-        self.rovers
-            .insert(entity_id.to_string(), prev_snapshot.clone());
-        if reverted_from_transient {
-            if let Some(tx) = tx {
-                tx.publish(prev_snapshot.clone(), self.all_snapshots());
+        {
+            let mut st = self.state.lock().expect("orchestra state lock");
+            let reverted_from_transient = st
+                .rovers
+                .get(entity_id)
+                .is_some_and(|s| s != &prev_snapshot);
+            st.rovers
+                .insert(entity_id.to_string(), prev_snapshot.clone());
+            if reverted_from_transient {
+                if let Some(tx) = tx {
+                    let all: Vec<PowerStateSnapshot> = self
+                        .managed_rovers
+                        .iter()
+                        .filter_map(|id| st.rovers.get(id).cloned())
+                        .collect();
+                    tx.publish(prev_snapshot.clone(), all);
+                }
             }
         }
         reply.snapshot = Some(prev_snapshot.clone());

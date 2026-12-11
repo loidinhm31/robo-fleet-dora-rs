@@ -35,6 +35,10 @@ pub const CYCLE_CLIP_GUARD_SECS: u64 = 60;
 /// Tolerates timezone misconfigurations (+/-14 h) while preventing forged `u64::MAX`,
 /// unit-mismatch, or far-future timestamps from latching the per-rover watermark.
 pub const MAX_ROVER_CLOCK_FUTURE_SKEW_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Elapsed Orchestra time without a current-boot heartbeat/reply before an active `boot_id`
+/// is treated as stale and may be retired by an older-timestamp unknown `boot_id` (65 s:
+/// two 30 s heartbeat intervals plus 5 s jitter margin).
+pub const ACTIVE_BOOT_STALE_MS: u64 = 65_000;
 
 /// Wall-clock abstraction injected into the FSM for deterministic unit testing.
 pub trait Clock: Send + Sync {
@@ -121,6 +125,21 @@ pub enum PowerEvent {
         entity_id: String,
         detail: Option<String>,
     },
+}
+
+impl PowerEvent {
+    /// Target rover `entity_id` for routing and per-entity actor serialization.
+    pub fn entity_id(&self) -> &str {
+        match self {
+            Self::Command(req) => &req.entity_id,
+            Self::CycleTick { entity_id, .. }
+            | Self::CycleDone { entity_id, .. }
+            | Self::CycleTimeout { entity_id, .. }
+            | Self::PartitionAutoWake { entity_id }
+            | Self::RoverUnreachable { entity_id, .. } => entity_id,
+            Self::RoverStateReported { snapshot } => &snapshot.entity_id,
+        }
+    }
 }
 
 /// Result of handling one [`PowerEvent`] inside the serialized FSM.

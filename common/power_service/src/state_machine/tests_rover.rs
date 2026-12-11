@@ -850,3 +850,118 @@ async fn heavy_nodes_param_set_runs_concurrently() {
     assert!(wake_out.reply.accepted);
     assert_eq!(h.ctrl.snapshot().mode, PowerMode::Active);
 }
+
+#[tokio::test]
+async fn s2_clock_rollback_on_rover_restart_clamps_updated_at_and_next_cycle_at_ms() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("rover-rollback.json");
+    let start_ms = 1_700_000_000_000_u64;
+    let far_future_clock = Arc::new(ManualClock::new(start_ms + 30 * 86_400_000));
+
+    let mut rover = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock.clone(),
+    );
+    let old_boot = rover.snapshot().boot_id.clone().unwrap();
+    assert!(
+        rover
+            .handle_event_direct(PowerEvent::Command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(300),
+            })))
+            .await
+            .reply
+            .accepted
+    );
+    assert!(rover.snapshot().next_cycle_at_ms.unwrap() > start_ms + 30 * 86_400_000);
+
+    // Clock rolls back 30 days to start_ms and Rover restarts.
+    far_future_clock.set_ms(start_ms);
+    let restarted = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock.clone(),
+    );
+    let snap = restarted.snapshot();
+    assert_eq!(snap.mode, PowerMode::Standby);
+    assert_eq!(snap.updated_at_ms, start_ms);
+    assert_eq!(snap.next_cycle_at_ms, Some(start_ms + 300_000));
+    assert_ne!(snap.boot_id.as_deref(), Some(old_boot.as_str()));
+    snap.validate().unwrap();
+
+    // Small 1-hour rollback also clamps next_cycle_at_ms; normal forward restart preserves it.
+    far_future_clock.set_ms(start_ms + 3_600_000);
+    let mut small_skew = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock.clone(),
+    );
+    assert!(
+        small_skew
+            .handle_event_direct(PowerEvent::Command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(600),
+            })))
+            .await
+            .reply
+            .accepted
+    );
+    far_future_clock.set_ms(start_ms);
+    let rolled_back = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock.clone(),
+    );
+    assert_eq!(rolled_back.snapshot().updated_at_ms, start_ms);
+    assert_eq!(
+        rolled_back.snapshot().next_cycle_at_ms,
+        Some(start_ms + 600_000)
+    );
+
+    // Normal forward restart after 10 s preserves original persisted next_cycle_at_ms.
+    let mut forward_rover = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock.clone(),
+    );
+    assert!(
+        forward_rover
+            .handle_event_direct(PowerEvent::Command(req(PowerAction::SetStandby {
+                cycle_interval_s: Some(600),
+            })))
+            .await
+            .reply
+            .accepted
+    );
+    let expected_next = forward_rover.snapshot().next_cycle_at_ms;
+    far_future_clock.advance_secs(10);
+    let normal_restart = RoverPowerController::new(
+        "rover-kiwi",
+        "rover-kiwi",
+        "rover-kiwi/rover-kiwi-dataflow.yml",
+        Arc::new(MockDoraCtl::new()),
+        Arc::new(RecordingOutPruner::new()),
+        PowerStateStore::new(&state_path),
+        far_future_clock,
+    );
+    assert_eq!(normal_restart.snapshot().next_cycle_at_ms, expected_next);
+}
