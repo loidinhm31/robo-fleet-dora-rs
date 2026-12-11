@@ -15,7 +15,7 @@
 ## Overview
 
 - **Priority**: P2 (Finalizes operator/developer docs and proves end-to-end runtime behavior on this workstation once user approves execution)
-- **Status**: In Progress (Docs Done; Runtime Acceptance Held)
+- **Status**: Done (2026-12-11)
 - **Effort**: 3h (`docs-power-service-and-runbooks`: 1h, `runtime-acceptance-standby-suite`: 2h)
 - **Goal**: Document native and Docker `power_service` run instructions, port plan, env vars (`--env POWER_BOOT_MODE=awake|cycle_clip|standby`), single-selected-rover limit (OQ1), and architecture in `CLAUDE.md`, `docs/codebase-summary.md`, `common/power_service/README.md`, and `docker/README.md`, then execute the approval-gated end-to-end workstation acceptance suite covering Light Sleep, Standby/Wake (including post-settle Stop with active servo and non-wedged `media_recorder`), 10 s Cycle Clip, Partition Auto-Wake + Orchestra reconciliation, Native Restart during Standby (`POWER_BOOT_MODE=standby`), Docker Restart keeping Standby, and `out/` Log Pruning (keep 10).
 
@@ -144,14 +144,14 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 ```
 
 - [x] <!-- evcrate-task:docs-power-service-and-runbooks --> Document power_service architecture, native/Docker runbooks, ports, single-selected-rover limit, and env vars *(Completed 2026-12-11; commits `784c29c..056e3e1`, Review Cycle 3 10/10, `evc-tester` Cycle 4 PASS, Merge Risk low)*
-- [ ] <!-- evcrate-task:runtime-acceptance-standby-suite --> Run approval-gated end-to-end workstation acceptance suite (light sleep, standby/wake, cycle clip, partition reconcile, restart, Docker)
+- [x] <!-- evcrate-task:runtime-acceptance-standby-suite --> Run approval-gated end-to-end workstation acceptance suite (light sleep, standby/wake, cycle clip, partition reconcile, restart, Docker) *(Completed 2026-12-11; commits `41f673b..6816ca4`, 7/7 live native + Docker scenarios PASS in `plans/reports/acceptance-261211-standby-power-service.md`, `evc-tester` full-workspace PASS 622/622 + `clippy -D warnings` 0 diagnostics, Cycle 2 `evc-code-reviewer` 9.5/10 APPROVED, Merge Risk low)*
 
 ## Success Criteria
 
 - All 4 documentation files are accurate, concise, and free of secrets.
-- Every runtime acceptance check (including F1, F3, F4, F5, F6, F8, OQ1, OQ2 proofs) passes with recorded observable evidence once user approves execution.
+- Every runtime acceptance check (including F1, F3, F4, F5, F6, F8, OQ1, OQ2 proofs) passed with recorded observable evidence in `plans/reports/acceptance-261211-standby-power-service.md`.
 
-## Open Follow-ups and Deferred Acceptance (2026-12-10)
+## Open Follow-ups and Deferred Acceptance (2026-12-11)
 
 - **Resolved — reconciliation race (review W1/S3):** Orchestra adopts `Standby` from `Active`/`LightSleep`/`Unreachable` and re-adopts it when only the cycle interval differs. For a positive timestamp with a same-boot watermark, reports must be newer, except equal timestamps are accepted in `Unreachable` or `Error`.
 - **Resolved — interval reconciliation (review W1):** Reconciled `Active`, `LightSleep`, and `Standby` reports adopt the Rover interval; `SetStandby` without an interval and cycle finish prefer the interval in the Rover reply.
@@ -167,7 +167,7 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 - **Resolved — delayed report from an unknown boot (review W2):** When Orchestra tracks an active `boot_id`, an unretired report from a different `boot_id` retires the active boot only if its `updated_at_ms` is strictly newer, Orchestra is `Unreachable`, or the active boot has had no heartbeat/reply for `>= ACTIVE_BOOT_STALE_MS` (65 s). Delayed packets from older unseen `boot_id`s are rejected while the live boot is active; genuine Rover restarts and direct command replies still reconcile/reclaim cleanly.
 - **Resolved — Per-rover actor isolation:** Per-rover command/scheduler/subscriber lanes in `common/power_service` isolate managed rovers so one slow or hung Rover command cannot block commands, heartbeats, or reconciliation for other managed rovers while preserving per-rover serialization.
 - **Resolved — Zenoh loopback default & trust boundary:** `POWER_ZENOH_LISTEN` defaults to loopback `tcp/127.0.0.1:7449` and emits a startup `warn!` when configured on a non-loopback address (`0.0.0.0` or LAN IP) reminding operators that Zenoh `:7449` has no built-in transport authentication; configure TLS/auth via `POWER_ZENOH_CONFIG` before exposing beyond a trusted LAN/VPN.
-- **Deferred runtime acceptance (in progress):** Live Dora `ParamUpdate`, real camera/ALSA behavior, model-memory release, wake latency, OS signal behavior, Docker workstation Scenario 6; ARM64/Pi 5 hardware acceptance remains deferred out of scope.
+- **Verified (2026-12-11) — x86_64 workstation native & Docker acceptance:** Live Dora `ParamUpdate`, real camera/ALSA behavior via `lsof`, model-memory release, wake latency, OS signal behavior, Docker workstation restart, and loopback bind are verified in `plans/reports/acceptance-261211-standby-power-service.md`. ARM64/Pi 5 hardware acceptance remains deferred out of scope.
 
 - **Resolved — Cycle 2 Suggestion 1:** `common/web_bridge/src/power_client.rs` clones `Option<UnboundedSender>` before acquiring `states.write()` and sends while holding the guard for strict FIFO ordering.
 - **Resolved — Cycle 2 Suggestion 2:** `common/web_bridge/src/cycle_clip.rs` mirrors the `still_starting` re-check in `on_video_frame` after `admit_internal(&request_id)`, releasing `request_id` immediately on concurrent shutdown.
@@ -183,7 +183,15 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 3. **Resolved:** `Makefile:295,308`: added executable check for `./target/release/power_service` with build hint before execution.
 4. **Resolved:** `Makefile`, `docker/Cargo.orchestra.toml`, `docker/Dockerfile.orchestra`, `docker/Dockerfile.rover-kiwi`: normalized mixed CRLF/LF line endings to LF.
 5. **Resolved:** `Makefile:49-52`: documented `POWER_STATE_FILE` override in `make help` and Phase 06 runbooks.
-6. Runtime acceptance: explicitly assert exit code `0` for `docker exec robo-rover-kiwi env DORA_COORDINATOR_PORT=6014 dora list --format json` during Standby.
+6. **Resolved (2026-12-11):** Runtime acceptance explicitly asserted exit code `0` for `docker exec robo-rover-kiwi env DORA_COORDINATOR_PORT=6014 dora list --format json` during Standby both before and after `docker restart robo-rover-kiwi robo-orchestra` (`plans/reports/acceptance-261211-standby-power-service.md`).
+
+### Owner-Deferred Post-Phase-06 Follow-Ups (Cycle 1/2 Review)
+
+- **Medium — `common/power_service/src/state_machine/orchestra_cycle.rs:203-235`:** Multi-rover `finish_cycle` returning the last active/clip rover to `Standby` does not check `all_other_rovers_in_standby` before unloading STT to `"standby"`.
+- **Medium — `common/power_service/src/zenoh_link.rs:217-240`:** `warn_non_loopback_listeners` inspects array-valued `listen.endpoints` in `POWER_ZENOH_CONFIG` but skips Zenoh 1.x mode-keyed maps such as `listen.endpoints.peer`.
+- **Medium — `common/web_bridge/src/main.rs:5953-6034`:** SE8 wake media resync lacks per-entity wake-generation cancellation across rapid `<11.5 s` `Wake -> Standby -> Wake` flips; a late pre-wake buffered frame could terminate resync early.
+- **Medium — `common/power_service/src/zenoh_link/pubsub.rs:377-400`:** The per-entity bounded forwarder (`cap=64`) drops the newest snapshot when full (approximately 32-minute stall).
+- **Low — `common/power_service/src/zenoh_link/pubsub.rs:382-384,395-400`:** `TrySendError::Closed(snap)` already carries `snap.entity_id`, making `entity_id_from_key` redundant but functionally identical.
 
 ## Risk Assessment
 
@@ -198,5 +206,5 @@ Verify all 7 end-to-end scenarios on this workstation and record exact command o
 
 ## Next Steps
 
-- After Phase 06 passes, the Rev 9 variant `a-alt` standby power-service implementation is ready for merge/PR (only upon separate explicit user Git authorization).
+- Phase 06 completed (2026-12-11); the Rev 9 variant `a-alt` standby power-service implementation is ready for merge/PR (only upon separate explicit user Git authorization).
 - Future deferred follow-up (real rover hardware): Pi 5 OS Deep Sleep (R1 halt + RTC / suspend-to-RAM), Feetech STS3215 UART safe-stop, multi-rover per-command Zenoh bridge routing, and ARM64 ORT bundle.
