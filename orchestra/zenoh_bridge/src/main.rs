@@ -10,8 +10,7 @@ use robo_rover_lib::{
     FleetSubscriptionCommand, FrameSequenceTracker, JpegFramePacket, MetricWindow, PcmFramePacket,
     PcmSampleFormat, StreamCommand, StreamControl, TargetedMediaControl,
 };
-use serde_json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -184,19 +183,22 @@ async fn handle_fleet_subscription_command(
 
             match cmd {
                 FleetSubscriptionCommand::ActivateRover { entity_id, .. } => {
-                    if !active_rovers.contains_key(&entity_id) {
-                        tracing::info!("Activating rover: {}", entity_id);
-                        let subs = subscribe_to_rover(session, &entity_id).await?;
-                        if let Some(config) = latest_voice_config {
-                            queue_voice_config_publish(
-                                session.clone(),
-                                entity_id.clone(),
-                                config.to_vec(),
-                            );
+                    match active_rovers.entry(entity_id) {
+                        Entry::Vacant(entry) => {
+                            tracing::info!("Activating rover: {}", entry.key());
+                            let subs = subscribe_to_rover(session, entry.key()).await?;
+                            if let Some(config) = latest_voice_config {
+                                queue_voice_config_publish(
+                                    session.clone(),
+                                    entry.key().clone(),
+                                    config.to_vec(),
+                                );
+                            }
+                            entry.insert(subs);
                         }
-                        active_rovers.insert(entity_id, subs);
-                    } else {
-                        tracing::warn!("Rover {} already active", entity_id);
+                        Entry::Occupied(entry) => {
+                            tracing::warn!("Rover {} already active", entry.key());
+                        }
                     }
                 }
 
@@ -228,17 +230,17 @@ async fn handle_fleet_subscription_command(
 
                     // Add new rovers
                     for rover_id in entity_ids {
-                        if !active_rovers.contains_key(&rover_id) {
-                            tracing::info!("  + Adding: {}", rover_id);
-                            let subs = subscribe_to_rover(session, &rover_id).await?;
+                        if let Entry::Vacant(entry) = active_rovers.entry(rover_id) {
+                            tracing::info!("  + Adding: {}", entry.key());
+                            let subs = subscribe_to_rover(session, entry.key()).await?;
                             if let Some(config) = latest_voice_config {
                                 queue_voice_config_publish(
                                     session.clone(),
-                                    rover_id.clone(),
+                                    entry.key().clone(),
                                     config.to_vec(),
                                 );
                             }
-                            active_rovers.insert(rover_id, subs);
+                            entry.insert(subs);
                         }
                     }
                 }
@@ -468,7 +470,7 @@ async fn main() -> Result<()> {
                             // Audio stream (web UI walkie-talkie mode)
                             "audio_stream_web" => {
                                 if let Some(float32_array) = data.as_array().as_any().downcast_ref::<Float32Array>() {
-                                    if float32_array.len() > 0 {
+                                    if !float32_array.is_empty() {
                                         // Route to currently selected rover
                                         if let Some(ref entity_id) = selected_entity {
                                             if active_rovers.contains_key(entity_id) {
@@ -1194,15 +1196,17 @@ fn decode_rover_audio(
 }
 
 fn decode_legacy_f32le(payload: &[u8], max_bytes: usize) -> Result<Vec<f32>, String> {
-    if payload.is_empty() || payload.len() > max_bytes || payload.len() % 4 != 0 {
+    if payload.is_empty() || payload.len() > max_bytes || !payload.len().is_multiple_of(4) {
         return Err(format!(
             "invalid legacy f32le payload length: {}",
             payload.len()
         ));
     }
     Ok(payload
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| f32::from_le_bytes(chunk))
         .collect())
 }
 

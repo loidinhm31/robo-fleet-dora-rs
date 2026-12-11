@@ -41,7 +41,7 @@ impl ClipCatalog {
         self.recover_deletions(self.resolver.root(), &mut issues);
         self.scan_partials(&mut issues);
         self.scan_dir(self.resolver.root(), &mut clips, &mut issues);
-        clips.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        clips.sort_by_key(|clip| std::cmp::Reverse(clip.started_at_ms));
         (clips, issues)
     }
 

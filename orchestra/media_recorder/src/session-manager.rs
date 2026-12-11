@@ -10,7 +10,7 @@ use robo_rover_lib::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -346,6 +346,7 @@ impl SessionManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     mut status: SessionStatus,
     status_ref: Arc<Mutex<SessionStatus>>,
@@ -705,7 +706,7 @@ fn recording_timestamp_expression(session_start_ms: u64) -> String {
     )
 }
 
-fn available_bytes(path: &PathBuf) -> u64 {
+fn available_bytes(path: &Path) -> u64 {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -943,7 +944,11 @@ mod tests {
                 next_video_ms += 66;
             }
             while next_audio_ms <= elapsed_ms {
-                let burst_count = if audio_frame_id % 20 == 0 { 10 } else { 1 };
+                let burst_count = if audio_frame_id.is_multiple_of(20) {
+                    10
+                } else {
+                    1
+                };
                 for _ in 0..burst_count {
                     let _ = manager.push_audio(
                         "rover-test",

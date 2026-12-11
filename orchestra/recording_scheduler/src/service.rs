@@ -39,7 +39,7 @@ impl<C: Clock> ScheduleService<C> {
         match self.execute_valid(request).await {
             Ok(Some(schedule)) => accepted(request_id, Some(schedule)),
             Ok(None) => accepted(request_id, None),
-            Err((reason, current)) => rejected(request_id, reason, current),
+            Err((reason, current)) => rejected(request_id, reason, current.map(|s| *s)),
         }
     }
 }

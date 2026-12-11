@@ -170,8 +170,10 @@ mod tests {
     fn converts_float_extremes_to_explicit_s16le() {
         let bytes = float32_to_s16le(&[-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]);
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| i16::from_le_bytes(chunk))
             .collect();
         assert_eq!(
             samples,

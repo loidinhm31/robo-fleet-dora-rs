@@ -2,7 +2,6 @@ use dora_node_api::{arrow_v59::array::BinaryArray, dora_core::config::DataId, Do
 use eyre::Result;
 use robo_rover_lib::init_tracing;
 use robo_rover_lib::types::{NodeMetrics, SystemMetrics};
-use serde_json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;

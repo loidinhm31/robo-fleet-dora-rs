@@ -296,13 +296,14 @@ impl CommandParser {
 
     /// Extract entities from text based on intent
     fn extract_entities(&self, text: &str, intent: &Intent) -> EntityExtraction {
-        let mut entities = EntityExtraction::default();
-
         // Extract common entities
-        entities.distance = extract_distance(text);
-        entities.angle = extract_angle(text);
-        entities.speed = extract_speed(text);
-        entities.duration = extract_duration(text);
+        let mut entities = EntityExtraction {
+            distance: extract_distance(text),
+            angle: extract_angle(text),
+            speed: extract_speed(text),
+            duration: extract_duration(text),
+            ..Default::default()
+        };
 
         // Intent-specific entity extraction
         match intent {
@@ -329,9 +330,7 @@ fn preprocess_text(text: &str) -> String {
     cleaned = cleaned.replace("[SILENCE]", "");
 
     // Remove extra punctuation at the end
-    cleaned = cleaned
-        .trim_end_matches(|c: char| c == '.' || c == ',' || c == '!' || c == '?')
-        .to_string();
+    cleaned = cleaned.trim_end_matches(['.', ',', '!', '?']).to_string();
 
     // Collapse multiple spaces
     let re = Regex::new(r"\s+").unwrap();
