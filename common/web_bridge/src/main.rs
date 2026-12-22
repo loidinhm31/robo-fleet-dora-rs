@@ -6,11 +6,13 @@ use dora_node_api::{
 use eyre::Result;
 use robo_rover_lib::types::{
     ActiveRoversStatus, DetectionFrame, FleetSelectCommand, FleetStatus, FleetSubscriptionCommand,
-    RecordingClipQuery, RecordingDeleteRequest, RecordingDeleteResult, RecordingOccurrence,
-    RecordingPlaybackTicketRequest, RecordingScheduleCommandResult, RecordingScheduleSnapshot,
-    RecordingSchedulerReadiness, RecordingSchedulerStatus, RecordingSessionAction,
-    RecordingSessionCommand, RecordingSessionState, SpeechTranscription, SttStatus, SystemMetrics,
-    TrackingCommand, TrackingTelemetry,
+    PowerAction, PowerCommandReply, PowerCommandRequest, PowerMode, PowerReasonCode,
+    PowerStateSnapshot, RecordingClipQuery, RecordingDeleteRequest, RecordingDeleteResult,
+    RecordingOccurrence, RecordingPlaybackTicketRequest, RecordingScheduleCommandResult,
+    RecordingScheduleSnapshot, RecordingSchedulerReadiness, RecordingSchedulerStatus,
+    RecordingSessionAction, RecordingSessionCommand, RecordingSessionState,
+    ScheduledRecordingIntentAction, SpeechTranscription, SttStatus, SystemMetrics, TrackingCommand,
+    TrackingTelemetry, POWER_PROTOCOL_VERSION,
 };
 use robo_rover_lib::{
     capture_age_ms, init_tracing, record_capture_age, ArmCommand, ArmCommandWithMetadata,
@@ -19,9 +21,9 @@ use robo_rover_lib::{
     RecordingClipQueryResult, RecordingCoordinatorFeedback, RecordingReasonCode,
     RecordingReconciliationRequest, RecordingReconciliationSnapshot, RecordingSessionCommandResult,
     RecordingSessionStatus, RoverCommand, RoverCommandWithMetadata, ScheduledRecordingIntent,
-    TargetedMediaControl, TtsAckState, TtsCommand, TtsCommandAck, TtsCommandResult, TtsConfigState,
-    TtsConfigUpdate, TtsLanguage, TtsRuntimeConfig, VoiceReasonCode, VoiceStatus,
-    RECORDING_PROTOCOL_VERSION,
+    TargetedMediaControl, TtsAckState, TtsCommand, TtsCommandAck, TtsCommandResult,
+    TtsConfigCommand, TtsConfigState, TtsConfigUpdate, TtsLanguage, TtsRuntimeConfig,
+    VoiceReasonCode, VoiceState, VoiceStatus, RECORDING_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -83,6 +85,14 @@ use scheduled_recording_coordinator::{CoordinatorEffect, ScheduledRecordingCoord
 mod media_demand_registry;
 use media_demand_registry::{MediaDemandRegistry, MediaDemandTransition, MediaResource};
 
+mod cycle_clip;
+use cycle_clip::CycleClipManager;
+
+mod power_client;
+use power_client::{
+    reason_code_detail, CommandRejectedPayload, PowerClient, PowerStateTransition, PreStoppingGuard,
+};
+
 mod stt_bridge;
 mod stt_ingress;
 mod stt_protocol;
@@ -98,7 +108,7 @@ use stt_protocol::{
     send_dora_message, SttDoraMessage, SttOutputIds, VoiceCommandAudioFrame, VoiceCommandControl,
 };
 use stt_socket_delivery::{emit_authenticated, AUTHENTICATED_ROOM};
-use voice_runtime::{ConfigUpdateOutcome, VoiceRuntimeState};
+use voice_runtime::{ConfigUpdateOutcome, VoiceRuntimeState, DEFAULT_TTS_REPLAY_COOLDOWN};
 use walkie_audio::{WalkieAudioFrameMetadata, WalkieIngress};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -543,6 +553,7 @@ fn release_and_collect_stops(
                 camera_enabled,
                 jpeg_enabled,
                 microphone_enabled,
+                light_sleep_recording_wake: None,
             });
         }
     }
@@ -1202,6 +1213,10 @@ struct SharedState {
     pub schedule_feedback_spool: RecordingScheduleFeedbackSpool,
     pub scheduled_coordinator: Arc<Mutex<ScheduledRecordingCoordinator>>,
     pub recording_access: Arc<RecordingAccess>,
+    pub power_client: Arc<PowerClient>,
+    pub cycle_clip: Arc<CycleClipManager>,
+    pub video_sequences: Arc<Mutex<HashMap<String, FrameSequenceTracker>>>,
+    pub pre_stop_settle_ms: u64,
 }
 
 impl SharedState {
@@ -1236,13 +1251,32 @@ impl SharedState {
         tracing::info!("Fleet roster: {:?}", fleet_status.fleet_roster);
         tracing::info!("Active rovers: {:?}", active_rovers_status.active_rovers);
 
+        let pre_stop_settle_ms = env::var("POWER_PRE_STOP_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600)
+            .max(1);
+
+        let power_client = Arc::new(PowerClient::from_env());
+        let media_demand_registry = Arc::new(Mutex::new(MediaDemandRegistry::default()));
+        let targeted_media_control_queue = Arc::new(Mutex::new(Vec::new()));
+        let targeted_media_control_notify = Arc::new(Notify::new());
+        let recording = RecordingState::from_env();
+        let cycle_clip = Arc::new(CycleClipManager::from_env(
+            power_client.clone(),
+            recording.clone(),
+            media_demand_registry.clone(),
+            targeted_media_control_queue.clone(),
+            targeted_media_control_notify.clone(),
+        ));
+
         Self {
             arm_command_queue: Arc::new(Mutex::new(Vec::new())),
             arm_command_notify: Arc::new(Notify::new()),
             rover_command_queue: Arc::new(Mutex::new(Vec::new())),
             rover_command_notify: Arc::new(Notify::new()),
-            targeted_media_control_queue: Arc::new(Mutex::new(Vec::new())),
-            targeted_media_control_notify: Arc::new(Notify::new()),
+            targeted_media_control_queue,
+            targeted_media_control_notify,
             tracking_command_queue: Arc::new(Mutex::new(Vec::new())),
             tracking_command_notify: Arc::new(Notify::new()),
             tts_command_queue: Arc::new(Mutex::new(Vec::new())),
@@ -1255,7 +1289,7 @@ impl SharedState {
             fleet_select_command_queue: Arc::new(Mutex::new(Vec::new())),
             fleet_select_notify: Arc::new(Notify::new()),
             video_clients: Arc::new(Mutex::new(Vec::new())),
-            media_demand_registry: Arc::new(Mutex::new(MediaDemandRegistry::default())),
+            media_demand_registry,
             performance_monitoring_enabled: Arc::new(Mutex::new(true)),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
             ip_rate_limiter: Arc::new(IpRateLimiter::new()),
@@ -1267,11 +1301,15 @@ impl SharedState {
             voice_runtime: Arc::new(Mutex::new(voice_runtime)),
             voice_admission: Arc::new(Mutex::new(VoiceAdmissionState::default())),
             audio_counters: Arc::new(AudioDeliveryCounters::new()),
-            recording: RecordingState::from_env(),
+            recording,
             schedule: RecordingScheduleState::from_env(),
             schedule_feedback_spool,
             scheduled_coordinator: Arc::new(Mutex::new(ScheduledRecordingCoordinator::default())),
             recording_access: Arc::new(RecordingAccess::from_env()),
+            power_client,
+            cycle_clip,
+            video_sequences: Arc::new(Mutex::new(HashMap::new())),
+            pre_stop_settle_ms,
         }
     }
 }
@@ -1371,6 +1409,7 @@ fn setup_socketio(
     let io_for_active_rovers = io.clone();
     let io_for_voice = io.clone();
     let io_for_media = io.clone();
+    let io_for_power = io.clone();
 
     io.ns("/", move |socket: SocketRef, TryData::<AuthCredentials>(auth)| {
         let user_collection = user_collection.clone();
@@ -1469,7 +1508,66 @@ fn setup_socketio(
         for status in shared_state.recording.status_snapshot() {
             emit_recording_event(&socket, "recording_session_status", status);
         }
+        for snapshot in shared_state.power_client.cached_snapshots() {
+            emit_power_state(&socket, &snapshot);
+        }
         recording_schedule_gateway::register(&socket, &socket_id, shared_state.clone());
+
+        let shared_state_clone = shared_state.clone();
+        let socket_id_clone = socket_id.clone();
+        let io_for_power_clone = io_for_power.clone();
+        socket.on("power_command", move |socket: SocketRef, Data::<Value>(data)| {
+            if !shared_state_clone.session_registry.is_valid(&socket_id_clone) {
+                socket
+                    .emit("auth_error", serde_json::json!({"reason": "token_expired"}))
+                    .ok();
+                socket.disconnect().ok();
+                return;
+            }
+            if !shared_state_clone
+                .command_rate_limiter
+                .check_command(&socket_id_clone)
+            {
+                log_rate_limit_exceeded(&socket_id_clone, "power_command");
+                return;
+            }
+            touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+
+            let req = match serde_json::from_value::<PowerCommandRequest>(data.clone()) {
+                Ok(req) => req,
+                Err(error) => {
+                    let fallback_id = data
+                        .get("request_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+                    log_validation_error(&socket_id_clone, &format!("power command: {error}"));
+                    emit_power_command_result(
+                        &socket,
+                        &PowerCommandReply {
+                            protocol_version: POWER_PROTOCOL_VERSION,
+                            request_id: fallback_id,
+                            accepted: false,
+                            reason_code: Some(PowerReasonCode::InvalidRequest),
+                            detail: Some(format!("malformed power_command: {error}")),
+                            snapshot: None,
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let state = shared_state_clone.clone();
+            let io_broadcast = io_for_power_clone.clone();
+            tokio::spawn(async move {
+                let reply = execute_power_command(&state, req).await;
+                emit_power_command_result(&socket, &reply);
+                if let Some(snapshot) = accepted_reply_snapshot(&reply) {
+                    broadcast_power_state(&io_broadcast, &state.session_registry, snapshot);
+                }
+            });
+        });
 
         let shared_state_clone = shared_state.clone();
         let socket_id_clone = socket_id.clone();
@@ -1510,6 +1608,26 @@ fn setup_socketio(
                 let consumer_id = recording_consumer_id(&request_id);
                 match &command.action {
                     RecordingSessionAction::Start { entity_id, .. } => {
+                        if let Err(reason_code) =
+                            shared_state_clone.power_client.check_command_allowed(entity_id)
+                        {
+                            emit_command_rejected(
+                                &socket,
+                                "recording_session_command",
+                                entity_id,
+                                reason_code,
+                            );
+                            emit_recording_event(
+                                &socket,
+                                "recording_session_command_result",
+                                rejected_recording_command(
+                                    &request_id,
+                                    RecordingReasonCode::InvalidEntity,
+                                    reason_code_detail(reason_code),
+                                ),
+                            );
+                            return;
+                        }
                         if !is_target_active(&shared_state_clone, entity_id) {
                             emit_recording_event(
                                 &socket,
@@ -1814,6 +1932,11 @@ fn setup_socketio(
                 return;
             }
             touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+            let target = selected_target_entity(&shared_state_clone);
+            if !check_socket_command_allowed(&shared_state_clone, &socket, "arm_command", &target)
+            {
+                return;
+            }
 
             if let Ok(web_cmd) = serde_json::from_value::<WebArmCommand>(data) {
                 // Validate joint positions if present
@@ -1855,6 +1978,15 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = selected_target_entity(&shared_state_clone);
+                if !check_socket_command_allowed(
+                    &shared_state_clone,
+                    &socket,
+                    "rover_command",
+                    &target,
+                ) {
+                    return;
+                }
 
                 if let Ok(web_cmd) = serde_json::from_value::<WebRoverCommand>(data) {
                     // Validate wheel velocities if present
@@ -1895,7 +2027,18 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = client_media_entity(&shared_state_clone, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebCameraCommand>(data) {
+                    if camera_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "camera_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     tracing::debug!("Received camera control: {:?}", web_cmd.command);
                     for state in apply_camera_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
@@ -1924,8 +2067,18 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
-
+                let target = client_media_entity(&shared_state_clone, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebStreamControlCommand>(data) {
+                    if stream_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "stream_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     for state in apply_stream_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
                             &io_for_media_clone,
@@ -1953,7 +2106,18 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = client_media_entity(&shared_state_clone, &socket_id_clone);
                 if let Ok(web_cmd) = serde_json::from_value::<WebAudioCommand>(data) {
+                    if audio_control_requires_active_power(&web_cmd)
+                        && !check_socket_command_allowed(
+                            &shared_state_clone,
+                            &socket,
+                            "audio_control",
+                            &target,
+                        )
+                    {
+                        return;
+                    }
                     tracing::debug!("Received audio control: {:?}", web_cmd.command);
                     for state in apply_audio_control(&shared_state_clone, &socket_id_clone, &web_cmd) {
                         broadcast_media_state(
@@ -1981,6 +2145,15 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = selected_target_entity(&shared_state_clone);
+                if !check_socket_command_allowed(
+                    &shared_state_clone,
+                    &socket,
+                    "tracking_command",
+                    &target,
+                ) {
+                    return;
+                }
                 if let Ok(web_cmd) = serde_json::from_value::<WebTrackingCommand>(data) {
                     tracing::debug!("Received tracking command: {:?}", web_cmd.command_type);
                     push_and_notify(
@@ -2034,33 +2207,11 @@ fn setup_socketio(
 
                 match outcome {
                     ConfigUpdateOutcome::Accepted { command, .. } => {
-                        let serialized = match serde_json::to_vec(&command) {
-                            Ok(serialized) => serialized,
-                            Err(error) => {
-                                tracing::error!(%error, "failed to serialize TTS config command");
-                                emit_tts_config_state(
-                                    &socket,
-                                    &current_tts_config_state(&shared_state_clone),
-                                );
-                                return;
-                            }
-                        };
-                        let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
-                        let sent = node_handle
-                            .lock()
-                            .ok()
-                            .and_then(|mut node_guard| {
-                                node_guard
-                                    .send_output(
-                                        tts_config_command_output.clone(),
-                                        Default::default(),
-                                        arrow_data,
-                                    )
-                                    .ok()
-                            })
-                            .is_some();
-
-                        if !sent {
+                        if !send_tts_config_command(
+                            &node_handle,
+                            &tts_config_command_output,
+                            &command,
+                        ) {
                             tracing::error!("failed to send tts_config_command to Dora");
                             emit_tts_config_state(
                                 &socket,
@@ -2107,6 +2258,28 @@ fn setup_socketio(
                     Ok(web_cmd) => {
                         let selected_target = selected_target_entity(&shared_state_clone);
                         let tts_command = convert_web_command_to_tts_command(&web_cmd);
+                        if let Err(reason_code) = shared_state_clone
+                            .power_client
+                            .check_command_allowed(&selected_target)
+                        {
+                            emit_command_rejected(
+                                &socket,
+                                "tts_command",
+                                &selected_target,
+                                reason_code,
+                            );
+                            emit_tts_ack(
+                                &socket,
+                                &build_tts_ack(
+                                    &tts_command.command_id,
+                                    &selected_target,
+                                    TtsAckState::Rejected,
+                                    Some(VoiceReasonCode::VoiceNotReady),
+                                    Some(reason_code_detail(reason_code).to_string()),
+                                ),
+                            );
+                            return;
+                        }
                         // Validate TTS text
                         if let Err(e) = security::validation::validate_tts_text(&web_cmd.text) {
                             log_validation_error(&socket_id_clone, &format!("TTS text: {}", e));
@@ -2206,6 +2379,15 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = selected_target_entity(&shared_state_clone);
+                if !check_socket_command_allowed(
+                    &shared_state_clone,
+                    &socket,
+                    "audio_stream",
+                    &target,
+                ) {
+                    return;
+                }
                 let metadata = match metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -2259,6 +2441,15 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
+                let target = selected_target_entity(&shared_state_clone);
+                if !check_socket_command_allowed(
+                    &shared_state_clone,
+                    &socket,
+                    "voice_command_control",
+                    &target,
+                ) {
+                    return;
+                }
                 let control = match serde_json::from_value::<VoiceCommandControl>(data) {
                     Ok(control) => control,
                     Err(error) => {
@@ -2311,19 +2502,16 @@ fn setup_socketio(
                     return;
                 }
                 touch_activity(&shared_state_clone.video_clients, &socket_id_clone);
-                let frame = match serde_json::from_value::<VoiceCommandAudioFrame>(data) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        log_validation_error(&socket_id_clone, &format!("Voice audio: {error}"));
-                        return;
-                    }
-                };
-                if let Err(error) = shared_state_clone
-                    .stt_bridge
-                    .handle_audio(&socket_id_clone, frame)
-                {
-                    log_validation_error(&socket_id_clone, &format!("Voice audio: {error}"));
-                }
+                handle_voice_command_audio_ingress(
+                    &shared_state_clone,
+                    &socket_id_clone,
+                    data,
+                    |payload| {
+                        if let Err(error) = socket.emit("command_rejected", payload) {
+                            tracing::warn!(%error, command = "voice_command_audio", "failed to emit command_rejected");
+                        }
+                    },
+                );
             },
         );
 
@@ -2672,6 +2860,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         trust_proxy,
     );
     let io_handle = Arc::new(Mutex::new(Some(io.clone())));
+
+    let (power_transition_tx, mut power_transition_rx) =
+        tokio::sync::mpsc::unbounded_channel::<PowerStateTransition>();
+    shared_state
+        .power_client
+        .set_transition_sender(power_transition_tx.clone());
+    if let Err(err) = shared_state.power_client.fetch_states().await {
+        tracing::debug!(%err, "initial power_service state fetch deferred to SSE");
+    }
+    let power_sse_io = io.clone();
+    let power_sse_sessions = shared_state.session_registry.clone();
+    let power_sse_handle = shared_state
+        .power_client
+        .clone()
+        .spawn_power_event_listener(
+            power_transition_tx,
+            Arc::new(move |snapshot| {
+                broadcast_power_state(&power_sse_io, &power_sse_sessions, snapshot);
+            }),
+        );
+    let power_transition_state = shared_state.clone();
+    let power_transition_handle = tokio::spawn(async move {
+        while let Some(transition) = power_transition_rx.recv().await {
+            handle_power_transition(&power_transition_state, transition);
+        }
+    });
 
     // Background sweep: disconnect sessions whose JWT has expired
     let sweep_registry = shared_state.session_registry.clone();
@@ -3178,7 +3392,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let io_for_video = io_handle.clone();
     let mut video_emit_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut video_age_metrics = MetricWindow::new(Duration::from_secs(5));
-    let mut video_sequences: HashMap<String, FrameSequenceTracker> = HashMap::new();
     let mut audio_emit_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut audio_age_metrics = MetricWindow::new(Duration::from_secs(5));
     let mut audio_sequences: HashMap<String, AudioFrameSequenceTracker> = HashMap::new();
@@ -3470,15 +3683,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 tracing::error!("video frame missing capture identity");
                                 continue;
                             };
-                            let observation =
-                                if let Some(sequence) = video_sequences.get_mut(entity_id) {
+                            let observation = {
+                                let mut sequences = state_for_video.video_sequences.lock().unwrap();
+                                if let Some(sequence) = sequences.get_mut(entity_id) {
                                     sequence.observe(capture_frame_id)
                                 } else {
-                                    video_sequences
+                                    sequences
                                         .entry(entity_id.to_owned())
                                         .or_default()
                                         .observe(capture_frame_id)
-                                };
+                                }
+                            };
                             match observation {
                                 Ok(missing) => video_emit_metrics.record_drops(missing),
                                 Err(()) => video_emit_metrics.record_error(),
@@ -3511,6 +3726,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                                 continue;
                             }
+
+                            state_for_video.cycle_clip.on_video_frame(entity_id);
 
                             if let Ok(clients) = state_for_video.video_clients.lock() {
                                 let namespace = io_for_video
@@ -3888,6 +4105,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                         continue;
                                     }
+                                    maybe_replay_tts_config_on_voice_status(
+                                        &state_for_video,
+                                        &node_handle,
+                                        &tts_config_command_output,
+                                        &status,
+                                    );
                                     if let Some(ref io) = *io_for_video.lock().unwrap() {
                                         if let Some(namespace) = io.of("/") {
                                             emit_authenticated(
@@ -3978,6 +4201,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !result.accepted {
                                 release_recording_demand(&state_for_video, &result.request_id);
                             }
+                            state_for_video.recording.complete_internal(&result);
+                            state_for_video
+                                .cycle_clip
+                                .on_recording_command_result(&result);
                             if let Some(pending) =
                                 state_for_video.recording.take(&result.request_id)
                             {
@@ -4040,6 +4267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let status_changed =
                                 state_for_video.recording.cache_status(status.clone());
+                            state_for_video.cycle_clip.on_recording_status(&status);
                             let scheduled_effects = state_for_video
                                 .scheduled_coordinator
                                 .lock()
@@ -4073,12 +4301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 binary_array.value(0),
                             ) {
                                 Ok(intent) => {
-                                    let effects = state_for_video
-                                        .scheduled_coordinator
-                                        .lock()
-                                        .map(|mut coordinator| coordinator.apply(intent))
-                                        .unwrap_or_default();
-                                    apply_scheduled_effects(&state_for_video, effects);
+                                    handle_scheduled_recording_intent(&state_for_video, intent);
                                 }
                                 Err(error) => {
                                     tracing::warn!(%error, "rejected malformed scheduled recording intent")
@@ -4472,16 +4695,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Event::Stop(_) => {
-                let transitions = state_for_video
+                let controls = state_for_video
                     .media_demand_registry
                     .lock()
                     .ok()
-                    .map(|mut registry| registry.shutdown())
+                    .map(|mut registry| registry.shutdown_controls())
                     .unwrap_or_default();
-                for control in transitions
-                    .into_iter()
-                    .map(|transition| transition.targeted_control())
-                {
+                for control in controls {
                     if let Ok(serialized) = serde_json::to_vec(&control) {
                         let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
                         if let Ok(mut node) = node_handle.lock() {
@@ -4565,6 +4785,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Cleanup
+    shared_state.cycle_clip.shutdown();
+    power_sse_handle.abort();
+    power_transition_handle.abort();
     session_sweep_handle.abort();
     idle_sweep_handle.abort();
     recording_sweep_handle.abort();
@@ -4817,26 +5040,21 @@ fn enqueue_recording_demand(
         MediaResource::Jpeg,
         MediaResource::Microphone,
     ];
-    let transitions = shared_state
+    let controls = shared_state
         .media_demand_registry
         .lock()
         .map_err(|_| "media demand unavailable")
         .map(|mut registry| {
-            resources
-                .into_iter()
-                .filter_map(|resource| {
-                    if enabled {
-                        registry.acquire(entity_id, consumer_id, resource)
-                    } else {
-                        registry.release_consumer_resource(consumer_id, resource)
-                    }
-                })
-                .collect::<Vec<_>>()
+            if enabled {
+                registry.acquire_recording_consumer(entity_id, consumer_id, &resources)
+            } else {
+                registry.release_recording_consumer(consumer_id)
+            }
         })?;
-    enqueue_media_transitions(
+    enqueue_media_controls(
         &shared_state.targeted_media_control_queue,
         &shared_state.targeted_media_control_notify,
-        transitions,
+        controls,
     );
     Ok(())
 }
@@ -4851,16 +5069,18 @@ fn rename_recording_demand(shared_state: &SharedState, request_id: &str, recordi
 }
 
 fn release_recording_demand(shared_state: &SharedState, recording_id: &str) {
-    let transitions = shared_state
+    let controls = shared_state
         .media_demand_registry
         .lock()
         .ok()
-        .map(|mut registry| registry.release_consumer(&recording_consumer_id(recording_id)))
+        .map(|mut registry| {
+            registry.release_recording_consumer(&recording_consumer_id(recording_id))
+        })
         .unwrap_or_default();
-    enqueue_media_transitions(
+    enqueue_media_controls(
         &shared_state.targeted_media_control_queue,
         &shared_state.targeted_media_control_notify,
-        transitions,
+        controls,
     );
 }
 
@@ -5202,6 +5422,678 @@ fn create_metadata() -> CommandMetadata {
     }
 }
 
+fn emit_power_state(socket: &SocketRef, snapshot: &PowerStateSnapshot) {
+    if let Err(error) = snapshot.validate() {
+        tracing::warn!(%error, "refusing to emit invalid power_state");
+        return;
+    }
+    match serde_json::to_value(snapshot) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("power_state", payload) {
+                tracing::warn!(%error, "failed to emit power_state");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize power_state");
+        }
+    }
+}
+
+fn accepted_reply_snapshot(reply: &PowerCommandReply) -> Option<&PowerStateSnapshot> {
+    reply.accepted.then_some(reply.snapshot.as_ref()).flatten()
+}
+
+fn broadcast_power_state(
+    io: &SocketIo,
+    session_registry: &SessionRegistry,
+    snapshot: &PowerStateSnapshot,
+) {
+    if let Err(error) = snapshot.validate() {
+        tracing::warn!(%error, "refusing to broadcast invalid power_state");
+        return;
+    }
+    if let Some(namespace) = io.of("/") {
+        emit_authenticated(
+            namespace,
+            session_registry,
+            "power_state",
+            serde_json::to_value(snapshot).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn emit_power_command_result(socket: &SocketRef, reply: &PowerCommandReply) {
+    match serde_json::to_value(reply) {
+        Ok(payload) => {
+            if let Err(error) = socket.emit("power_command_result", payload) {
+                tracing::warn!(%error, "failed to emit power_command_result");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize power_command_result");
+        }
+    }
+}
+
+fn build_command_rejected_payload(
+    command: &str,
+    entity_id: &str,
+    reason_code: PowerReasonCode,
+) -> CommandRejectedPayload {
+    CommandRejectedPayload {
+        command: command.to_owned(),
+        entity_id: entity_id.to_owned(),
+        reason_code,
+        detail: reason_code_detail(reason_code).to_owned(),
+    }
+}
+
+fn emit_command_rejected(
+    socket: &SocketRef,
+    command: &str,
+    entity_id: &str,
+    reason_code: PowerReasonCode,
+) {
+    let payload = build_command_rejected_payload(command, entity_id, reason_code);
+    if let Err(error) = socket.emit("command_rejected", payload) {
+        tracing::warn!(%error, command, "failed to emit command_rejected");
+    }
+}
+
+fn handle_voice_command_audio_ingress<F>(
+    shared_state: &SharedState,
+    socket_id: &str,
+    data: Value,
+    emit_rejected: F,
+) -> bool
+where
+    F: FnOnce(CommandRejectedPayload),
+{
+    let target = selected_target_entity(shared_state);
+    if let Err(reason_code) = shared_state.power_client.check_command_allowed(&target) {
+        emit_rejected(build_command_rejected_payload(
+            "voice_command_audio",
+            &target,
+            reason_code,
+        ));
+        return false;
+    }
+    let frame = match serde_json::from_value::<VoiceCommandAudioFrame>(data) {
+        Ok(frame) => frame,
+        Err(error) => {
+            log_validation_error(socket_id, &format!("Voice audio: {error}"));
+            return false;
+        }
+    };
+    if let Err(error) = shared_state.stt_bridge.handle_audio(socket_id, frame) {
+        log_validation_error(socket_id, &format!("Voice audio: {error}"));
+        return false;
+    }
+    true
+}
+
+fn client_media_entity(shared_state: &SharedState, socket_id: &str) -> String {
+    shared_state
+        .video_clients
+        .lock()
+        .ok()
+        .and_then(|clients| {
+            clients
+                .iter()
+                .find(|c| c.socket_id == socket_id)
+                .map(|c| c.media_entity_id.clone())
+        })
+        .unwrap_or_else(|| selected_target_entity(shared_state))
+}
+
+fn camera_control_requires_active_power(cmd: &WebCameraCommand) -> bool {
+    !matches!(
+        convert_web_command_to_camera_command(cmd),
+        Some(CameraAction::Stop)
+    )
+}
+
+fn audio_control_requires_active_power(cmd: &WebAudioCommand) -> bool {
+    !matches!(
+        convert_web_command_to_audio_command(cmd),
+        Some(AudioAction::Stop)
+    )
+}
+
+fn stream_control_requires_active_power(cmd: &WebStreamControlCommand) -> bool {
+    let starts_video = match cmd.command.as_str() {
+        "start" | "resume" => cmd.video_enabled != Some(false),
+        "stop" | "pause" => false,
+        _ => true,
+    };
+    let starts_audio = cmd.audio_enabled == Some(true);
+    starts_video || starts_audio
+}
+
+fn check_socket_command_allowed(
+    shared_state: &SharedState,
+    socket: &SocketRef,
+    command: &str,
+    entity_id: &str,
+) -> bool {
+    match shared_state.power_client.check_command_allowed(entity_id) {
+        Ok(()) => true,
+        Err(reason_code) => {
+            emit_command_rejected(socket, command, entity_id, reason_code);
+            false
+        }
+    }
+}
+
+fn validate_power_command_reason(
+    req: &PowerCommandRequest,
+) -> Result<(), (PowerReasonCode, String)> {
+    robo_rover_lib::types::validate_power_protocol_version(req.protocol_version)
+        .map_err(|detail| (PowerReasonCode::InvalidRequest, detail))?;
+    robo_rover_lib::types::validate_uuid("request_id", &req.request_id)
+        .map_err(|detail| (PowerReasonCode::InvalidRequest, detail))?;
+    robo_rover_lib::types::validate_power_entity_id(&req.entity_id)
+        .map_err(|detail| (PowerReasonCode::InvalidEntity, detail))?;
+    match &req.action {
+        PowerAction::SetStandby {
+            cycle_interval_s: Some(secs),
+        }
+        | PowerAction::SetCycleInterval {
+            cycle_interval_s: secs,
+        } => robo_rover_lib::types::validate_cycle_interval_secs(*secs)
+            .map_err(|detail| (PowerReasonCode::InvalidInterval, detail)),
+        PowerAction::StartCycleClip {
+            cycle_id,
+            clip_seconds,
+        } => {
+            robo_rover_lib::types::validate_cycle_id(cycle_id)
+                .map_err(|detail| (PowerReasonCode::InvalidRequest, detail))?;
+            robo_rover_lib::types::validate_cycle_clip_seconds(*clip_seconds)
+                .map_err(|detail| (PowerReasonCode::InvalidRequest, detail))
+        }
+        PowerAction::SetLightSleep
+        | PowerAction::SetStandby {
+            cycle_interval_s: None,
+        }
+        | PowerAction::Wake
+        | PowerAction::StopToStandby
+        | PowerAction::GetState => Ok(()),
+    }
+}
+
+fn validate_and_guard_power_command(
+    shared_state: &SharedState,
+    req: &PowerCommandRequest,
+) -> Option<PowerCommandReply> {
+    if let Err((reason_code, detail)) = validate_power_command_reason(req) {
+        return Some(PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id.clone(),
+            accepted: false,
+            reason_code: Some(reason_code),
+            detail: Some(detail),
+            snapshot: None,
+        });
+    }
+
+    let (in_roster, selected_entity) = shared_state
+        .fleet_status
+        .lock()
+        .map(|fleet| {
+            (
+                fleet.fleet_roster.iter().any(|id| id == &req.entity_id),
+                fleet.selected_entity.clone(),
+            )
+        })
+        .unwrap_or((false, String::new()));
+
+    if !in_roster {
+        return Some(PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id.clone(),
+            accepted: false,
+            reason_code: Some(PowerReasonCode::InvalidEntity),
+            detail: Some(format!("unknown entity_id: {}", req.entity_id)),
+            snapshot: None,
+        });
+    }
+
+    if matches!(
+        req.action,
+        PowerAction::StartCycleClip { .. } | PowerAction::StopToStandby
+    ) {
+        return Some(PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id.clone(),
+            accepted: false,
+            reason_code: Some(PowerReasonCode::InvalidRequest),
+            detail: Some("internal power action is not allowed from browser".to_string()),
+            snapshot: shared_state.power_client.cached_snapshot(&req.entity_id),
+        });
+    }
+
+    // OQ1 guard: zenoh_bridge routes rover/arm/tracking commands to selected_entity only.
+    if matches!(
+        req.action,
+        PowerAction::SetStandby { .. } | PowerAction::Wake | PowerAction::SetLightSleep
+    ) && req.entity_id != selected_entity
+    {
+        return Some(PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id.clone(),
+            accepted: false,
+            reason_code: Some(PowerReasonCode::NotSelectedRover),
+            detail: Some("Only the currently selected rover is supported".to_string()),
+            snapshot: shared_state.power_client.cached_snapshot(&req.entity_id),
+        });
+    }
+
+    None
+}
+
+async fn drain_active_recordings_for_standby(
+    shared_state: &SharedState,
+    entity_id: &str,
+    timeout: Duration,
+) -> bool {
+    let active_ids = shared_state
+        .recording
+        .active_recordings_for_entity(entity_id);
+    if active_ids.is_empty() {
+        return true;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut all_drained = true;
+    for rec_id in active_ids {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            all_drained = false;
+            break;
+        }
+        let stop_req_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = shared_state.recording.admit_internal(&stop_req_id) {
+            tracing::warn!(
+                entity_id,
+                recording_id = %rec_id,
+                stop_request_id = %stop_req_id,
+                %err,
+                "failed to admit standby pre-stop recording command"
+            );
+        }
+        let stop_cmd = RecordingSessionCommand {
+            protocol_version: RECORDING_PROTOCOL_VERSION,
+            request_id: stop_req_id.clone(),
+            action: RecordingSessionAction::Stop {
+                recording_id: rec_id.clone(),
+            },
+        };
+        let scheduled_stop = shared_state
+            .scheduled_coordinator
+            .lock()
+            .ok()
+            .and_then(|mut coordinator| coordinator.suppress_manual_stop(stop_cmd.clone()));
+        if let Some(effects) = scheduled_stop {
+            apply_scheduled_effects(shared_state, effects);
+        } else if shared_state.recording.enqueue_command(stop_cmd).is_err() {
+            shared_state.recording.release_internal(&stop_req_id);
+            all_drained = false;
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if !shared_state
+            .recording
+            .wait_recording_stopped(&rec_id, &stop_req_id, remaining)
+            .await
+        {
+            tracing::warn!(
+                entity_id,
+                recording_id = %rec_id,
+                "pre-stop recording drain timed out; continuing standby transition"
+            );
+            all_drained = false;
+        }
+    }
+    all_drained
+}
+
+fn enqueue_pre_stop_initial_commands(shared_state: &SharedState) {
+    push_and_notify(
+        &shared_state.tracking_command_queue,
+        &shared_state.tracking_command_notify,
+        WebTrackingCommand {
+            command_type: "disable_detection".to_string(),
+            tracking_id: None,
+            detection_index: None,
+        },
+    );
+    push_and_notify(
+        &shared_state.arm_command_queue,
+        &shared_state.arm_command_notify,
+        WebArmCommand {
+            command_type: "stop".to_string(),
+            joint_positions: None,
+        },
+    );
+    push_and_notify(
+        &shared_state.rover_command_queue,
+        &shared_state.rover_command_notify,
+        WebRoverCommand {
+            command_type: "stop".to_string(),
+            wheel1: None,
+            wheel2: None,
+            wheel3: None,
+            wheel4: None,
+        },
+    );
+}
+
+fn enqueue_pre_stop_post_settle_commands(shared_state: &SharedState) {
+    // Re-send normal RoverCommand::Stop + ArmCommand::Stop AFTER settle (> 500ms D1b
+    // stale-servo timeout) so rover_controller expires active visual servo and emits Stop.
+    push_and_notify(
+        &shared_state.rover_command_queue,
+        &shared_state.rover_command_notify,
+        WebRoverCommand {
+            command_type: "stop".to_string(),
+            wheel1: None,
+            wheel2: None,
+            wheel3: None,
+            wheel4: None,
+        },
+    );
+    push_and_notify(
+        &shared_state.arm_command_queue,
+        &shared_state.arm_command_notify,
+        WebArmCommand {
+            command_type: "stop".to_string(),
+            joint_positions: None,
+        },
+    );
+}
+
+async fn forward_power_command(
+    shared_state: &SharedState,
+    req: &PowerCommandRequest,
+) -> PowerCommandReply {
+    match shared_state.power_client.send_command(req).await {
+        Ok(reply) => reply,
+        Err(err) => {
+            let is_timeout = err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout())
+            });
+            let reason_code = if is_timeout {
+                PowerReasonCode::Timeout
+            } else {
+                PowerReasonCode::DoraCliError
+            };
+            PowerCommandReply {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: req.request_id.clone(),
+                accepted: false,
+                reason_code: Some(reason_code),
+                detail: Some(err.to_string()),
+                snapshot: shared_state.power_client.cached_snapshot(&req.entity_id),
+            }
+        }
+    }
+}
+
+async fn execute_set_standby(
+    shared_state: &SharedState,
+    req: PowerCommandRequest,
+) -> PowerCommandReply {
+    // Step 1: Activate pre_stopping gate with RAII drop guard.
+    let Some(_guard) =
+        PreStoppingGuard::try_acquire(shared_state.power_client.clone(), &req.entity_id)
+    else {
+        return PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id,
+            accepted: false,
+            reason_code: Some(PowerReasonCode::BusyTransition),
+            detail: Some("power transition already in progress".to_string()),
+            snapshot: shared_state.power_client.cached_snapshot(&req.entity_id),
+        };
+    };
+
+    // Step 2: Enqueue DisableDetection, Arm Stop, initial normal Rover Stop,
+    // and drain any active manual/scheduled recording (bounded <= 18 s, F1).
+    enqueue_pre_stop_initial_commands(shared_state);
+    let _ =
+        drain_active_recordings_for_standby(shared_state, &req.entity_id, Duration::from_secs(18))
+            .await;
+
+    // Step 3: Settle past Step 0 D1b 500ms stale-servo timeout (default 600ms, F3).
+    tokio::time::sleep(Duration::from_millis(shared_state.pre_stop_settle_ms)).await;
+
+    // Step 4: Re-enqueue normal Rover Stop + Arm Stop, then flush 100ms.
+    enqueue_pre_stop_post_settle_commands(shared_state);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Step 5: Forward SetStandby to power_service; _guard drops on return.
+    forward_power_command(shared_state, &req).await
+}
+
+async fn execute_power_command(
+    shared_state: &SharedState,
+    req: PowerCommandRequest,
+) -> PowerCommandReply {
+    if let Some(reply) = validate_and_guard_power_command(shared_state, &req) {
+        return reply;
+    }
+
+    if matches!(req.action, PowerAction::SetStandby { .. }) {
+        return execute_set_standby(shared_state, req).await;
+    }
+
+    if shared_state.power_client.is_pre_stopping(&req.entity_id) {
+        return PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: req.request_id,
+            accepted: false,
+            reason_code: Some(PowerReasonCode::BusyTransition),
+            detail: Some(reason_code_detail(PowerReasonCode::BusyTransition).to_string()),
+            snapshot: shared_state.power_client.cached_snapshot(&req.entity_id),
+        };
+    }
+
+    forward_power_command(shared_state, &req).await
+}
+
+fn send_tts_config_command(
+    node_handle: &Mutex<DoraNode>,
+    tts_config_command_output: &DataId,
+    command: &TtsConfigCommand,
+) -> bool {
+    let serialized = match serde_json::to_vec(command) {
+        Ok(serialized) => serialized,
+        Err(error) => {
+            tracing::error!(%error, "failed to serialize TTS config command");
+            return false;
+        }
+    };
+    let arrow_data = BinaryArray::from_vec(vec![serialized.as_slice()]);
+    node_handle
+        .lock()
+        .ok()
+        .and_then(|mut node_guard| {
+            node_guard
+                .send_output(
+                    tts_config_command_output.clone(),
+                    Default::default(),
+                    arrow_data,
+                )
+                .ok()
+        })
+        .is_some()
+}
+
+fn plan_voice_status_tts_replay(
+    shared_state: &SharedState,
+    status: &VoiceStatus,
+    now: Instant,
+) -> Option<TtsConfigCommand> {
+    if status.state == VoiceState::Unavailable {
+        return None;
+    }
+    let mut runtime = shared_state.voice_runtime.lock().ok()?;
+    runtime.take_due_replay_command(
+        &status.entity_id,
+        status.applied_revision,
+        now,
+        DEFAULT_TTS_REPLAY_COOLDOWN,
+    )
+}
+
+fn maybe_replay_tts_config_on_voice_status(
+    shared_state: &SharedState,
+    node_handle: &Mutex<DoraNode>,
+    tts_config_command_output: &DataId,
+    status: &VoiceStatus,
+) {
+    if let Some(cmd) = plan_voice_status_tts_replay(shared_state, status, Instant::now()) {
+        if send_tts_config_command(node_handle, tts_config_command_output, &cmd) {
+            tracing::info!(
+                entity_id = %status.entity_id,
+                applied_revision = status.applied_revision,
+                desired_revision = cmd.revision,
+                "replayed TtsConfigCommand after wake via voice_status"
+            );
+        } else {
+            tracing::error!(
+                entity_id = %status.entity_id,
+                revision = cmd.revision,
+                "failed to replay tts_config_command to Dora after wake"
+            );
+        }
+    }
+}
+
+const WAKE_MEDIA_RESYNC_DELAYS_MS: &[u64] = &[500, 1_000, 2_000, 3_000, 5_000];
+
+fn spawn_wake_media_resync_with_delays(
+    shared_state: SharedState,
+    entity_id: String,
+    delays_ms: &'static [u64],
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        for (idx, delay_ms) in delays_ms.iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+            if shared_state.power_client.cached_mode(&entity_id) != Some(PowerMode::Active) {
+                break;
+            }
+            let controls = shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .and_then(|registry| registry.snapshot_entity_controls(&entity_id));
+            let Some(control) = controls else {
+                break;
+            };
+            let video_wanted =
+                control.camera_enabled == Some(true) || control.jpeg_enabled == Some(true);
+            let video_resumed = shared_state
+                .video_sequences
+                .lock()
+                .ok()
+                .map(|seqs| seqs.contains_key(&entity_id))
+                .unwrap_or(false);
+            if video_wanted && video_resumed {
+                break;
+            }
+            enqueue_media_controls(
+                &shared_state.targeted_media_control_queue,
+                &shared_state.targeted_media_control_notify,
+                Some(control),
+            );
+            if !video_wanted && idx >= 2 {
+                break;
+            }
+        }
+    });
+}
+
+fn handle_power_transition(shared_state: &SharedState, transition: PowerStateTransition) {
+    shared_state.cycle_clip.on_power_state(&transition.snapshot);
+
+    if transition.snapshot.mode == PowerMode::LightSleep {
+        let entity_id = &transition.snapshot.entity_id;
+        let active_recording_controls =
+            shared_state
+                .media_demand_registry
+                .lock()
+                .ok()
+                .and_then(|registry| {
+                    registry
+                        .has_recording_demand(entity_id)
+                        .then(|| registry.snapshot_entity_controls(entity_id))
+                        .flatten()
+                });
+        enqueue_media_controls(
+            &shared_state.targeted_media_control_queue,
+            &shared_state.targeted_media_control_notify,
+            active_recording_controls,
+        );
+    }
+
+    if transition.snapshot.mode == PowerMode::Active
+        && matches!(
+            transition.previous_mode,
+            Some(PowerMode::Standby | PowerMode::Waking | PowerMode::CycleClip)
+        )
+    {
+        let entity_id = &transition.snapshot.entity_id;
+        if let Ok(mut sequences) = shared_state.video_sequences.lock() {
+            sequences.remove(entity_id);
+        }
+        if let Ok(mut runtime) = shared_state.voice_runtime.lock() {
+            runtime.reset_rover_for_wake(entity_id);
+        }
+        let controls = shared_state
+            .media_demand_registry
+            .lock()
+            .ok()
+            .and_then(|registry| registry.snapshot_entity_controls(entity_id));
+        let has_controls = controls.is_some();
+        enqueue_media_controls(
+            &shared_state.targeted_media_control_queue,
+            &shared_state.targeted_media_control_notify,
+            controls,
+        );
+        // Replay demand briefly while the newly booted rover Zenoh bridge finishes peering
+        // so open viewers resume automatically once the rover subscribes (SE8).
+        if has_controls {
+            spawn_wake_media_resync_with_delays(
+                shared_state.clone(),
+                entity_id.clone(),
+                WAKE_MEDIA_RESYNC_DELAYS_MS,
+            );
+        }
+    }
+}
+
+fn handle_scheduled_recording_intent(shared_state: &SharedState, intent: ScheduledRecordingIntent) {
+    let effects = {
+        let standby_rejected = intent.action == ScheduledRecordingIntentAction::Acquire
+            && shared_state
+                .power_client
+                .is_standby_for_schedule(&intent.entity_id);
+        let mut coordinator = shared_state.scheduled_coordinator.lock().unwrap();
+        if standby_rejected {
+            coordinator.reject_for_standby(&intent)
+        } else {
+            coordinator.apply(intent)
+        }
+    };
+    apply_scheduled_effects(shared_state, effects);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5534,6 +6426,7 @@ mod tests {
                 camera_enabled: Some(false),
                 jpeg_enabled: Some(false),
                 microphone_enabled: None,
+                light_sleep_recording_wake: None,
             }]
         );
     }
@@ -5587,6 +6480,7 @@ mod tests {
                 camera_enabled: None,
                 jpeg_enabled: None,
                 microphone_enabled: Some(false),
+                light_sleep_recording_wake: None,
             }]
         );
     }
@@ -5626,6 +6520,7 @@ mod tests {
                     camera_enabled: Some(false),
                     jpeg_enabled: Some(false),
                     microphone_enabled: None,
+                    light_sleep_recording_wake: None,
                 },
                 TargetedMediaControl {
                     protocol_version: RECORDING_PROTOCOL_VERSION,
@@ -5633,6 +6528,7 @@ mod tests {
                     camera_enabled: None,
                     jpeg_enabled: None,
                     microphone_enabled: Some(false),
+                    light_sleep_recording_wake: None,
                 },
             ]
         );
@@ -5753,6 +6649,7 @@ mod tests {
                 camera_enabled: None,
                 jpeg_enabled: Some(false),
                 microphone_enabled: None,
+                light_sleep_recording_wake: None,
             }]
         );
 
@@ -5969,6 +6866,14 @@ mod tests {
 
         // Recorder demand also keeps media_state active when the last browser stops.
         enqueue_recording_demand(&state, "rover-kiwi", "recording:rec-1", true).unwrap();
+        let wake_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(wake_controls.len(), 1);
+        assert_eq!(wake_controls[0].light_sleep_recording_wake, Some(true));
         let after_s2_stop = apply_stream_control(
             &state,
             "s2",
@@ -6743,5 +7648,1248 @@ mod tests {
             "retry pause should resume spool checks after 100ms"
         );
         handle.abort();
+    }
+
+    async fn spawn_mock_power_cmd_server(
+        calls: Arc<Mutex<Vec<(Instant, PowerCommandRequest)>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::routing::post;
+        use robo_rover_lib::types::{PowerReason, PowerRole, DEFAULT_STANDBY_CYCLE_INTERVAL_SECS};
+
+        let app = axum::Router::new().route(
+            "/v1/power/cmd",
+            post(move |axum::Json(req): axum::Json<PowerCommandRequest>| {
+                let calls = calls.clone();
+                async move {
+                    calls.lock().unwrap().push((Instant::now(), req.clone()));
+                    let snap = PowerStateSnapshot {
+                        protocol_version: POWER_PROTOCOL_VERSION,
+                        entity_id: req.entity_id.clone(),
+                        role: PowerRole::Orchestra,
+                        mode: match req.action {
+                            PowerAction::SetStandby { .. } => PowerMode::Standby,
+                            PowerAction::SetLightSleep => PowerMode::LightSleep,
+                            PowerAction::Wake => PowerMode::Active,
+                            _ => PowerMode::Active,
+                        },
+                        reason: req.reason.unwrap_or(PowerReason::Manual),
+                        cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+                        next_cycle_at_ms: None,
+                        active_cycle_id: None,
+                        last_error: None,
+                        updated_at_ms: current_timestamp_ms(),
+                        boot_id: None,
+                    };
+                    axum::Json(PowerCommandReply {
+                        protocol_version: POWER_PROTOCOL_VERSION,
+                        request_id: req.request_id,
+                        accepted: true,
+                        reason_code: None,
+                        detail: None,
+                        snapshot: Some(snap),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn power_command_oq1_rejects_non_selected_rover_without_calling_power_service() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (base_url, server_handle) = spawn_mock_power_cmd_server(calls.clone()).await;
+
+        let mut state = test_shared_state("rover-kiwi", &["rover-kiwi", "rover-a"]);
+        state.power_client = Arc::new(PowerClient::with_base_url(base_url));
+
+        for action in [
+            PowerAction::SetStandby {
+                cycle_interval_s: None,
+            },
+            PowerAction::Wake,
+            PowerAction::SetLightSleep,
+        ] {
+            let reply = execute_power_command(
+                &state,
+                PowerCommandRequest {
+                    protocol_version: POWER_PROTOCOL_VERSION,
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    entity_id: "rover-a".into(),
+                    reason: None,
+                    action,
+                },
+            )
+            .await;
+            assert!(!reply.accepted);
+            assert_eq!(reply.reason_code, Some(PowerReasonCode::NotSelectedRover));
+            assert_eq!(
+                reply.detail.as_deref(),
+                Some("Only the currently selected rover is supported")
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
+
+        // SetCycleInterval is permitted on non-selected rovers.
+        let reply = execute_power_command(
+            &state,
+            PowerCommandRequest {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                entity_id: "rover-a".into(),
+                reason: None,
+                action: PowerAction::SetCycleInterval {
+                    cycle_interval_s: 300,
+                },
+            },
+        )
+        .await;
+        assert!(reply.accepted);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn set_standby_pre_stop_drains_recording_and_resends_stop_after_settle() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (base_url, server_handle) = spawn_mock_power_cmd_server(calls.clone()).await;
+
+        let mut state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        state.power_client = Arc::new(PowerClient::with_base_url(base_url));
+        state.pre_stop_settle_ms = 80;
+
+        // Seed an active recording that must drain before SetStandby proceeds (F1).
+        state
+            .recording
+            .remember_active("rec-active-1", "rover-kiwi");
+
+        // Record timestamps of rover/arm/tracking commands as they are consumed.
+        let rover_events = Arc::new(Mutex::new(Vec::<(Instant, RoverCommandWithMetadata)>::new()));
+        let arm_events = Arc::new(Mutex::new(Vec::<(Instant, ArmCommandWithMetadata)>::new()));
+        let tracking_events = Arc::new(Mutex::new(Vec::<TrackingCommand>::new()));
+
+        let rover_events_clone = rover_events.clone();
+        let rover_task = tokio::spawn(run_notify_batch_loop(
+            state.rover_command_queue.clone(),
+            state.rover_command_notify.clone(),
+            move |web_cmd| {
+                if let Some(cmd) = convert_web_command_to_rover_command(&web_cmd) {
+                    rover_events_clone.lock().unwrap().push((
+                        Instant::now(),
+                        RoverCommandWithMetadata {
+                            command: cmd,
+                            metadata: create_metadata(),
+                            target_entity_id: None,
+                        },
+                    ));
+                }
+            },
+        ));
+        let arm_events_clone = arm_events.clone();
+        let arm_task = tokio::spawn(run_notify_batch_loop(
+            state.arm_command_queue.clone(),
+            state.arm_command_notify.clone(),
+            move |web_cmd| {
+                if let Some(cmd) = convert_web_command_to_arm_command(&web_cmd) {
+                    arm_events_clone.lock().unwrap().push((
+                        Instant::now(),
+                        ArmCommandWithMetadata {
+                            command: Some(cmd),
+                            metadata: create_metadata(),
+                        },
+                    ));
+                }
+            },
+        ));
+        let tracking_events_clone = tracking_events.clone();
+        let tracking_task = tokio::spawn(run_notify_batch_loop(
+            state.tracking_command_queue.clone(),
+            state.tracking_command_notify.clone(),
+            move |web_cmd| {
+                if let Some(cmd) = convert_web_command_to_tracking_command(&web_cmd) {
+                    tracking_events_clone.lock().unwrap().push(cmd);
+                }
+            },
+        ));
+
+        let standby_state = state.clone();
+        let standby_handle = tokio::spawn(async move {
+            execute_power_command(
+                &standby_state,
+                PowerCommandRequest {
+                    protocol_version: POWER_PROTOCOL_VERSION,
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    entity_id: "rover-kiwi".into(),
+                    reason: None,
+                    action: PowerAction::SetStandby {
+                        cycle_interval_s: None,
+                    },
+                },
+            )
+            .await
+        });
+
+        // Wait until Stop command for rec-active-1 is enqueued, verifying pre_stopping gate is active.
+        let stop_cmd = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(queued) = state.recording.next_command() {
+                    return queued.command;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("F1 pre-stop must enqueue Stop for active recording");
+        assert_eq!(
+            stop_cmd.action,
+            RecordingSessionAction::Stop {
+                recording_id: "rec-active-1".into()
+            }
+        );
+        assert_eq!(
+            state.power_client.check_command_allowed("rover-kiwi"),
+            Err(PowerReasonCode::BusyTransition)
+        );
+        // No POST /v1/power/cmd may occur while recording is still active and settle hasn't finished.
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Complete the active recording so pre-stop advances to settle -> post-settle Stop -> POST /cmd.
+        state.recording.forget_active("rec-active-1");
+        state.recording.cache_status(RecordingSessionStatus {
+            protocol_version: 1,
+            request_id: stop_cmd.request_id,
+            recording_id: "rec-active-1".into(),
+            entity_id: "rover-kiwi".into(),
+            state: RecordingSessionState::Completed,
+            started_at_ms: Some(100),
+            duration_ms: 500,
+            bytes_written: 128,
+            reason_code: None,
+        });
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), standby_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.accepted);
+        let cmd_received_at = {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            recorded[0].0
+        };
+        assert!(!state.power_client.is_pre_stopping("rover-kiwi"));
+
+        // Verify F3: DisableDetection sent, and Rover/Arm Stop emitted both before AND after settle.
+        assert_eq!(tracking_events.lock().unwrap().len(), 1);
+        assert!(matches!(
+            tracking_events.lock().unwrap()[0],
+            TrackingCommand::DisableDetection { .. }
+        ));
+
+        let rovers = rover_events.lock().unwrap();
+        assert_eq!(rovers.len(), 2);
+        assert!(matches!(rovers[0].1.command, RoverCommand::Stop { .. }));
+        assert!(matches!(rovers[1].1.command, RoverCommand::Stop { .. }));
+        assert_eq!(rovers[0].1.metadata.priority, CommandPriority::Normal);
+        assert_eq!(rovers[1].1.metadata.priority, CommandPriority::Normal);
+        assert!(
+            rovers[1].0.duration_since(rovers[0].0) >= Duration::from_millis(75),
+            "post-settle Stop must be emitted after settle delay"
+        );
+        assert!(
+            cmd_received_at.duration_since(rovers[1].0) >= Duration::from_millis(90),
+            "POST /v1/power/cmd must wait ~100ms post-resend flush delay (actual: {:?})",
+            cmd_received_at.duration_since(rovers[1].0)
+        );
+
+        let arms = arm_events.lock().unwrap();
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(arms[0].1.command, Some(ArmCommand::Stop)));
+        assert!(matches!(arms[1].1.command, Some(ArmCommand::Stop)));
+        assert_eq!(arms[0].1.metadata.priority, CommandPriority::Normal);
+        assert_eq!(arms[1].1.metadata.priority, CommandPriority::Normal);
+
+        rover_task.abort();
+        arm_task.abort();
+        tracking_task.abort();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn power_gating_maps_standby_light_sleep_and_pre_stopping_for_all_rover_bounds() {
+        use robo_rover_lib::types::{PowerReason, PowerRole, DEFAULT_STANDBY_CYCLE_INTERVAL_SECS};
+
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        let snap = |mode: PowerMode| PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: PowerRole::Orchestra,
+            mode,
+            reason: PowerReason::Manual,
+            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+
+        state.power_client.apply_snapshot(snap(PowerMode::Standby));
+        assert_eq!(
+            state.power_client.check_command_allowed("rover-kiwi"),
+            Err(PowerReasonCode::RoverInStandby)
+        );
+        state
+            .power_client
+            .apply_snapshot(snap(PowerMode::LightSleep));
+        assert_eq!(
+            state.power_client.check_command_allowed("rover-kiwi"),
+            Err(PowerReasonCode::RoverInLightSleep)
+        );
+        state.power_client.apply_snapshot(snap(PowerMode::Active));
+        assert!(state
+            .power_client
+            .check_command_allowed("rover-kiwi")
+            .is_ok());
+
+        // voice_command_audio uses stt_bridge only when power_client allows; verify gate blocks when Standby.
+        state.power_client.apply_snapshot(snap(PowerMode::Standby));
+        assert_eq!(
+            state.power_client.check_command_allowed("rover-kiwi"),
+            Err(PowerReasonCode::RoverInStandby)
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_resync_clears_video_sequences_arms_voice_replay_and_replays_media_demand() {
+        use robo_rover_lib::types::{PowerReason, PowerRole, DEFAULT_STANDBY_CYCLE_INTERVAL_SECS};
+
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+
+        // Seed video sequence tracker, active media demand, and non-zero TTS revision.
+        state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .entry("rover-kiwi".into())
+            .or_default()
+            .observe(42)
+            .unwrap();
+        {
+            let mut registry = state.media_demand_registry.lock().unwrap();
+            registry.acquire("rover-kiwi", "browser:1:stream", MediaResource::Camera);
+            registry.acquire("rover-kiwi", "browser:1:stream", MediaResource::Jpeg);
+        }
+        {
+            let mut runtime = state.voice_runtime.lock().unwrap();
+            let cfg = TtsRuntimeConfig {
+                language: TtsLanguage::Vi,
+                ..TtsRuntimeConfig::default()
+            };
+            let _ = runtime.handle_config_update(
+                TtsConfigUpdate {
+                    base_revision: 0,
+                    config: cfg,
+                },
+                10,
+            );
+            assert!(runtime.record_voice_status(VoiceStatus {
+                entity_id: "rover-kiwi".into(),
+                state: VoiceState::Ready,
+                applied_revision: 1,
+                applied_config: TtsRuntimeConfig {
+                    language: TtsLanguage::Vi,
+                    ..TtsRuntimeConfig::default()
+                },
+                active_command_id: None,
+                timestamp: 20,
+                reason_code: None,
+                detail: None,
+            }));
+        }
+
+        let snap = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: PowerRole::Orchestra,
+            mode: PowerMode::Active,
+            reason: PowerReason::Manual,
+            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+        handle_power_transition(
+            &state,
+            PowerStateTransition {
+                previous_mode: Some(PowerMode::Waking),
+                snapshot: snap,
+            },
+        );
+
+        // 1. video_sequences cleared (SE10).
+        assert!(!state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .contains_key("rover-kiwi"));
+
+        // 2. VoiceRuntimeState reset for wake (F8).
+        let replay = state
+            .voice_runtime
+            .lock()
+            .unwrap()
+            .pending_replay_command("rover-kiwi", 0)
+            .expect("pending replay armed on wake");
+        assert_eq!(replay.revision, 1);
+
+        // 3. MediaDemandRegistry replayed onto targeted_media_control_queue (SE8).
+        let controls = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect::<Vec<_>>();
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0].entity_id, "rover-kiwi");
+        assert_eq!(controls[0].camera_enabled, Some(true));
+        assert_eq!(controls[0].jpeg_enabled, Some(true));
+        assert_eq!(controls[0].microphone_enabled, None);
+    }
+
+    #[tokio::test]
+    async fn voice_status_tts_replay_honors_unavailable_and_per_revision_cooldown() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        {
+            let mut runtime = state.voice_runtime.lock().unwrap();
+            let cfg = TtsRuntimeConfig {
+                language: TtsLanguage::Vi,
+                ..TtsRuntimeConfig::default()
+            };
+            let _ = runtime.handle_config_update(
+                TtsConfigUpdate {
+                    base_revision: 0,
+                    config: cfg,
+                },
+                10,
+            );
+            runtime.reset_rover_for_wake("rover-kiwi");
+        }
+
+        let mut unavail = VoiceStatus {
+            entity_id: "rover-kiwi".into(),
+            state: VoiceState::Unavailable,
+            applied_revision: 0,
+            applied_config: TtsRuntimeConfig::default(),
+            active_command_id: None,
+            timestamp: 30,
+            reason_code: Some(VoiceReasonCode::VoiceNotReady),
+            detail: None,
+        };
+        let t0 = Instant::now();
+        assert_eq!(plan_voice_status_tts_replay(&state, &unavail, t0), None);
+
+        unavail.state = VoiceState::Ready;
+        let cmd = plan_voice_status_tts_replay(&state, &unavail, t0)
+            .expect("Ready status at rev 0 should trigger replay for rev 1");
+        assert_eq!(cmd.revision, 1);
+
+        // Immediate follow-up voice_status within cooldown is suppressed.
+        assert_eq!(
+            plan_voice_status_tts_replay(&state, &unavail, t0 + Duration::from_millis(500)),
+            None
+        );
+
+        // Once applied_revision reaches 1, replay stops permanently.
+        unavail.applied_revision = 1;
+        state
+            .voice_runtime
+            .lock()
+            .unwrap()
+            .record_voice_status(unavail.clone());
+        assert_eq!(
+            plan_voice_status_tts_replay(&state, &unavail, t0 + Duration::from_secs(5)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_scheduler_intent_produces_non_retryable_feedback_while_light_sleep_allows() {
+        use robo_rover_lib::types::{
+            PowerReason, PowerRole, RecordingScheduleReasonCode,
+            DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+        };
+
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        let snap = |mode: PowerMode| PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: PowerRole::Orchestra,
+            mode,
+            reason: PowerReason::Manual,
+            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+
+        state.power_client.apply_snapshot(snap(PowerMode::Standby));
+        let standby_intent = ScheduledRecordingIntent {
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            occurrence_id: uuid::Uuid::new_v4().to_string(),
+            group_id: "sched-group-1".into(),
+            generation: 1,
+            entity_id: "rover-kiwi".into(),
+            start_request_id: uuid::Uuid::new_v4().to_string(),
+            planned_start_ms: 100,
+            planned_end_ms: 200,
+            relative_directory: "scheduled/a".into(),
+            action: ScheduledRecordingIntentAction::Acquire,
+        };
+        let effects = {
+            let standby_rejected = standby_intent.action == ScheduledRecordingIntentAction::Acquire
+                && state
+                    .power_client
+                    .is_standby_for_schedule(&standby_intent.entity_id);
+            let mut coordinator = state.scheduled_coordinator.lock().unwrap();
+            assert!(standby_rejected);
+            coordinator.reject_for_standby(&standby_intent)
+        };
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            CoordinatorEffect::Feedback(fb) => {
+                assert!(!fb.accepted);
+                assert!(!fb.applied);
+                assert!(!fb.retryable);
+                assert_eq!(
+                    fb.reason_code,
+                    Some(RecordingScheduleReasonCode::Unavailable)
+                );
+                assert_eq!(fb.detail.as_deref(), Some("rover_in_standby"));
+            }
+            other => panic!("expected non-retryable feedback, got {other:?}"),
+        }
+
+        // Light Sleep does NOT reject scheduled_recording_intent.
+        state
+            .power_client
+            .apply_snapshot(snap(PowerMode::LightSleep));
+        assert!(!state.power_client.is_standby_for_schedule("rover-kiwi"));
+    }
+
+    #[tokio::test]
+    async fn power_command_validation_returns_distinct_invalid_interval_and_invalid_entity() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+
+        // Out-of-range intervals on SetCycleInterval and SetStandby -> InvalidInterval.
+        for bad_interval in [0u64, 299, 86_401] {
+            for action in [
+                PowerAction::SetCycleInterval {
+                    cycle_interval_s: bad_interval,
+                },
+                PowerAction::SetStandby {
+                    cycle_interval_s: Some(bad_interval),
+                },
+            ] {
+                let reply = execute_power_command(
+                    &state,
+                    PowerCommandRequest {
+                        protocol_version: POWER_PROTOCOL_VERSION,
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        entity_id: "rover-kiwi".into(),
+                        reason: None,
+                        action,
+                    },
+                )
+                .await;
+                assert!(!reply.accepted);
+                assert_eq!(reply.reason_code, Some(PowerReasonCode::InvalidInterval));
+            }
+        }
+
+        // Malformed entity_id syntax and unknown roster entity_id -> InvalidEntity.
+        for bad_entity in [
+            "",
+            "   ",
+            "-leading-dash",
+            "rover/kiwi",
+            "..",
+            "rover-unknown",
+        ] {
+            let reply = execute_power_command(
+                &state,
+                PowerCommandRequest {
+                    protocol_version: POWER_PROTOCOL_VERSION,
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    entity_id: bad_entity.into(),
+                    reason: None,
+                    action: PowerAction::Wake,
+                },
+            )
+            .await;
+            assert!(!reply.accepted);
+            assert_eq!(
+                reply.reason_code,
+                Some(PowerReasonCode::InvalidEntity),
+                "entity_id `{bad_entity}` must yield InvalidEntity"
+            );
+        }
+
+        // Non-UUID request_id -> InvalidRequest.
+        let bad_req_reply = execute_power_command(
+            &state,
+            PowerCommandRequest {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: "not-a-uuid".into(),
+                entity_id: "rover-kiwi".into(),
+                reason: None,
+                action: PowerAction::Wake,
+            },
+        )
+        .await;
+        assert!(!bad_req_reply.accepted);
+        assert_eq!(
+            bad_req_reply.reason_code,
+            Some(PowerReasonCode::InvalidRequest)
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_command_audio_ingress_bypasses_stt_bridge_and_emits_command_rejected_when_blocked(
+    ) {
+        use robo_rover_lib::types::{PowerReason, PowerRole, DEFAULT_STANDBY_CYCLE_INTERVAL_SECS};
+
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        let stream_id = uuid::Uuid::new_v4();
+        state
+            .stt_bridge
+            .handle_control(
+                "sock-1",
+                VoiceCommandControl::Start {
+                    stream_id,
+                    sample_rate: 48_000,
+                    channels: 1,
+                },
+                Some("rover-kiwi"),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            state.stt_bridge.pop_message(),
+            Some(SttDoraMessage::Control(_))
+        ));
+        state.stt_bridge.complete_delivery();
+
+        let frame_json = |frame_id: u64| {
+            serde_json::json!({
+                "stream_id": stream_id,
+                "frame_id": frame_id,
+                "sample_rate": 48_000,
+                "channels": 1,
+                "sample_count": 2,
+                "audio_data": [0.0, 0.1],
+            })
+        };
+        let snap = |mode: PowerMode| PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: PowerRole::Orchestra,
+            mode,
+            reason: PowerReason::Manual,
+            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+
+        // 1. Standby -> bypassed & command_rejected(RoverInStandby).
+        state.power_client.apply_snapshot(snap(PowerMode::Standby));
+        let mut rejected = None;
+        assert!(!handle_voice_command_audio_ingress(
+            &state,
+            "sock-1",
+            frame_json(0),
+            |payload| rejected = Some(payload),
+        ));
+        assert!(state.stt_bridge.pop_message().is_none());
+        let rejected_payload = rejected.expect("Standby must emit command_rejected");
+        assert_eq!(rejected_payload.command, "voice_command_audio");
+        assert_eq!(rejected_payload.entity_id, "rover-kiwi");
+        assert_eq!(
+            rejected_payload.reason_code,
+            PowerReasonCode::RoverInStandby
+        );
+
+        // 2. LightSleep -> bypassed & command_rejected(RoverInLightSleep).
+        state
+            .power_client
+            .apply_snapshot(snap(PowerMode::LightSleep));
+        let mut rejected = None;
+        assert!(!handle_voice_command_audio_ingress(
+            &state,
+            "sock-1",
+            frame_json(0),
+            |payload| rejected = Some(payload),
+        ));
+        assert!(state.stt_bridge.pop_message().is_none());
+        assert_eq!(
+            rejected
+                .expect("LightSleep must emit command_rejected")
+                .reason_code,
+            PowerReasonCode::RoverInLightSleep
+        );
+
+        // 3. pre_stopping -> bypassed & command_rejected(BusyTransition).
+        state.power_client.apply_snapshot(snap(PowerMode::Active));
+        let guard = PreStoppingGuard::try_acquire(state.power_client.clone(), "rover-kiwi")
+            .expect("pre_stopping guard acquires");
+        let mut rejected = None;
+        assert!(!handle_voice_command_audio_ingress(
+            &state,
+            "sock-1",
+            frame_json(0),
+            |payload| rejected = Some(payload),
+        ));
+        assert!(state.stt_bridge.pop_message().is_none());
+        assert_eq!(
+            rejected
+                .expect("pre_stopping must emit command_rejected")
+                .reason_code,
+            PowerReasonCode::BusyTransition
+        );
+        drop(guard);
+
+        // 4. Active (and not pre_stopping) -> delivered to stt_bridge without command_rejected.
+        let mut rejected = None;
+        assert!(handle_voice_command_audio_ingress(
+            &state,
+            "sock-1",
+            frame_json(0),
+            |payload| rejected = Some(payload),
+        ));
+        assert!(rejected.is_none());
+        assert!(matches!(
+            state.stt_bridge.pop_message(),
+            Some(SttDoraMessage::Audio { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn wake_http_reply_before_sse_triggers_handle_power_transition_once() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use robo_rover_lib::types::{PowerReason, PowerRole, DEFAULT_STANDBY_CYCLE_INTERVAL_SECS};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::broadcast;
+        use tokio_util::io::ReaderStream;
+
+        let (sse_tx, _) = broadcast::channel::<PowerStateSnapshot>(16);
+        let boot_id = uuid::Uuid::new_v4().to_string();
+        let standby = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: PowerRole::Orchestra,
+            mode: PowerMode::Standby,
+            reason: PowerReason::Manual,
+            cycle_interval_s: DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_000,
+            boot_id: Some(boot_id),
+        };
+        let shared_snap = Arc::new(Mutex::new(standby.clone()));
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/power/cmd",
+                post({
+                    let shared_snap = shared_snap.clone();
+                    let sse_tx = sse_tx.clone();
+                    move |axum::Json(req): axum::Json<PowerCommandRequest>| {
+                        let shared_snap = shared_snap.clone();
+                        let sse_tx = sse_tx.clone();
+                        async move {
+                            let active = {
+                                let mut guard = shared_snap.lock().unwrap();
+                                guard.mode = PowerMode::Active;
+                                guard.updated_at_ms = 2_000;
+                                guard.clone()
+                            };
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let _ = sse_tx.send(active);
+                            });
+                            let snap = shared_snap.lock().unwrap().clone();
+                            axum::Json(PowerCommandReply {
+                                protocol_version: POWER_PROTOCOL_VERSION,
+                                request_id: req.request_id,
+                                accepted: true,
+                                reason_code: None,
+                                detail: None,
+                                snapshot: Some(snap),
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/power/events",
+                get({
+                    let sse_tx = sse_tx.clone();
+                    move || {
+                        let mut rx = sse_tx.subscribe();
+                        async move {
+                            let (read_half, mut write_half) = tokio::io::duplex(4096);
+                            tokio::spawn(async move {
+                                while let Ok(snap) = rx.recv().await {
+                                    let line = format!(
+                                        "event: power_state\ndata: {}\n\n",
+                                        serde_json::to_string(&snap).unwrap()
+                                    );
+                                    if write_half.write_all(line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                Body::from_stream(ReaderStream::new(read_half)),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        state.power_client = Arc::new(PowerClient::with_base_url(format!("http://{addr}")));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sse_seen = Arc::new(AtomicUsize::new(0));
+        let sse_seen_clone = sse_seen.clone();
+        let sse_handle = state.power_client.clone().spawn_power_event_listener(
+            tx,
+            Arc::new(move |_| {
+                sse_seen_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert!(state.power_client.apply_snapshot(standby));
+        let initial_transition = rx.recv().await.unwrap();
+        handle_power_transition(&state, initial_transition);
+
+        // Seed video sequence, media demand, and TTS config after Standby is cached.
+        state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .entry("rover-kiwi".into())
+            .or_default()
+            .observe(7)
+            .unwrap();
+        state.media_demand_registry.lock().unwrap().acquire(
+            "rover-kiwi",
+            "browser:1:stream",
+            MediaResource::Camera,
+        );
+        {
+            let mut runtime = state.voice_runtime.lock().unwrap();
+            let _ = runtime.handle_config_update(
+                TtsConfigUpdate {
+                    base_revision: 0,
+                    config: TtsRuntimeConfig {
+                        language: TtsLanguage::Vi,
+                        ..TtsRuntimeConfig::default()
+                    },
+                },
+                10,
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let reply = execute_power_command(
+            &state,
+            PowerCommandRequest {
+                protocol_version: POWER_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                entity_id: "rover-kiwi".into(),
+                reason: Some(PowerReason::Manual),
+                action: PowerAction::Wake,
+            },
+        )
+        .await;
+        assert!(reply.accepted);
+
+        // Wake transition emitted immediately from HTTP reply before SSE arrives.
+        let wake_transition = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake_transition.previous_mode, Some(PowerMode::Standby));
+        assert_eq!(wake_transition.snapshot.mode, PowerMode::Active);
+        handle_power_transition(&state, wake_transition);
+
+        // Verify wake resync ran once.
+        assert!(!state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .contains_key("rover-kiwi"));
+        assert!(state
+            .voice_runtime
+            .lock()
+            .unwrap()
+            .pending_replay_command("rover-kiwi", 0)
+            .is_some());
+        let first_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(first_controls.len(), 1);
+
+        // Wait for delayed SSE Active snapshot to arrive.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sse_seen.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delayed SSE Active snapshot must arrive");
+
+        // No duplicate transition -> handle_power_transition does NOT re-trigger wake resync.
+        assert!(rx.try_recv().is_err());
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
+
+        sse_handle.abort();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn accepted_reply_snapshot_filters_out_rejected_replies() {
+        let snapshot = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::Standby,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        };
+
+        let rejected = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: false,
+            reason_code: Some(PowerReasonCode::BusyTransition),
+            detail: Some("busy".into()),
+            snapshot: Some(snapshot.clone()),
+        };
+        assert!(accepted_reply_snapshot(&rejected).is_none());
+
+        let accepted = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: true,
+            reason_code: None,
+            detail: None,
+            snapshot: Some(snapshot.clone()),
+        };
+        assert_eq!(accepted_reply_snapshot(&accepted), Some(&snapshot));
+
+        let accepted_no_snap = PowerCommandReply {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            accepted: true,
+            reason_code: None,
+            detail: None,
+            snapshot: None,
+        };
+        assert!(accepted_reply_snapshot(&accepted_no_snap).is_none());
+    }
+
+    #[tokio::test]
+    async fn wake_media_resync_replays_until_video_resumes() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        state.power_client.apply_snapshot(PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::Active,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_000_000,
+            boot_id: None,
+        });
+        {
+            let mut reg = state.media_demand_registry.lock().unwrap();
+            reg.acquire("rover-kiwi", "browser:s1:stream", MediaResource::Camera);
+            reg.acquire("rover-kiwi", "browser:s1:stream", MediaResource::Jpeg);
+        }
+
+        const FAST_DELAYS: &[u64] = &[20, 40, 40];
+        spawn_wake_media_resync_with_delays(state.clone(), "rover-kiwi".into(), FAST_DELAYS);
+
+        // Wait for the first replay.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let first_len = {
+            let mut q = state.targeted_media_control_queue.lock().unwrap();
+            let n = q.len();
+            q.clear();
+            n
+        };
+        assert_eq!(first_len, 1);
+
+        // Simulate first post-wake video frame arriving -> subsequent replays must stop.
+        state
+            .video_sequences
+            .lock()
+            .unwrap()
+            .entry("rover-kiwi".into())
+            .or_default()
+            .observe(1)
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_recording_during_light_sleep_emits_wake_and_release_while_preserving_browser_demand(
+    ) {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        register_test_client(&state, "s1");
+        apply_stream_control(
+            &state,
+            "s1",
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: Some(false),
+                target_fps: None,
+            },
+        );
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        // Enter LightSleep before scheduled recording fires.
+        let light_snap = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::LightSleep,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_001_000,
+            boot_id: None,
+        };
+        state.power_client.apply_snapshot(light_snap.clone());
+        handle_power_transition(
+            &state,
+            PowerStateTransition {
+                previous_mode: Some(PowerMode::Active),
+                snapshot: light_snap,
+            },
+        );
+        assert!(state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .is_empty());
+
+        // Complete the reconciliation snapshot barrier as media_recorder does on startup.
+        state
+            .scheduled_coordinator
+            .lock()
+            .unwrap()
+            .reconcile_snapshot(&RecordingReconciliationSnapshot {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                sessions: Vec::new(),
+            });
+
+        // Scheduled Acquire during LightSleep must NOT be rejected and must emit wake=true.
+        let now_ms = unix_now_ms();
+        let acquire_intent = ScheduledRecordingIntent {
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            occurrence_id: uuid::Uuid::new_v4().to_string(),
+            group_id: "group-ls".into(),
+            generation: 1,
+            entity_id: "rover-kiwi".into(),
+            start_request_id: uuid::Uuid::new_v4().to_string(),
+            planned_start_ms: now_ms,
+            planned_end_ms: now_ms + 60_000,
+            relative_directory: "scheduled".into(),
+            action: ScheduledRecordingIntentAction::Acquire,
+        };
+        handle_scheduled_recording_intent(&state, acquire_intent);
+
+        let acquire_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            acquire_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(true),
+                light_sleep_recording_wake: Some(true),
+            }]
+        );
+
+        // Releasing scheduled consumer clears wake=false while keeping browser camera/jpeg demand.
+        enqueue_recording_demand(&state, "", "scheduled:group-ls:1", false).unwrap();
+        let release_controls: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            release_controls,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(false),
+                light_sleep_recording_wake: Some(false),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn entering_light_sleep_during_active_scheduled_recording_replays_recording_wake() {
+        let state = test_shared_state("rover-kiwi", &["rover-kiwi"]);
+        enqueue_recording_demand(&state, "rover-kiwi", "scheduled:group-mid:1", true).unwrap();
+        state.targeted_media_control_queue.lock().unwrap().clear();
+
+        let light_snap = PowerStateSnapshot {
+            protocol_version: POWER_PROTOCOL_VERSION,
+            entity_id: "rover-kiwi".into(),
+            role: robo_rover_lib::types::PowerRole::Orchestra,
+            mode: PowerMode::LightSleep,
+            reason: robo_rover_lib::types::PowerReason::Manual,
+            cycle_interval_s: robo_rover_lib::types::DEFAULT_STANDBY_CYCLE_INTERVAL_SECS,
+            next_cycle_at_ms: None,
+            active_cycle_id: None,
+            last_error: None,
+            updated_at_ms: 1_720_000_002_000,
+            boot_id: None,
+        };
+        handle_power_transition(
+            &state,
+            PowerStateTransition {
+                previous_mode: Some(PowerMode::Active),
+                snapshot: light_snap,
+            },
+        );
+
+        let replayed: Vec<_> = state
+            .targeted_media_control_queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![TargetedMediaControl {
+                protocol_version: RECORDING_PROTOCOL_VERSION,
+                entity_id: "rover-kiwi".into(),
+                camera_enabled: Some(true),
+                jpeg_enabled: Some(true),
+                microphone_enabled: Some(true),
+                light_sleep_recording_wake: Some(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn media_stop_commands_bypass_power_sleep_gate_while_starts_remain_blocked() {
+        assert!(!audio_control_requires_active_power(&WebAudioCommand {
+            command: "stop".into(),
+        }));
+        assert!(audio_control_requires_active_power(&WebAudioCommand {
+            command: "start".into(),
+        }));
+        assert!(audio_control_requires_active_power(&WebAudioCommand {
+            command: "unknown".into(),
+        }));
+
+        assert!(!camera_control_requires_active_power(&WebCameraCommand {
+            command: "stop".into(),
+        }));
+        assert!(camera_control_requires_active_power(&WebCameraCommand {
+            command: "start".into(),
+        }));
+
+        assert!(!stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: Some(false),
+                audio_enabled: Some(false),
+                target_fps: None,
+            }
+        ));
+        assert!(stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "stop".into(),
+                video_enabled: Some(false),
+                audio_enabled: Some(true),
+                target_fps: None,
+            }
+        ));
+        assert!(stream_control_requires_active_power(
+            &WebStreamControlCommand {
+                command: "start".into(),
+                video_enabled: Some(true),
+                audio_enabled: None,
+                target_fps: None,
+            }
+        ));
     }
 }

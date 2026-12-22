@@ -82,7 +82,7 @@ impl Session {
         self.tail.extend_from_slice(samples);
         let complete = self.tail.len() / VAD_WINDOW_SIZE * VAD_WINDOW_SIZE;
         let mut segments = Vec::new();
-        for window in self.tail[..complete].chunks_exact(VAD_WINDOW_SIZE) {
+        for window in self.tail[..complete].as_chunks::<VAD_WINDOW_SIZE>().0 {
             self.segmenter.accept(window);
             segments.extend(self.segmenter.drain());
         }

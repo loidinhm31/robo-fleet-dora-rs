@@ -106,3 +106,23 @@ fn stt_status_round_trip_preserves_state_profile_and_error_shape() {
         failure
     );
 }
+
+#[test]
+fn stt_state_standby_round_trip() {
+    let standby = SttStatus {
+        state: SttState::Standby,
+        profile: SttProfile::EnVadOffline,
+        language: "en".into(),
+        timestamp: 1_720_000_000_400,
+        error: None,
+    };
+
+    let value = serde_json::to_value(&standby).unwrap();
+    assert_eq!(value["state"], "standby");
+    assert_eq!(serde_json::to_value(SttState::Standby).unwrap(), "standby");
+    assert_eq!(
+        serde_json::from_value::<SttState>(json!("standby")).unwrap(),
+        SttState::Standby
+    );
+    assert_eq!(serde_json::from_value::<SttStatus>(value).unwrap(), standby);
+}

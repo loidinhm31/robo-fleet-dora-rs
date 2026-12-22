@@ -430,6 +430,8 @@ pub struct OverlayData {
 pub struct CameraControl {
     pub command: CameraAction,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_sleep_recording_wake: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +446,8 @@ pub enum CameraAction {
 pub struct AudioControl {
     pub command: AudioAction,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_sleep_recording_wake: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

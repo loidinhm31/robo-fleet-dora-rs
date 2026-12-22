@@ -390,3 +390,7 @@ nodes:
       # Fleet Management
       SELECTED_ENTITY_ID: "rover-kiwi"   # Default selected rover
       FLEET_ROSTER: "rover-kiwi,rover-a,rover-b"
+
+      # Power Service
+      POWER_SERVICE_URL: "${POWER_SERVICE_URL:-http://127.0.0.1:3031}"
+      POWER_PRE_STOP_SETTLE_MS: "${POWER_PRE_STOP_SETTLE_MS:-600}"

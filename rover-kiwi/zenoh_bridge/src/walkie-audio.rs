@@ -77,13 +77,15 @@ fn parameters(metadata: AudioFrameMetadata) -> BTreeMap<String, Parameter> {
 }
 
 fn decode_f32le(payload: &[u8]) -> Result<Vec<f32>, String> {
-    if payload.is_empty() || payload.len() > MAX_WALKIE_BYTES || payload.len() % 4 != 0 {
+    if payload.is_empty() || payload.len() > MAX_WALKIE_BYTES || !payload.len().is_multiple_of(4) {
         return Err(format!("invalid f32le payload length: {}", payload.len()));
     }
     payload
-        .chunks_exact(4)
-        .map(|chunk| {
-            let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| {
+            let sample = f32::from_le_bytes(chunk);
             sample
                 .is_finite()
                 .then_some(sample)

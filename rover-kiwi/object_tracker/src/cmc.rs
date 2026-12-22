@@ -165,6 +165,10 @@ impl CameraMotionCompensator {
     }
 
     /// Compute patch distance (sum of squared differences)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal patch SSD helper passes two image coordinate pairs and patch size directly"
+    )]
     fn patch_distance(
         &self,
         img1: &GrayImage,
@@ -180,10 +184,10 @@ impl CameraMotionCompensator {
 
         for dy in 0..patch_size {
             for dx in 0..patch_size {
-                let px1 = (x1 + dx - half) as u32;
-                let py1 = (y1 + dy - half) as u32;
-                let px2 = (x2 + dx - half) as u32;
-                let py2 = (y2 + dy - half) as u32;
+                let px1 = x1 + dx - half;
+                let py1 = y1 + dy - half;
+                let px2 = x2 + dx - half;
+                let py2 = y2 + dy - half;
 
                 let p1 = img1.get_pixel(px1, py1)[0] as f32;
                 let p2 = img2.get_pixel(px2, py2)[0] as f32;

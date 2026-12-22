@@ -81,6 +81,10 @@ impl ReIdExtractor {
     }
 
     /// Crop a detection from the frame using a borrowed buffer — no frame copy per detection.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal crop helper passes raw frame dimensions and normalized bbox coordinates directly"
+    )]
     fn crop_detection(
         &self,
         frame_data: &[u8],

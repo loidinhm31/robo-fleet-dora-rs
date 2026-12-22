@@ -1,6 +1,7 @@
 use robo_rover_lib::{
     RecordingClipQuery, RecordingDeleteRequest, RecordingPlaybackTicketRequest,
-    RecordingSessionCommand, RecordingSessionStatus,
+    RecordingReasonCode, RecordingSessionCommand, RecordingSessionCommandResult,
+    RecordingSessionState, RecordingSessionStatus,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -53,9 +54,13 @@ pub struct RecordingState {
     pub playback_queries: Arc<Mutex<VecDeque<RecordingPlaybackTicketRequest>>>,
     pub delete_queries: Arc<Mutex<VecDeque<RecordingDeleteRequest>>>,
     pub pending: Arc<Mutex<HashMap<String, PendingRequest>>>,
+    pub internal_pending: Arc<Mutex<HashMap<String, Instant>>>,
+    pub internal_results: Arc<Mutex<HashMap<String, RecordingSessionCommandResult>>>,
     pub statuses: Arc<Mutex<HashMap<String, RecordingSessionStatus>>>,
     pub active_entities: Arc<Mutex<HashMap<String, String>>>,
     notify: Arc<Notify>,
+    status_notify: Arc<Notify>,
+    result_notify: Arc<Notify>,
     capacity: usize,
     request_ttl: Duration,
 }
@@ -78,9 +83,13 @@ impl RecordingState {
             playback_queries: Arc::new(Mutex::new(VecDeque::new())),
             delete_queries: Arc::new(Mutex::new(VecDeque::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            internal_pending: Arc::new(Mutex::new(HashMap::new())),
+            internal_results: Arc::new(Mutex::new(HashMap::new())),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             active_entities: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            status_notify: Arc::new(Notify::new()),
+            result_notify: Arc::new(Notify::new()),
             capacity,
             request_ttl,
         }
@@ -97,10 +106,14 @@ impl RecordingState {
         kind: RequestKind,
     ) -> Result<(), &'static str> {
         let mut pending = self.pending.lock().map_err(|_| "state unavailable")?;
-        if pending.len() >= self.capacity {
+        let internal = self
+            .internal_pending
+            .lock()
+            .map_err(|_| "state unavailable")?;
+        if pending.len() + internal.len() >= self.capacity {
             return Err("recording request queue is full");
         }
-        if pending.contains_key(request_id) {
+        if pending.contains_key(request_id) || internal.contains_key(request_id) {
             return Err("request_id is already pending");
         }
         pending.insert(
@@ -112,6 +125,67 @@ impl RecordingState {
             },
         );
         Ok(())
+    }
+
+    /// Admit an internal non-socket recording command (used by standby pre-stop
+    /// and cycle-clip manager) so its completion never routes to a Socket.IO client.
+    pub fn admit_internal(&self, request_id: &str) -> Result<(), &'static str> {
+        let pending = self.pending.lock().map_err(|_| "state unavailable")?;
+        let mut internal = self
+            .internal_pending
+            .lock()
+            .map_err(|_| "state unavailable")?;
+        if pending.len() + internal.len() >= self.capacity {
+            return Err("recording request queue is full");
+        }
+        if pending.contains_key(request_id) || internal.contains_key(request_id) {
+            return Err("request_id is already pending");
+        }
+        internal.insert(request_id.into(), Instant::now() + self.request_ttl);
+        Ok(())
+    }
+
+    pub fn release_internal(&self, request_id: &str) {
+        if let Ok(mut internal) = self.internal_pending.lock() {
+            internal.remove(request_id);
+        }
+        if let Ok(mut results) = self.internal_results.lock() {
+            results.remove(request_id);
+        }
+    }
+
+    pub fn complete_internal(&self, result: &RecordingSessionCommandResult) -> bool {
+        let was_internal = self
+            .internal_pending
+            .lock()
+            .ok()
+            .and_then(|mut internal| internal.remove(&result.request_id))
+            .is_some();
+        if !was_internal {
+            return false;
+        }
+        if let Ok(mut results) = self.internal_results.lock() {
+            if results.len() >= self.capacity {
+                results.clear();
+            }
+            results.insert(result.request_id.clone(), result.clone());
+        }
+        self.result_notify.notify_waiters();
+        true
+    }
+
+    pub fn take_internal_result(&self, request_id: &str) -> Option<RecordingSessionCommandResult> {
+        self.internal_results.lock().ok()?.remove(request_id)
+    }
+
+    #[cfg(test)]
+    pub fn internal_results_len(&self) -> usize {
+        self.internal_results.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn internal_pending_len(&self) -> usize {
+        self.internal_pending.lock().map(|p| p.len()).unwrap_or(0)
     }
 
     pub fn take(&self, request_id: &str) -> Option<PendingRequest> {
@@ -222,6 +296,9 @@ impl RecordingState {
 
     pub fn expire(&self) -> Vec<(String, PendingRequest)> {
         let now = Instant::now();
+        if let Ok(mut internal) = self.internal_pending.lock() {
+            internal.retain(|_, deadline| *deadline > now);
+        }
         let Ok(mut pending) = self.pending.lock() else {
             return Vec::new();
         };
@@ -244,6 +321,25 @@ impl RecordingState {
         self.active_entities.lock().ok()?.get(recording_id).cloned()
     }
 
+    pub fn active_recordings_for_entity(&self, entity_id: &str) -> Vec<String> {
+        self.active_entities
+            .lock()
+            .map(|active| {
+                active
+                    .iter()
+                    .filter(|&(_, ent)| ent == entity_id)
+                    .map(|(rec_id, _)| rec_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_recording_active(&self, recording_id: &str) -> bool {
+        self.active_entities
+            .lock()
+            .is_ok_and(|active| active.contains_key(recording_id))
+    }
+
     pub fn remember_active(&self, recording_id: &str, entity_id: &str) {
         if let Ok(mut active) = self.active_entities.lock() {
             active.insert(recording_id.into(), entity_id.into());
@@ -254,10 +350,11 @@ impl RecordingState {
         if let Ok(mut active) = self.active_entities.lock() {
             active.remove(recording_id);
         }
+        self.status_notify.notify_waiters();
     }
 
     pub fn cache_status(&self, status: RecordingSessionStatus) -> bool {
-        if let Ok(mut statuses) = self.statuses.lock() {
+        let changed = if let Ok(mut statuses) = self.statuses.lock() {
             let changed = statuses
                 .get(&status.recording_id)
                 .is_none_or(|previous| previous != &status);
@@ -265,7 +362,13 @@ impl RecordingState {
             changed
         } else {
             false
-        }
+        };
+        self.status_notify.notify_waiters();
+        changed
+    }
+
+    pub fn status_for(&self, recording_id: &str) -> Option<RecordingSessionStatus> {
+        self.statuses.lock().ok()?.get(recording_id).cloned()
     }
 
     pub fn status_snapshot(&self) -> Vec<RecordingSessionStatus> {
@@ -273,6 +376,58 @@ impl RecordingState {
             .lock()
             .map(|statuses| statuses.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Wait up to `timeout` for `recording_id` to reach a terminal state (`Completed` / `Failed`)
+    /// or disappear from `active_entities` (including `NotFound` on the internal Stop command).
+    /// Holds no `std::sync::MutexGuard` across `.await`.
+    pub async fn wait_recording_stopped(
+        &self,
+        recording_id: &str,
+        stop_request_id: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status_notified = self.status_notify.notified();
+            let result_notified = self.result_notify.notified();
+            tokio::pin!(status_notified);
+            tokio::pin!(result_notified);
+            status_notified.as_mut().enable();
+            result_notified.as_mut().enable();
+
+            let is_terminal = self.status_for(recording_id).is_some_and(|status| {
+                matches!(
+                    status.state,
+                    RecordingSessionState::Completed | RecordingSessionState::Failed
+                )
+            });
+            if is_terminal || !self.is_recording_active(recording_id) {
+                self.release_internal(stop_request_id);
+                return true;
+            }
+            if let Some(result) = self.take_internal_result(stop_request_id) {
+                if !result.accepted {
+                    self.release_internal(stop_request_id);
+                    return result.reason_code == Some(RecordingReasonCode::NotFound);
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.release_internal(stop_request_id);
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::select! {
+                _ = status_notified => {}
+                _ = result_notified => {}
+                _ = tokio::time::sleep(remaining) => {
+                    self.release_internal(stop_request_id);
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -322,5 +477,43 @@ mod tests {
         assert_eq!(guard.generation, 7);
         assert!(!guard.is_expired_at(99));
         assert!(guard.is_expired_at(100));
+    }
+
+    #[tokio::test]
+    async fn internal_admission_and_stop_waiter_wake_on_terminal_status() {
+        let state = RecordingState::from_env();
+        state.remember_active("rec-1", "rover-kiwi");
+        assert_eq!(
+            state.active_recordings_for_entity("rover-kiwi"),
+            vec!["rec-1".to_string()]
+        );
+        state.admit_internal("stop-req-1").unwrap();
+        assert!(state
+            .admit("stop-req-1", "sock-1", RequestKind::Command)
+            .is_err());
+
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state_clone.forget_active("rec-1");
+            state_clone.cache_status(RecordingSessionStatus {
+                protocol_version: 1,
+                request_id: "start-1".into(),
+                recording_id: "rec-1".into(),
+                entity_id: "rover-kiwi".into(),
+                state: RecordingSessionState::Completed,
+                started_at_ms: Some(100),
+                duration_ms: 500,
+                bytes_written: 1024,
+                reason_code: None,
+            });
+        });
+
+        assert!(
+            state
+                .wait_recording_stopped("rec-1", "stop-req-1", Duration::from_secs(2))
+                .await
+        );
+        assert!(state.active_recordings_for_entity("rover-kiwi").is_empty());
     }
 }

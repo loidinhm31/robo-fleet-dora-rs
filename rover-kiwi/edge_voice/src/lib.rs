@@ -1,5 +1,6 @@
 pub mod config;
 pub mod model;
+pub mod power_mode;
 pub mod protocol;
 pub mod queue;
 pub mod runtime;

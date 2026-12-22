@@ -118,8 +118,19 @@ echo "  - STT Model Root: ${STT_MODEL_ROOT}"
 echo ""
 
 echo ""
-echo "Starting Orchestra dataflow..."
+echo "Starting Orchestra power_service..."
 echo "==================================================================="
 
-# Start the dataflow locally as dora-rs best practice in docker
-exec dora run /tmp/orchestra-dataflow.yml
+rm -f "$required_files"
+trap - EXIT
+
+export DORA_ZENOH_MULTICAST=off
+export POWER_ROLE="${POWER_ROLE:-orchestra}"
+export POWER_DATAFLOW_NAME="${POWER_DATAFLOW_NAME:-orchestra}"
+export POWER_DATAFLOW_YAML="/tmp/orchestra-dataflow.yml"
+export POWER_PRUNE_SCRIPT="/app/scripts/prune-dora-out.sh"
+export POWER_DORA_OUT_DIR="/tmp/out"
+export POWER_STOP_ON_EXIT="${POWER_STOP_ON_EXIT:-true}"
+
+cd /tmp
+exec /app/bin/power_service

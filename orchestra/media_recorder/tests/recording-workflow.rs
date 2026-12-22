@@ -437,7 +437,7 @@ fn live_sized_video_without_microphone_finalizes_after_stop() {
             VideoFrame {
                 metadata: VideoFrameMetadata {
                     frame_id,
-                    capture_timestamp_ms: 1_000 + u64::from(frame_id - 1) * 33,
+                    capture_timestamp_ms: 1_000 + (frame_id - 1) * 33,
                     width: 640,
                     height: 480,
                 },

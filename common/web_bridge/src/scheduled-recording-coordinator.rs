@@ -93,6 +93,24 @@ impl ScheduledRecordingCoordinator {
         }
     }
 
+    /// Reject a scheduled `Acquire` intent while the target rover is in Standby,
+    /// CycleClip, Waking, or pre-stopping so the scheduler receives non-retryable
+    /// terminal feedback instead of hot-retrying (F10).
+    pub fn reject_for_standby(
+        &mut self,
+        intent: &ScheduledRecordingIntent,
+    ) -> Vec<CoordinatorEffect> {
+        self.handled_intents.insert(intent.intent_id.clone());
+        vec![feedback(
+            intent,
+            false,
+            false,
+            false,
+            Some(RecordingScheduleReasonCode::Unavailable),
+            Some("rover_in_standby"),
+        )]
+    }
+
     /// The snapshot is the startup barrier. Desired groups are retained while waiting;
     /// only this method may adopt an existing recorder session or restart a missing one.
     pub fn reconcile_snapshot(
@@ -1449,5 +1467,37 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn reject_for_standby_emits_non_retryable_unavailable_feedback_and_records_intent() {
+        let mut coordinator = ScheduledRecordingCoordinator::default();
+        let acquire = intent(
+            ScheduledRecordingIntentAction::Acquire,
+            "group-standby",
+            1,
+            "rover-kiwi",
+        );
+
+        let effects = coordinator.reject_for_standby(&acquire);
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            CoordinatorEffect::Feedback(fb) => {
+                assert_eq!(fb.intent_id, acquire.intent_id);
+                assert_eq!(fb.occurrence_id, acquire.occurrence_id);
+                assert_eq!(fb.generation, acquire.generation);
+                assert!(!fb.accepted);
+                assert!(!fb.applied);
+                assert!(!fb.retryable);
+                assert_eq!(
+                    fb.reason_code,
+                    Some(RecordingScheduleReasonCode::Unavailable)
+                );
+                assert_eq!(fb.detail.as_deref(), Some("rover_in_standby"));
+            }
+            other => panic!("expected Feedback effect, got {other:?}"),
+        }
+
+        assert!(coordinator.handled_intents.contains(&acquire.intent_id));
     }
 }

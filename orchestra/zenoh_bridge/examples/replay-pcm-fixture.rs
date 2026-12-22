@@ -61,9 +61,10 @@ async fn publish_once(
     next_frame_id: &mut u64,
 ) -> Result<()> {
     let silence = vec![0u8; FRAME_SAMPLES * 2];
-    let frames = pcm
-        .chunks(FRAME_SAMPLES * 2)
-        .chain(std::iter::repeat(silence.as_slice()).take(TRAILING_SILENCE_FRAMES));
+    let frames = pcm.chunks(FRAME_SAMPLES * 2).chain(std::iter::repeat_n(
+        silence.as_slice(),
+        TRAILING_SILENCE_FRAMES,
+    ));
     for payload in frames {
         let metadata = AudioFrameMetadata {
             stream_id,

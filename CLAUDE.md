@@ -22,18 +22,17 @@ cargo test -p <package>            # Specific package tests
 
 ## Running the System
 
-**Start order matters**: Orchestra first, then Rover. Zenoh peer discovery takes 1-2 seconds.
+**Native power-service run order:** start the always-on Orchestra service, then Rover. The Orchestra `power_service` owns the shared Dora daemon and runs `DORA_ZENOH_MULTICAST=off dora up` once through `DoraCtl`; the Rover service must not start or stop that daemon.
 
 ```bash
-# Orchestra (Workstation)
-DORA_ZENOH_MULTICAST=off dora up && dora start orchestra/orchestra-dataflow.yml --name orchestra --attach
-
-# Rover
-DORA_ZENOH_MULTICAST=off dora up && dora start rover-kiwi/rover-kiwi-dataflow.yml --name rover-kiwi --attach
+make run-power-orchestra  # POWER_ROLE=orchestra, POWER_MANAGE_DAEMON=true
+make run-power-rover      # POWER_ROLE=rover, POWER_MANAGE_DAEMON=false
 ```
 
+Each service manages only its configured `POWER_DATAFLOW_NAME` (`orchestra` or the rover entity ID). In this Rev 9 variant `a-alt`, Rover’s dataflow is stopped in Standby while Orchestra stays up on `:3030` with STT unloaded. Never run `dora down` as a Standby action.
+
 Native prerequisites (verified Phase 04, dora 1.2):
-- Run `dora down` first: `DORA_ZENOH_MULTICAST=off` only applies to a freshly started daemon.
+- The power-service run order above starts the daemon through Orchestra; do not use `dora down` for Standby. For legacy direct-dataflow startup only, `DORA_ZENOH_MULTICAST=off` applies to a freshly started daemon.
 - Orchestra needs MongoDB on `localhost:27017` (`make up-mongodb`) and an existing `RECORDING_ROOT`.
 - Repo overrides are node-level `${VAR:-default}` references, expanded by the `dora start` CLI from its own shell env; export them in that shell (e.g. `RECORDING_ROOT=/home/$USER/robo-fleet-recordings dora start ...`). `dora start --env` cannot override them: node-level `env:` wins over `--env`.
 - The rover bridge dials the orchestra Tailscale endpoint from `rover-kiwi/zenoh_bridge/zenoh_config.json5`; for a single-host run point `ROVER_ZENOH_CONFIG` at a copy that connects to `tcp/127.0.0.1:7447`.
@@ -65,27 +64,28 @@ docker compose \
 
 ### Web UI
 
-The web UI is a **Turborepo pnpm monorepo** at `robo-control-app/`:
+The external web UI checkout is `/home/loidinh/WS/glean-hub/embed-app/robo-control-app`, a single pnpm package (`@robo-fleet/app`) built with Vite and React, not a Turborepo monorepo:
 
 ```
-apps/web/       - Vite browser app (port 25010)
-apps/native/    - Tauri v2 desktop app (port 1420)
-packages/ui/    - Shared React components (Atomic Design: atoms/molecules/organisms/features/templates/pages)
-packages/shared/ - Pure TypeScript types (zero deps)
+src/
+├── components/
+├── hooks/
+├── shared/types/
+├── embed/
+└── standalone/
 ```
 
 ```bash
-cd robo-control-app
+cd /home/loidinh/WS/glean-hub/embed-app/robo-control-app
 pnpm install
-pnpm dev          # All apps
-pnpm dev:web      # Web only (http://localhost:25010)
-pnpm dev:native   # Tauri only (http://localhost:1420)
+pnpm dev          # http://localhost:25010
 pnpm build
-pnpm check-types
+pnpm type-check
 pnpm lint
+pnpm test
 ```
 
-Tech: React 19, Vite 7, Tailwind CSS v4 (CSS-first, no tailwind.config.js), Socket.IO, shadcn/ui, TypeScript 5.8.
+Tech: React 19, Vite 7, Tailwind CSS v4, Socket.IO, TypeScript 5.8.
 
 ### PyBullet Simulation
 
@@ -120,8 +120,29 @@ make prune-dora-logs KEEP=10
 ```
 
 For the current Docker verification flow, prefer `docker ps`, container
-healthchecks, `docker top`, and `docker logs`. `dora list` is not a reliable
-in-container status probe for these images.
+healthchecks, `docker top`, and `docker logs`. Inside containers, `dora list`
+without `DORA_COORDINATOR_PORT=6013|6014` is unreliable; for Rover inspection
+use `DORA_COORDINATOR_PORT=6014 dora list --format json`.
+
+## Standby Power Service (Rev 9 variant `a-alt`)
+
+`common/power_service` keeps Orchestra and Rover power control alive independently of the Rover application dataflow. Light Sleep uses Dora `Event::ParamUpdate` (`power_mode=light|active`) to unload heavy resources while leaving the dataflow running. Cycle Clip records a 10-second clip periodically; after a 30-minute Orchestra partition, a Rover in Standby or Light Sleep auto-wakes and Orchestra reconciles its reported Active state. This design has no browser endpoint on `:3031`, wake ticket, Emergency latch, power measurement, or operating-system deep sleep.
+
+The Rover dataflow is stopped in Standby; Orchestra and its web bridge stay running on `:3030`, with central STT unloaded. `POWER_BOOT_MODE=awake|cycle_clip|standby` is passed to a dataflow using `dora start --env`; it does not select a daemon or service role.
+
+| Port | Purpose |
+|---|---|
+| `:3030` | Orchestra web bridge and Socket.IO |
+| `127.0.0.1:3031` / `127.0.0.1:3032` | Orchestra / Rover power-service HTTP; loopback only |
+| `:6013` / `:6014` | Native shared Dora coordinator / Docker Rover coordinator |
+| `:7447` / `:7448` | Zenoh bridge TCP; `:7448` is the workstation override |
+| `:7449` | Power-service Zenoh link |
+
+Power-service settings include `POWER_ROLE`, `POWER_MANAGE_DAEMON`, `POWER_DATAFLOW_NAME`, `POWER_DATAFLOW_YAML`, `POWER_MANAGED_ROVERS` (comma-separated; Compose defaults to `rover-kiwi`), and `POWER_STATE_FILE` (native Make targets use distinct `XDG_STATE_HOME` files). `POWER_HTTP_PORT` defaults to `3031`/`3032`. PowerConfig binary Zenoh defaults are loopback-only: Orchestra `POWER_ZENOH_LISTEN=tcp/127.0.0.1:7449` (binding a non-loopback address emits a startup `warn!`) and Rover `POWER_ZENOH_CONNECT=tcp/127.0.0.1:7449`; the binary `POWER_STOP_ON_EXIT` default is `false`. Native Make targets keep both Zenoh endpoints on `tcp/127.0.0.1:7449` and set `POWER_STOP_ON_EXIT=true` for Orchestra (`false` for Rover). Workstation Docker Compose also defaults both power Zenoh endpoints to `tcp/127.0.0.1:7449` (base `docker-compose.yml` uses `tcp/0.0.0.0:7449` for multi-host containers). Other defaults: `POWER_PARTITION_WAKE_SECS=1800`, `POWER_CYCLE_CLIP_SECONDS=10` (1–60), `POWER_PRUNE_KEEP=10`, and `POWER_PRUNE_SCRIPT=scripts/prune-dora-out.sh`. Standby cycle interval defaults to 900 seconds, with a 300–86400-second accepted range; `SetCycleInterval` changes it at runtime—there is no cycle-interval environment variable. Orchestra passes `POWER_BOOT_MODE=standby` when persisted managed-rover state requires STT standby.
+
+The Socket.IO contract is `power_command` (web bridge input), `power_state` (live/cached state), and `power_command_result` (result); gated commands may also emit `command_rejected`. Only the selected rover supports browser `set_light_sleep`, `set_standby`, and `wake`; other rover IDs receive `not_selected_rover` (OQ1). The wire actions `set_cycle_interval` and `get_state` are also allowed for non-selected rover IDs; cycle start/stop internals are not browser commands.
+
+Native Make targets: `make run-power-orchestra` starts the managed daemon and Orchestra service; `make run-power-rover` connects Rover to it without daemon ownership. Use `POWER_STATE_FILE` to override each service’s persisted state path. Never run `dora down` for Standby; only the named Rover dataflow stops.
 
 ## Architecture
 
@@ -158,8 +179,8 @@ All cross-node data types live here. Key types in `src/types/`:
 When adding new commands/telemetry:
 1. Define types in `robo_rover_lib/src/types/`
 2. Update Zenoh bridge topic mappings in both bridges
-3. Add Socket.IO event in `orchestra/web_bridge/src/main.rs`
-4. Update TypeScript types in `robo-control-app/packages/shared/src/types/`
+3. Add Socket.IO event in `common/web_bridge/src/main.rs`
+4. Update TypeScript types in `/home/loidinh/WS/glean-hub/embed-app/robo-control-app/src/shared/types/`
 5. Add Dora input/output in the relevant dataflow YAML
 
 ### Command Priority System
@@ -209,8 +230,8 @@ All node configuration is via environment variables in the dataflow YAML files. 
 
 ### Socket.IO Events
 
-**Web UI -> Backend**: `rover_command`, `tracking_command`, `camera_control`, `audio_control`, `tts_command`, `audio_stream`
-**Backend -> Web UI**: `video_frame` (JPEG), `tracked_detections`, `servo_telemetry`, `speech_transcription`, `performance_metrics`, `tracking_telemetry`
+**Web UI -> Backend**: `rover_command`, `tracking_command`, `camera_control`, `audio_control`, `tts_command`, `audio_stream`, `power_command`
+**Backend -> Web UI**: `video_frame` (JPEG), `tracked_detections`, `servo_telemetry`, `speech_transcription`, `performance_metrics`, `tracking_telemetry`, `power_state`, `power_command_result`, `command_rejected`
 
 ## References
 

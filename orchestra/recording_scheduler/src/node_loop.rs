@@ -120,7 +120,7 @@ pub fn run() -> Result<()> {
 fn run_ready_session(
     config: &SchedulerConfig,
     tokio: &tokio::runtime::Runtime,
-    mut node: &mut DoraNode,
+    node: &mut DoraNode,
     events: &mut dora_node_api::EventStream,
     status: &DataId,
 ) -> Result<()> {
@@ -130,7 +130,7 @@ fn run_ready_session(
         repository.ensure_indexes().await?;
         Ok::<_, mongodb::error::Error>(repository)
     })?;
-    let mut scheduler = load_scheduler(&tokio, &repository)?;
+    let mut scheduler = load_scheduler(tokio, &repository)?;
     let service = ScheduleService::new(SystemClock, config.clone(), repository.clone());
     let result = DataId::from("recording_schedule_command_result".to_owned());
     let snapshot_result = DataId::from("recording_schedule_snapshot".to_owned());
@@ -143,7 +143,7 @@ fn run_ready_session(
     let now_ms = SystemClock.now_ms();
     let mut reconciliation = ReconciliationState::new(now_ms, reconcile_interval_ms);
     send(
-        &mut node,
+        node,
         &reconcile,
         &RecordingReconciliationRequest {
             request_id: reconciliation.request_id.clone(),
@@ -187,12 +187,12 @@ fn run_ready_session(
                             );
                         }
                         if response.accepted {
-                            scheduler = load_scheduler(&tokio, &repository)?;
+                            scheduler = load_scheduler(tokio, &repository)?;
                             if initial_reconciliation_complete {
                                 scheduler.complete_reconciliation();
                             }
                         }
-                        send(&mut node, &result, &response)?;
+                        send(node, &result, &response)?;
                     }
                 }
                 "recording_schedule_query" => {
@@ -209,7 +209,7 @@ fn run_ready_session(
                             .filter(|schedule| schedule.definition.entity_id == query.entity_id)
                             .collect();
                         send(
-                            &mut node,
+                            node,
                             &snapshot_result,
                             &RecordingScheduleSnapshot {
                                 protocol_version: RECORDING_SCHEDULE_PROTOCOL_VERSION,
@@ -225,7 +225,7 @@ fn run_ready_session(
                             .values()
                             .filter(|value| value.entity_id == query.entity_id)
                         {
-                            send(&mut node, &occurrence_status, occurrence)?;
+                            send(node, &occurrence_status, occurrence)?;
                         }
                     }
                 }
@@ -242,17 +242,17 @@ fn run_ready_session(
                         );
                         let applied = scheduler.apply_feedback(value.clone());
                         if applied {
-                            persist(&tokio, &repository, &mut scheduler)?;
+                            persist(tokio, &repository, &mut scheduler)?;
                             tokio
                                 .block_on(repository.acknowledge_intent(&value.intent_id))
                                 .map_err(eyre::Report::msg)?;
                             if value.manual_suppression {
-                                send(&mut node, &manual_suppression_ack, &value)?;
+                                send(node, &manual_suppression_ack, &value)?;
                             }
                             if let Some(occurrence) =
                                 scheduler.occurrences.get(&value.occurrence_id)
                             {
-                                send(&mut node, &occurrence_status, occurrence)?;
+                                send(node, &occurrence_status, occurrence)?;
                             }
                             if value.manual_suppression && value.group_id.is_some() {
                                 let group_id = value.group_id.as_deref();
@@ -261,7 +261,7 @@ fn run_ready_session(
                                     .values()
                                     .filter(|occurrence| occurrence.group_id.as_deref() == group_id)
                                 {
-                                    send(&mut node, &occurrence_status, occurrence)?;
+                                    send(node, &occurrence_status, occurrence)?;
                                 }
                             }
                             if value.retryable {
@@ -293,7 +293,7 @@ fn run_ready_session(
                             if value.manual_suppression {
                                 // Re-echo an idempotent manual suppression after a
                                 // bridge restart so it can finish the exact Stop.
-                                send(&mut node, &manual_suppression_ack, &value)?;
+                                send(node, &manual_suppression_ack, &value)?;
                             }
                         } else {
                             tracing::debug!(
@@ -333,26 +333,16 @@ fn run_ready_session(
                                 "scheduler reconciliation complete"
                             },
                         )?;
-                        persist(&tokio, &repository, &mut scheduler)?;
+                        persist(tokio, &repository, &mut scheduler)?;
                         if first_snapshot {
-                            replay_pending(
-                                &tokio,
-                                &repository,
-                                &mut node,
-                                &intent,
-                                &mut scheduler,
-                            )?;
+                            replay_pending(tokio, &repository, node, &intent, &mut scheduler)?;
                         }
                         // The bridge is intentionally stateless across restart. Re-send
                         // every durable live group only after its recorder snapshot barrier
                         // has crossed the bridge, so matching sessions are adopted instead
                         // of blindly started a second time.
-                        replay_desired_groups(&mut node, &intent, &scheduler)?;
-                        replay_manual_suppression_acks(
-                            &mut node,
-                            &manual_suppression_ack,
-                            &scheduler,
-                        )?;
+                        replay_desired_groups(node, &intent, &scheduler)?;
+                        replay_manual_suppression_acks(node, &manual_suppression_ack, &scheduler)?;
                         log_metrics(&scheduler, "reconciliation");
                     }
                 }
@@ -376,7 +366,7 @@ fn run_ready_session(
         }
         if now_ms >= next_refresh_ms {
             refresh(
-                &tokio,
+                tokio,
                 &repository,
                 &mut scheduler,
                 now_ms + config.horizon_days * 86_400_000,
@@ -386,7 +376,7 @@ fn run_ready_session(
         }
         if now_ms >= next_snapshot_ms {
             let request = reconciliation.next_request(now_ms);
-            send(&mut node, &reconcile, &request)?;
+            send(node, &reconcile, &request)?;
             next_snapshot_ms = now_ms + reconcile_interval_ms;
         }
         emit_due(

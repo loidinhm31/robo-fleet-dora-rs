@@ -1,6 +1,6 @@
 # Codebase Summary
 
-Snapshot date: 2026-12-09
+Snapshot date: 2026-12-10
 
 ## Scope
 
@@ -77,7 +77,7 @@ Snapshot date: 2026-12-09
 - The live central STT decode loop accepts browser and rover streams, applies Sherpa VAD/offline recognition, and emits final-only transcriptions plus lifecycle status.
 - Browser transcripts use the private `voice_command_transcription` event for their owning authenticated socket. Rover transcripts use authenticated `transcription` broadcasts. `stt_status` is cached and replayed on reconnect, with an explicit Dora status request when no cache exists.
 - The UI now enforces the source split end to end: `VoiceControls` owns browser-private STT history and authoritative backend status/profile display, while `TranscriptionDisplay` shows only rover-origin fleet transcription with rover badges and null-safe confidence.
-- Browser microphone transport lives in `packages/ui/src/hooks/use-browser-voice-capture.ts`. It emits exactly one start and one stop per stream, uses the actual `AudioContext` sample rate, forwards bounded Float32 frames in roughly 50 ms batches, flushes any partial frame before stop, and tears down media/worklet/context resources on stop, disconnect, unmount, mode switch, and deferred resume cancellation.
+- Browser microphone transport lives in `/home/loidinh/WS/glean-hub/embed-app/robo-control-app/src/hooks/use-browser-voice-capture.ts`. It emits exactly one start and one stop per stream, uses the actual `AudioContext` sample rate, forwards bounded Float32 frames in roughly 50 ms batches, flushes any partial frame before stop, and tears down media/worklet/context resources on stop, disconnect, unmount, mode switch, and deferred resume cancellation.
 - Orchestra dataflow wires web-bridge `voice_command_audio`, `voice_command_control`, and `stt_status_request` outputs to central STT, and routes central `transcription` and `stt_status` outputs back to web-bridge.
 - Browser STT transport limits are configured with `WEB_STT_QUEUE_CAPACITY`, `WEB_STT_STREAM_IDLE_SECONDS`, and `WEB_STT_CLOSING_SECONDS`.
 - `web_bridge` maintains process-level `Arc<AudioDeliveryCounters>` (atomic, relaxed ordering) in `SharedState` so shutdown totals survive client disconnects; per-client `ClientState` counters remain for live debugging. Resolves the Approach A Phase 5 backlog item (Phase 06 completion report).
@@ -89,8 +89,18 @@ Snapshot date: 2026-12-09
 - Orchestra wires `web-bridge` to the one-minute `power_keepalive` Dora timer input; its event handler explicitly accepts the input. The dataflow comment describes it as disarming the Dora 1.2 finish-straggler watchdog while the scheduler is inert or absent.
 - `scripts/prune-dora-out.sh` prunes old UUID-named Dora run-log directories while keeping the newest N (default 10), preserving IDs reported as running by `dora list`, and leaving non-UUID entries and symlinks alone. It supports `--dry-run`; `make prune-dora-logs` exposes `KEEP` and `DRY_RUN`.
 
+## Standby Power Service
+
+- `common/power_service` builds the `power_service` binary and library. Its configuration, `DoraCtl` CLI adapter, persistence, pruner, `state_machine`, Zenoh link, and HTTP server modules run the Orchestra coordinator and Rover service. Orchestra owns daemon startup, managed-rover state, cycle timers, and local HTTP/SSE; Rover owns its named dataflow, state publication, and partition auto-wake.
+- `robo_rover_lib/src/types/power_types.rs` defines power commands, snapshots, and Zenoh keys; `robo_rover_lib/src/types/speech_types.rs` includes `SttState::Standby`.
+- Dora `Event::ParamUpdate` handles `power_mode=light|active` on the four Rover heavy nodes `gst-camera` (`kornia_capture`), `audio-capture`, `audio-playback`, and `edge-voice`. Orchestra's `central-speech-recognizer` handles `power_mode=standby|active`; its parser also recognizes `light`. `POWER_BOOT_MODE` start overrides configure `awake`, `cycle_clip`, or `standby`; nodes use them to avoid starting resources that should be unloaded.
+- `common/web_bridge/src/power_client.rs` handles Orchestra loopback HTTP/SSE; `cycle_clip.rs` handles periodic recordings. `main.rs` handles authenticated `power_command`, live/cached `power_state`, `power_command_result`, and gated-command rejection.
+- Both Docker workspaces package `power_service`; Compose uses separate power-state volumes and coordinator ports `6013`/`6014`. Entrypoints execute `/app/bin/power_service`; `/health` remains successful for a healthy Standby state.
+- The browser controls one selected rover for Light Sleep, Standby, and Wake; other-rover actions return `not_selected_rover` (OQ1).
+
 ## Documentation Notes
 
 - `ARCHITECTURE.md` is the main system reference.
 - `README.md` is the quick-start and feature entry point.
+- [Power UI wire contract](./contracts/power-ui-contract.md) documents browser power event schemas and selected-rover rules.
 - `SETUP_ENVIRONMENT.md` is the local dependency checklist.

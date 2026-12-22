@@ -102,7 +102,7 @@ fn worker_loop(
                 tracing::debug!("offline speech decode produced an empty result");
             }
         }
-        if decode_count % 32 == 0 {
+        if decode_count.is_multiple_of(32) {
             log_decode_metrics(decode_count, empty_count, &latencies);
             latencies.clear();
         }
